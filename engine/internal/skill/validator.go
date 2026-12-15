@@ -1,0 +1,305 @@
+package skill
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	// MaxNameLength is the maximum length allowed for skill names and profile slugs.
+	MaxNameLength = 64
+	// MaxDescriptionLength is the maximum rune count allowed for skill descriptions.
+	MaxDescriptionLength = 1024
+)
+
+var (
+	skillNamePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	profileSlugPattern = regexp.MustCompile(`^[a-z0-9]+([_-][a-z0-9]+)*$`)
+)
+
+// ValidationError describes a single Agent Skills Spec violation for a skill or brain.
+type ValidationError struct {
+	Skill   string
+	File    string
+	Field   string
+	Message string
+}
+
+// Error formats the validation failure with its file, skill, and field context.
+func (e ValidationError) Error() string {
+	location := e.File
+	if location == "" {
+		location = e.Skill
+	}
+	if location != "" && e.Field != "" {
+		return fmt.Sprintf("%s [%s]: %s", location, e.Field, e.Message)
+	}
+	if location != "" {
+		return fmt.Sprintf("%s: %s", location, e.Message)
+	}
+	if e.Field != "" {
+		return fmt.Sprintf("[%s]: %s", e.Field, e.Message)
+	}
+	return e.Message
+}
+
+// Brain represents a validated brain directory containing AGENTS.md and its skills.
+type Brain struct {
+	Dir        string
+	AgentsPath string
+	AgentsMD   string
+	Skills     []*Skill
+}
+
+// ValidateSkill validates a parsed Skill against the Agent Skills Spec.
+func ValidateSkill(s *Skill) []ValidationError {
+	if s == nil {
+		return []ValidationError{{Field: "skill", Message: "skill cannot be nil"}}
+	}
+
+	var errs []ValidationError
+	errs = append(errs, validateName(s)...)
+	errs = append(errs, validateDescription(s)...)
+	errs = append(errs, validateBody(s)...)
+	errs = append(errs, validateProfiles(s)...)
+	return errs
+}
+
+func validateName(s *Skill) []ValidationError {
+	var errs []ValidationError
+	name := s.Name
+
+	if name == "" {
+		return []ValidationError{{
+			Skill:   s.DirName,
+			File:    s.FilePath,
+			Field:   "name",
+			Message: "name is required",
+		}}
+	}
+
+	if utf8.RuneCountInString(name) > MaxNameLength || len(name) > MaxNameLength {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    s.FilePath,
+			Field:   "name",
+			Message: fmt.Sprintf("name must be at most %d characters (got %d)", MaxNameLength, utf8.RuneCountInString(name)),
+		})
+	}
+
+	if !skillNamePattern.MatchString(name) {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    s.FilePath,
+			Field:   "name",
+			Message: "name must contain only lowercase ASCII letters, digits, and single non-leading/non-trailing hyphens",
+		})
+	}
+
+	if s.DirName != "" && name != s.DirName {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    s.FilePath,
+			Field:   "name",
+			Message: fmt.Sprintf("name %q must match parent directory name %q", name, s.DirName),
+		})
+	}
+
+	return errs
+}
+
+func validateDescription(s *Skill) []ValidationError {
+	trimmed := strings.TrimSpace(s.Description)
+	if trimmed == "" {
+		return []ValidationError{{
+			Skill:   s.Name,
+			File:    s.FilePath,
+			Field:   "description",
+			Message: "description is required",
+		}}
+	}
+
+	if count := utf8.RuneCountInString(trimmed); count > MaxDescriptionLength {
+		return []ValidationError{{
+			Skill:   s.Name,
+			File:    s.FilePath,
+			Field:   "description",
+			Message: fmt.Sprintf("description must be at most %d characters (got %d)", MaxDescriptionLength, count),
+		}}
+	}
+
+	return nil
+}
+
+func validateBody(s *Skill) []ValidationError {
+	if strings.TrimSpace(s.Body) == "" {
+		return []ValidationError{{
+			Skill:   s.Name,
+			File:    s.FilePath,
+			Field:   "body",
+			Message: "markdown body must not be empty",
+		}}
+	}
+	return nil
+}
+
+func validateProfiles(s *Skill) []ValidationError {
+	var errs []ValidationError
+	for i, profile := range s.Profiles {
+		if profile == "" || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) {
+			errs = append(errs, ValidationError{
+				Skill:   s.Name,
+				File:    s.FilePath,
+				Field:   fmt.Sprintf("profiles[%d]", i),
+				Message: fmt.Sprintf("invalid profile %q: must be a non-empty slug without path traversal characters", profile),
+			})
+			continue
+		}
+		if len(profile) > MaxNameLength || !profileSlugPattern.MatchString(profile) {
+			errs = append(errs, ValidationError{
+				Skill:   s.Name,
+				File:    s.FilePath,
+				Field:   fmt.Sprintf("profiles[%d]", i),
+				Message: fmt.Sprintf("invalid profile %q: must match lowercase slug pattern", profile),
+			})
+		}
+	}
+	return errs
+}
+
+// ValidateBrainDir validates AGENTS.md and all skills/*/SKILL.md files under dir.
+func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stat brain directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return nil, nil, fmt.Errorf("brain path %q is not a directory", dir)
+	}
+
+	brain := &Brain{
+		Dir:        filepath.Clean(dir),
+		AgentsPath: filepath.Join(dir, "AGENTS.md"),
+	}
+	var errs []ValidationError
+
+	agentsInfo, err := os.Stat(brain.AgentsPath)
+	if err != nil {
+		errs = append(errs, ValidationError{
+			File:    brain.AgentsPath,
+			Field:   "AGENTS.md",
+			Message: fmt.Sprintf("missing or unreadable AGENTS.md: %v", err),
+		})
+	} else if agentsInfo.IsDir() {
+		errs = append(errs, ValidationError{
+			File:    brain.AgentsPath,
+			Field:   "AGENTS.md",
+			Message: "AGENTS.md must be a file, not a directory",
+		})
+	} else {
+		agentsData, readErr := os.ReadFile(brain.AgentsPath)
+		if readErr != nil {
+			errs = append(errs, ValidationError{
+				File:    brain.AgentsPath,
+				Field:   "AGENTS.md",
+				Message: fmt.Sprintf("cannot read AGENTS.md: %v", readErr),
+			})
+		} else {
+			brain.AgentsMD = normalizeLineEndings(strings.TrimPrefix(string(agentsData), "\uFEFF"))
+			if strings.TrimSpace(brain.AgentsMD) == "" {
+				errs = append(errs, ValidationError{
+					File:    brain.AgentsPath,
+					Field:   "AGENTS.md",
+					Message: "AGENTS.md must not be empty",
+				})
+			}
+		}
+	}
+
+	skillsDir := filepath.Join(dir, "skills")
+	skillsInfo, err := os.Stat(skillsDir)
+	if err != nil {
+		errs = append(errs, ValidationError{
+			File:    skillsDir,
+			Field:   "skills",
+			Message: fmt.Sprintf("missing or unreadable skills directory: %v", err),
+		})
+		return brain, errs, nil
+	}
+	if !skillsInfo.IsDir() {
+		errs = append(errs, ValidationError{
+			File:    skillsDir,
+			Field:   "skills",
+			Message: "skills path must be a directory",
+		})
+		return brain, errs, nil
+	}
+
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	seenNames := make(map[string]string)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		skillDir := filepath.Join(skillsDir, entry.Name())
+		skillPath := filepath.Join(skillDir, "SKILL.md")
+
+		skillInfo, statErr := os.Stat(skillPath)
+		if statErr != nil || skillInfo.IsDir() {
+			errs = append(errs, ValidationError{
+				Skill:   entry.Name(),
+				File:    skillPath,
+				Field:   "SKILL.md",
+				Message: "missing SKILL.md in skill directory",
+			})
+			continue
+		}
+
+		parsed, parseErr := ParseFile(skillPath)
+		if parseErr != nil {
+			errs = append(errs, ValidationError{
+				Skill:   entry.Name(),
+				File:    skillPath,
+				Field:   "frontmatter",
+				Message: parseErr.Error(),
+			})
+			continue
+		}
+
+		skillErrs := ValidateSkill(parsed)
+		errs = append(errs, skillErrs...)
+
+		if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
+			errs = append(errs, ValidationError{
+				Skill:   parsed.Name,
+				File:    skillPath,
+				Field:   "name",
+				Message: fmt.Sprintf("duplicate skill name %q (already defined in %s)", parsed.Name, prevFile),
+			})
+		} else if parsed.Name != "" {
+			seenNames[parsed.Name] = skillPath
+		}
+
+		brain.Skills = append(brain.Skills, parsed)
+	}
+
+	sort.Slice(brain.Skills, func(i, j int) bool {
+		return brain.Skills[i].Name < brain.Skills[j].Name
+	})
+
+	return brain, errs, nil
+}
