@@ -1,0 +1,27 @@
+# Dependencies & build artifacts
+**/node_modules/
+**/.next/
+**/out/
+**/dist/
+*.tsbuildinfo
+
+# Environment & local databases
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.sqlite
+web/prisma/dev.db*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+
+# Unit tests (kept local only; excluded from remote pushes)
+*_test.go
+**/__tests__/
+*.test.ts
+*.test.tsx
+*.spec.ts
+*.spec.tsx
