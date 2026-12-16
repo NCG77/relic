@@ -1,15 +1,18 @@
 # Relic Architecture
 
-This document defines the Day 1 component boundaries, Go compilation pipeline, Prisma data model, and Agent Skills Spec validation rules across Relic.
+This document defines the component boundaries, Go compilation pipeline, Prisma data model, Agent Skills Spec validation rules, Day 2 HTTP API contracts, and dashboard UI architecture across Relic.
 
 ## Overview
 
-Relic treats a filesystem brain (`AGENTS.md` + `skills/*/SKILL.md`) as the canonical source of truth, compiling portable artifacts via the Go engine and syncing validated records into the web database via Prisma.
+Relic treats a filesystem brain (`AGENTS.md` + `skills/*/SKILL.md`) as the canonical source of truth, compiling portable artifacts via the Go engine and syncing validated records into the web database via Prisma for interactive authoring at `/dashboard`.
 
 ```text
 starter-brain/ (AGENTS.md + skills/*/SKILL.md)
   ├──► engine (relic-cli) ──► ValidateBrainDir ──► Compile ──► dist/{brain-full.md, llms.txt, profiles/*.md}
-  └──► web/prisma/seed.ts ──► parseSkillMd (Zod + gray-matter) ──► SQLite / PostgreSQL (User, Brain, Skill)
+  └──► web/prisma/seed.ts ──► safeParseSkillMd (Zod + gray-matter) ──► SQLite / PostgreSQL (User, Brain, Skill)
+                                                                              ▲
+                                                                              │
+                                 /dashboard (CommandBar, SkillEditor, ImportModal) ──► /api/{skills, import}
 ```
 
 ## Go Engine Pipeline
@@ -55,8 +58,136 @@ The Next.js 16.5.2 application (`web/`) uses Prisma 6.19.3 (`web/prisma/schema.p
 | `Skill` | `id` (`cuid`), `brainId`, `name`, `description`, `content`, `profilesJson` (default `"[]"`), `enabled` (default `true`), `sourceUrl` (`String?`), `updatedAt`; `@@unique([brainId, name])` | Belongs to `Brain` (`onDelete: Cascade`) |
 
 - `profilesJson` stores a JSON-serialized string array (`string[]`) rather than a native array column so the schema works identically on SQLite and PostgreSQL.
+- `Skill.content` stores only the trimmed Markdown body after YAML frontmatter; `name`, `description`, and `profilesJson` store the parsed frontmatter fields.
 - `web/src/lib/db.ts` caches the `PrismaClient` instance on `globalThis` outside production to prevent connection exhaustion across Next.js hot reloads.
 - `web/prisma/seed.ts` locates `../starter-brain` (or `./starter-brain`), parses `skills/*/SKILL.md` with `parseSkillMd(..., { expectedFolderName })`, and idempotently upserts user `ncg77`, its `Brain`, and its `Skill` records.
+
+## Web API Specification
+
+All Day 2 API handlers resolve the active brain for `DEFAULT_USERNAME` (`"ncg77"`) via `getActiveBrain()` in `web/src/app/api/_lib/brain.ts` (creating an empty `Brain` if the user exists without one) and return JSON payloads with `{ error: string }` on failures.
+
+### DTO Shapes
+
+```ts
+interface BrainDTO {
+  id: string;
+  username: string;
+  agentsMd: string;
+  updatedAt: string; // ISO-8601
+}
+
+interface SkillDTO {
+  id: string;
+  brainId: string;
+  name: string;
+  description: string;
+  content: string; // Markdown body without frontmatter
+  profiles: string[];
+  profilesJson: string;
+  enabled: boolean;
+  sourceUrl: string | null;
+  updatedAt: string; // ISO-8601
+}
+```
+
+### `GET /api/skills`, `POST /api/skills`, `PATCH /api/skills`
+
+Defined in `web/src/app/api/skills/route.ts`.
+
+| Method | Request Headers & Body | Success Response | Error Codes |
+| :--- | :--- | :--- | :--- |
+| `GET` | None | `200` `{ brain: BrainDTO, skills: SkillDTO[] }` (sorted by `name` ascending) | `404` default user `ncg77` not seeded |
+| `POST` | `Content-Type: application/json`<br>`{ rawMarkdown: string, enabled?: boolean, sourceUrl?: string \| null }`<br>**or** `{ name, description, content?, profiles?, enabled?, sourceUrl? }` | `201` `{ skill: SkillDTO }` | `400` invalid JSON, non-object body, invalid field types, or `safeParseSkillMd` failure<br>`404` default user `ncg77` not seeded<br>`409` duplicate `name` in active brain |
+| `PATCH` | `Content-Type: application/json`<br>`{ agentsMd: string }` | `200` `{ brain: BrainDTO }` | `400` invalid JSON or non-string `agentsMd`<br>`404` default user `ncg77` not seeded |
+
+```bash
+curl -s http://localhost:3000/api/skills
+
+curl -s -X POST http://localhost:3000/api/skills \
+  -H "Content-Type: application/json" \
+  -d '{"name":"api-review","description":"Review HTTP contracts.","content":"# api-review\n\nCheck status codes.","profiles":["review"]}'
+
+curl -s -X PATCH http://localhost:3000/api/skills \
+  -H "Content-Type: application/json" \
+  -d '{"agentsMd":"# Engineering Rules\n\nKeep PRs atomic."}'
+```
+
+### `PATCH /api/skills/[id]`, `DELETE /api/skills/[id]`
+
+Defined in `web/src/app/api/skills/[id]/route.ts`. Both operations verify `id` belongs to the active `brainId`.
+
+| Method | Request Headers & Body | Success Response | Error Codes |
+| :--- | :--- | :--- | :--- |
+| `PATCH` | `Content-Type: application/json`<br>Any subset of `{ rawMarkdown?: string, name?, description?, content?, profiles?, enabled?: boolean, sourceUrl?: string \| null }` | `200` `{ skill: SkillDTO }` | `400` invalid JSON, invalid types, `safeParseSkillMd` failure, or empty update payload<br>`404` default user or skill not found<br>`409` renamed skill conflicts with existing `name` |
+| `DELETE` | None | `200` `{ deletedId: string }` | `404` default user or skill not found |
+
+When structured fields (`name`, `description`, `content`, `profiles`) are sent without `rawMarkdown`, the handler merges them with existing column values, serializes via `buildRawSkillMarkdown()`, and validates the resulting document with `safeParseSkillMd()`.
+
+```bash
+curl -s -X PATCH http://localhost:3000/api/skills/<skill-id> \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":false}'
+
+curl -s -X DELETE http://localhost:3000/api/skills/<skill-id>
+```
+
+### `POST /api/import`
+
+Defined in `web/src/app/api/import/route.ts`. Discovers `SKILL.md` files from GitHub, validates each against `safeParseSkillMd(..., { expectedFolderName })` (when inside a named parent directory), and optionally persists selected skills.
+
+#### Supported GitHub URL Formats
+
+| Input Format | Resolution Behavior |
+| :--- | :--- |
+| `owner/repo` | Queries repo default branch via GitHub API and scans tree recursively for `(^\|/)SKILL\.md$` |
+| `https://github.com/owner/repo` (optional `.git`) | Queries repo default branch and scans tree recursively for `SKILL.md` |
+| `https://github.com/owner/repo/tree/<branch>[/<subpath>]` | Scans `<branch>` tree recursively, restricted to `<subpath>` when provided |
+| `https://github.com/owner/repo/blob/<branch>/<path>` | Fetches single raw file from `raw.githubusercontent.com` |
+| `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>` (also supports `/refs/heads/<branch>/...`) | Fetches single raw file directly |
+
+Outbound GitHub requests send `User-Agent: Relic-Importer`, `Accept: application/vnd.github+json` for GitHub API calls, and `Authorization: Bearer ${GITHUB_TOKEN}` when `process.env.GITHUB_TOKEN` is set. Repository tree blobs are fetched with bounded concurrency (`MAX_FETCH_CONCURRENCY = 8`).
+
+#### Request & Response Modes
+
+- **Preview mode** (default, when neither `?commit=true` nor `body.commit === true` is set):
+  - Request (`Content-Type: application/json`): `{ url: string }`
+  - Response `200`: `{ url: string, skills: ImportedSkillPreview[] }` where each preview includes `{ name, description, profiles, body, rawMarkdown, path, sourceUrl, valid, error?, alreadyExists }`.
+- **Commit mode** (`POST /api/import?commit=true` or `{ commit: true }` in body):
+  - Request (`Content-Type: application/json`): `{ url: string, selectedNames?: string[], commit?: boolean }`
+  - Filters valid previews to `selectedNames` (when provided; non-empty array required in commit mode), deduplicates by `name`, and runs `prisma.$transaction` upserts setting `enabled: true` and `sourceUrl`.
+  - Response `200`: `{ imported: SkillDTO[], count: number }`.
+- **Error codes**:
+  - `400`: Invalid JSON, non-empty `url` missing, invalid `selectedNames`, unsupported GitHub URL format, or no valid skills matched for commit.
+  - `404`: Default user `ncg77` not seeded, or GitHub repository/file returned `404`.
+  - `502`: Upstream GitHub rate limit (`403`/`429`) or network/API error.
+
+```bash
+# Preview skills from a repository or single SKILL.md blob URL
+curl -s -X POST http://localhost:3000/api/import \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://github.com/cursor/plugins/blob/main/pstack/skills/no-comments/SKILL.md"}'
+
+# Commit selected valid skills into the database
+curl -s -X POST "http://localhost:3000/api/import?commit=true" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"owner/repo","selectedNames":["no-comments"]}'
+```
+
+## Day 2 Dashboard & Command Bar Architecture
+
+`web/src/app/dashboard/page.tsx` orchestrates the client workspace state (`brain`, `skills`, `mode: "skill" | "agents"`, `selectedSkillId`, `importOpen`, and toast notifications) over three core components:
+
+- **`CommandBar` (`web/src/components/CommandBar.tsx`)**:
+  - Built on `cmdk` with controlled `shouldFilter={false}` ranking.
+  - Global keyboard listener opens the palette on `/` (when focus is not inside `INPUT`, `TEXTAREA`, `SELECT`, or `contentEditable`) and toggles on `Cmd/Ctrl+K`; `Escape` closes.
+  - `parseSearch()` routes input into `/skills [query]`, `/new <name>` (validated live against `SKILL_NAME_REGEX` and max length `64`), `/edit <name>`, `/toggle <name>`, `/import` (opens `ImportModal`), and `/export` (copies `${origin}/u/${username}/full`, defaulting `username` to `"ncg77"`).
+- **`ImportModal` (`web/src/components/ImportModal.tsx`)**:
+  - Two-phase modal: submits `{ url }` to `POST /api/import` for discovery, renders `Valid`, `Invalid`, and `Already in brain` status badges with Select All / Deselect All controls for valid skills, then submits `{ url, selectedNames }` to `POST /api/import?commit=true` and invokes `onImported()` to refresh dashboard state.
+- **`SkillEditor` (`web/src/components/SkillEditor.tsx`)**:
+  - Supports `"skill"` (`SKILL.md`) and `"agents"` (`AGENTS.md`, with a 40-line budget badge) modes, remounting a keyed `SkillEditorSession` whenever the active skill (`skill:<id>:<updatedAt>`) or `AGENTS.md` snapshot changes.
+  - **Round-trip serialization**: Because `Skill.content` in Prisma stores only the Markdown body, `serializeSkill()` reconstructs the full `SKILL.md` document (`---` YAML frontmatter + `skill.content`) via `gray-matter` (using a `Buffer` shim in the browser when `globalThis.Buffer` is undefined).
+  - **Live validation & preview**: Every edit runs `safeParseSkillMd(draft)` in the browser to drive the `Valid Spec` / `Spec Error` status pill and gate saving. `extractMarkdownBody(draft)` strips leading frontmatter so the right-hand `MarkdownPreview` renders only the Markdown body alongside parsed `profiles`, `license`, `disable-model-invocation`, `sourceUrl`, and trigger `description` metadata.
+  - **Persistence**: `Cmd/Ctrl+S` or the Save button sends `rawMarkdown` to `PATCH /api/skills/[id]` (or `agentsMd` to `PATCH /api/skills`), where the server re-validates via `safeParseSkillMd` and splits frontmatter fields back into Prisma columns.
 
 ## Agent Skills Spec Validation Rules
 
@@ -76,6 +207,7 @@ Both the Go engine (`engine/internal/skill/validator.go`) and the TypeScript par
 ## References
 
 - [Root README](../README.md)
+- [Web README](../web/README.md)
 - [Engine CLI](../engine/cmd/relic-cli/main.go)
 - [Skill Parser (Go)](../engine/internal/skill/parser.go)
 - [Skill Validator (Go)](../engine/internal/skill/validator.go)
@@ -83,4 +215,6 @@ Both the Go engine (`engine/internal/skill/validator.go`) and the TypeScript par
 - [Prisma Schema](../web/prisma/schema.prisma)
 - [Database Seed](../web/prisma/seed.ts)
 - [Skill Parser (TypeScript)](../web/src/lib/skill-parser.ts)
+- [API Routes](../web/src/app/api/)
+- [Dashboard & Components](../web/src/components/)
 - [Documentation Style Guide](../starter-brain/skills/docs-over-comments/references/doc-style.md)
