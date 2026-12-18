@@ -1,23 +1,29 @@
 # Relic Architecture
 
-This document defines the component boundaries, Go compilation pipeline, Prisma data model, Agent Skills Spec validation rules, Day 2 HTTP API contracts, and dashboard UI architecture across Relic.
+This document defines the component boundaries, Go compilation and MCP server pipeline, Prisma data model, Agent Skills Spec validation rules, HTTP API contracts, public `/u/<username>/*` endpoints, and dashboard UI architecture across Relic.
 
 ## Overview
 
-Relic treats a filesystem brain (`AGENTS.md` + `skills/*/SKILL.md`) as the canonical source of truth, compiling portable artifacts via the Go engine and syncing validated records into the web database via Prisma for interactive authoring at `/dashboard`.
+Relic treats a filesystem brain (`AGENTS.md` + `skills/*/SKILL.md`) as the canonical source of truth, compiling static artifacts and serving MCP tools via `engine/` while persisting and publishing interactive brains via Prisma and Next.js in `web/`.
 
 ```text
 starter-brain/ (AGENTS.md + skills/*/SKILL.md)
-  ├──► engine (relic-cli) ──► ValidateBrainDir ──► Compile ──► dist/{brain-full.md, llms.txt, profiles/*.md}
+  ├──► engine/relic-cli ──► ValidateBrainDir ──► Compile ──► dist/{brain-full.md, llms.txt, profiles/*.md}
   └──► web/prisma/seed.ts ──► safeParseSkillMd (Zod + gray-matter) ──► SQLite / PostgreSQL (User, Brain, Skill)
                                                                               ▲
                                                                               │
                                  /dashboard (CommandBar, SkillEditor, ImportModal) ──► /api/{skills, import}
+                                                                              │
+                                                                              ▼
+                             /u/<username>/{page, full, llms.txt, <profile>} (lib/compiler.ts + CopyLinksBar)
+                                                                              ▲
+                                                                              │
+                                 engine/relic-mcp (Streamable HTTP /mcp, /healthz) ──► list_skills, load_skill, load_profile
 ```
 
-## Go Engine Pipeline
+## Go Engine & MCP Server
 
-Module `github.com/NCG77/relic/engine` (Go 1.23, `gopkg.in/yaml.v3`) splits parsing, validation, and compilation into two internal packages driven by `engine/cmd/relic-cli/main.go`.
+Module `github.com/NCG77/relic/engine` (Go 1.25.0, `gopkg.in/yaml.v3`, `github.com/modelcontextprotocol/go-sdk v1.9.1`) powers both the `relic-cli` static compiler and the `relic-mcp` Streamable HTTP MCP server.
 
 ### 1. Parsing (`engine/internal/skill/parser.go`)
 
@@ -46,6 +52,34 @@ Module `github.com/NCG77/relic/engine` (Go 1.23, `gopkg.in/yaml.v3`) splits pars
 | :--- | :--- | :--- |
 | `relic-cli validate <dir>` | `-h`, `--help` | `0` valid/help, `1` I/O or validation error, `2` usage error |
 | `relic-cli compile <dir> [--out <out-dir>]` | `--out`, `-o`, `--out=`, `-o=`, `-h`, `--help` | `0` compiled/help, `1` I/O, validation, or write error, `2` usage/flag error |
+
+### 5. Streamable HTTP MCP Server (`engine/cmd/relic-mcp/main.go`)
+
+`relic-mcp` serves an MCP server (`mcp.NewStreamableHTTPHandler`) over HTTP and delegates reads to the Next.js public brain endpoints.
+
+- **Configuration**:
+  - `RELIC_API_URL`: Upstream `web/` base URL (defaults to `http://localhost:3000`; trailing slashes trimmed).
+  - `PORT`: HTTP listen port (defaults to `8080`).
+- **HTTP Endpoints**:
+  - `/mcp`: Streamable HTTP MCP endpoint.
+  - `GET /healthz`: Returns `200` `text/plain; charset=utf-8` with body `ok`.
+- **Transport & Resilience**:
+  - Upstream HTTP client uses a `15s` request timeout and caps response bodies at `10 MiB` (`maxBodyBytes`).
+  - HTTP server sets `ReadHeaderTimeout: 10s` and performs graceful shutdown (`10s` timeout) on `SIGINT` / `SIGTERM`.
+- **MCP Tools**:
+
+| Tool | Input Schema | Upstream Endpoint | Behavior |
+| :--- | :--- | :--- | :--- |
+| `list_skills` | `{ username: string }` | `GET /u/<username>/llms.txt` | Returns the user's `llms.txt` skills and profiles index as `TextContent`. |
+| `load_skill` | `{ username: string, skill_name: string }` | `GET /u/<username>/full` | Normalizes CRLF, locates `## Skill: \`<skill_name>\``, and extracts the section up to the `\n---\n` separator before the next `## Skill:` heading (or EOF). |
+| `load_profile` | `{ username: string, profile: string }` | `GET /u/<username>/<profile>` | Returns the profile-filtered Markdown bundle for `<profile>`. |
+
+### 6. Container Image (`engine/Dockerfile`)
+
+`engine/Dockerfile` builds a minimal static image for `relic-mcp`:
+
+- **Builder stage (`golang:1.25-alpine`)**: Installs `ca-certificates`, downloads Go modules, and builds `./cmd/relic-mcp` with `CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w"`.
+- **Runtime stage (`scratch`)**: Copies `/etc/ssl/certs/ca-certificates.crt` and `/relic-mcp`, exposes `8080`, sets `ENV PORT=8080`, and runs `ENTRYPOINT ["/relic-mcp"]`.
 
 ## Web Data Model
 
@@ -173,6 +207,38 @@ curl -s -X POST "http://localhost:3000/api/import?commit=true" \
   -d '{"url":"owner/repo","selectedNames":["no-comments"]}'
 ```
 
+## Public Brain Endpoints & Web Compiler
+
+`web/src/lib/compiler.ts` mirrors the Go compilation format directly from Prisma `Brain` and `Skill` records so public endpoints serve live database state without shelling out to `relic-cli`.
+
+### Compiler Functions (`web/src/lib/compiler.ts`)
+
+- `compileFullBrain(brain, skills)`: Filters to enabled skills (`enabled !== false`) and emits `agentsMd` followed by each skill formatted with `---`, `## Skill: \`<name>\``, `> **Description:** ...`, and `> **Profiles:** ...`.
+- `compileProfile(brain, skills, profile)`: Trims `profile` and filters enabled skills whose `profiles` (or JSON-parsed `profilesJson`) include `profile`. Returns `null` when `profile` is blank or no enabled skill matches.
+- `compileLlmsTxt(username, baseUrl, skills)`: Builds an `llms.txt` index with `# <username> — Relic Brain`, a `/u/<username>/full` link, enabled skill links (`#skill-<name>` anchors with single-line descriptions truncated at `240` chars), and sorted deduplicated `/u/<username>/<profile>` links.
+
+### Public Routes (`/u/<username>/*`)
+
+All compiled text/markdown route handlers query `user` with `brain` and enabled skills ordered by `name` ascending, returning `404` (`text/plain; charset=utf-8`) when the user or brain is missing and setting `Cache-Control: public, s-maxage=60, stale-while-revalidate=300` on `200` responses.
+
+| Route | Source | Content-Type | Response & Error Behavior |
+| :--- | :--- | :--- | :--- |
+| `GET /u/<username>` | `web/src/app/u/[username]/page.tsx` | `text/html` | Server-rendered profile page inside `<Suspense>`. Calls `notFound()` (`404`) when user/brain is absent; renders `AGENTS.md`, enabled `SKILL.md` cards (`http:`/`https:`-validated `sourceUrl` links), `CopyLinksBar`, and `CloneBrainButton`. |
+| `GET /u/<username>/full` | `web/src/app/u/[username]/full/route.ts` | `text/markdown; charset=utf-8` | `200` output of `compileFullBrain`; `404` if user or brain not found. |
+| `GET /u/<username>/llms.txt` | `web/src/app/u/[username]/llms.txt/route.ts` | `text/plain; charset=utf-8` | Resolves `baseUrl` from `x-forwarded-host` / `host` and `x-forwarded-proto` (defaulting `http` for `localhost`/`127.0.0.1`, `https` otherwise, fallback `request.url` or `http://localhost:3000`) and returns `compileLlmsTxt`; `404` if user or brain not found. |
+| `GET /u/<username>/<profile>` | `web/src/app/u/[username]/[profile]/route.ts` | `text/markdown; charset=utf-8` | `200` output of `compileProfile`; `404` if user/brain missing or `compileProfile` returns `null`. |
+
+```bash
+curl -s http://localhost:3000/u/ncg77/llms.txt
+curl -s http://localhost:3000/u/ncg77/full
+curl -s http://localhost:3000/u/ncg77/coding
+```
+
+### Share & Clone Components (`web/src/components/CopyLinksBar.tsx`)
+
+- **`CopyLinksBar`**: Renders copy/open controls for `/u/<username>/full`, `/u/<username>/llms.txt`, and `/u/<username>/<profile>` (always listing `"coding"` and `"review"` alongside any skill-defined profiles), plus a copyable `mcpServers.relic` JSON config pointing to `process.env.NEXT_PUBLIC_RELIC_MCP_URL` (falling back to `http://localhost:8080/mcp`).
+- **`CloneBrainButton`**: Iterates through the profile's enabled `CloneableSkill[]` items and submits `POST /api/skills` into the active user's brain, summarizing imported (`200`/`201`), existing (`409`), and failed counts with a link to `/dashboard`.
+
 ## Day 2 Dashboard & Command Bar Architecture
 
 `web/src/app/dashboard/page.tsx` orchestrates the client workspace state (`brain`, `skills`, `mode: "skill" | "agents"`, `selectedSkillId`, `importOpen`, and toast notifications) over three core components:
@@ -209,12 +275,16 @@ Both the Go engine (`engine/internal/skill/validator.go`) and the TypeScript par
 - [Root README](../README.md)
 - [Web README](../web/README.md)
 - [Engine CLI](../engine/cmd/relic-cli/main.go)
+- [Engine MCP Server](../engine/cmd/relic-mcp/main.go)
+- [Engine Dockerfile](../engine/Dockerfile)
 - [Skill Parser (Go)](../engine/internal/skill/parser.go)
 - [Skill Validator (Go)](../engine/internal/skill/validator.go)
 - [Brain Compiler (Go)](../engine/internal/compiler/compiler.go)
 - [Prisma Schema](../web/prisma/schema.prisma)
 - [Database Seed](../web/prisma/seed.ts)
 - [Skill Parser (TypeScript)](../web/src/lib/skill-parser.ts)
+- [Web Brain Compiler (TypeScript)](../web/src/lib/compiler.ts)
 - [API Routes](../web/src/app/api/)
+- [Public Brain Routes](../web/src/app/u/)
 - [Dashboard & Components](../web/src/components/)
 - [Documentation Style Guide](../starter-brain/skills/docs-over-comments/references/doc-style.md)
