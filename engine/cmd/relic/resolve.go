@@ -2,87 +2,170 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
-func useSource(raw string) (*config.BrainEntry, *skill.Brain, bool, error) {
-	parsed, err := config.ParseSource(raw)
+func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
+	parsed, err := config.ParseSource(raw, branchOverride)
 	if err != nil {
-		return nil, nil, false, err
-	}
-
-	var cloned bool
-	if parsed.IsRemote {
-		cloned, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath)
-		if err != nil {
-			return nil, nil, false, err
-		}
-	}
-
-	brain, err := loadAndValidateBrain(parsed.LocalPath)
-	if err != nil {
-		return nil, nil, cloned, err
+		return nil, nil, false, false, err
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		return nil, nil, cloned, err
+		return nil, nil, false, false, err
+	}
+
+	var lastPulled time.Time
+	if existing, ok := cfg.Brains[parsed.Name]; ok {
+		lastPulled = existing.LastPulledAt
+	}
+
+	var cloned, pulled bool
+	if parsed.IsRemote {
+		cloned, pulled, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh, config.DefaultCacheTTL, lastPulled)
+		if err != nil {
+			return nil, nil, false, false, err
+		}
+		if cloned || pulled {
+			lastPulled = time.Now().UTC()
+		}
+	} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
+		if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
+			return nil, nil, false, false, err
+		}
+	}
+
+	brainDir, err := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath)
+	if err != nil {
+		return nil, nil, cloned, pulled, err
+	}
+
+	brain, err := loadAndValidateBrain(brainDir)
+	if err != nil {
+		return nil, nil, cloned, pulled, err
 	}
 
 	entry := config.BrainEntry{
-		Name:      parsed.Name,
-		Source:    parsed.Source,
-		LocalPath: parsed.LocalPath,
-		IsRemote:  parsed.IsRemote,
+		Name:         parsed.Name,
+		Source:       parsed.Source,
+		CloneURL:     parsed.CloneURL,
+		LocalPath:    parsed.LocalPath,
+		BrainDir:     brainDir,
+		Branch:       parsed.Branch,
+		Subpath:      parsed.Subpath,
+		IsRemote:     parsed.IsRemote,
+		LastPulledAt: lastPulled,
 	}
 	cfg.ActiveBrain = entry.Name
 	cfg.Brains[entry.Name] = entry
 
 	if err := config.Save(cfg); err != nil {
-		return nil, nil, cloned, err
+		return nil, nil, cloned, pulled, err
 	}
-	return &entry, brain, cloned, nil
+	return &entry, brain, cloned, pulled, nil
 }
 
-func resolveBrain(sourceOverride string) (*config.BrainEntry, *skill.Brain, error) {
+func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
 	trimmed := strings.TrimSpace(sourceOverride)
-	if trimmed != "" {
-		parsed, err := config.ParseSource(trimmed)
-		if err != nil {
-			return nil, nil, err
-		}
-		if parsed.IsRemote {
-			if _, err := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath); err != nil {
-				return nil, nil, err
-			}
-		}
-		brain, err := loadAndValidateBrain(parsed.LocalPath)
-		if err != nil {
-			return nil, nil, err
-		}
-		return &config.BrainEntry{
-			Name:      parsed.Name,
-			Source:    parsed.Source,
-			LocalPath: parsed.LocalPath,
-			IsRemote:  parsed.IsRemote,
-		}, brain, nil
-	}
-
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, nil, err
 	}
+
+	if trimmed != "" {
+		parsed, err := config.ParseSource(trimmed, branchOverride)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		var lastPulled time.Time
+		if existing, ok := cfg.Brains[parsed.Name]; ok {
+			lastPulled = existing.LastPulledAt
+		}
+
+		if parsed.IsRemote {
+			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh, config.DefaultCacheTTL, lastPulled)
+			if cloneErr != nil {
+				return nil, nil, cloneErr
+			}
+			if cloned || pulled {
+				lastPulled = time.Now().UTC()
+				entry := config.BrainEntry{
+					Name:         parsed.Name,
+					Source:       parsed.Source,
+					CloneURL:     parsed.CloneURL,
+					LocalPath:    parsed.LocalPath,
+					Branch:       parsed.Branch,
+					Subpath:      parsed.Subpath,
+					IsRemote:     true,
+					LastPulledAt: lastPulled,
+				}
+				if brainDir, subErr := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath); subErr == nil {
+					entry.BrainDir = brainDir
+				}
+				cfg.Brains[entry.Name] = entry
+				_ = config.Save(cfg)
+			}
+		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
+			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		brainDir, err := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath)
+		if err != nil {
+			return nil, nil, err
+		}
+		brain, err := loadAndValidateBrain(brainDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &config.BrainEntry{
+			Name:         parsed.Name,
+			Source:       parsed.Source,
+			CloneURL:     parsed.CloneURL,
+			LocalPath:    parsed.LocalPath,
+			BrainDir:     brainDir,
+			Branch:       parsed.Branch,
+			Subpath:      parsed.Subpath,
+			IsRemote:     parsed.IsRemote,
+			LastPulledAt: lastPulled,
+		}, brain, nil
+	}
+
 	entry, err := config.ActiveEntry(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	brain, err := loadAndValidateBrain(entry.LocalPath)
+	if entry.IsRemote && (forceRefresh || config.NeedsPull(entry, config.DefaultCacheTTL, time.Now().UTC())) {
+		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, forceRefresh, config.DefaultCacheTTL, entry.LastPulledAt)
+		if cloneErr != nil {
+			return nil, nil, cloneErr
+		}
+		if cloned || pulled {
+			entry.LastPulledAt = time.Now().UTC()
+			cfg.Brains[entry.Name] = *entry
+			_ = config.Save(cfg)
+		}
+	}
+
+	brainDir, err := config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry.BrainDir = brainDir
+
+	brain, err := loadAndValidateBrain(brainDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -104,66 +187,103 @@ func loadAndValidateBrain(dir string) (*skill.Brain, error) {
 	return brain, nil
 }
 
-func scaffoldBrain(dir string) ([]string, error) {
-	absDir, err := filepath.Abs(dir)
+// copyBrainBlueprint copies AGENTS.md, STYLE.md (if present), and skills/ from srcBrainDir into destDir
+// without copying .git metadata, overwriting existing files, or following symlinks.
+func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
+	absDest, err := filepath.Abs(destDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve directory %q: %w", dir, err)
+		return nil, fmt.Errorf("resolve directory %q: %w", destDir, err)
 	}
-	if err := os.MkdirAll(absDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create brain directory %q: %w", absDir, err)
+	if err := os.MkdirAll(absDest, 0o755); err != nil {
+		return nil, fmt.Errorf("create brain directory %q: %w", absDest, err)
 	}
 
-	files := map[string]string{
-		filepath.Join(absDir, "AGENTS.md"): `# Engineering Standards
-
-Write clean, modular, self-documenting code.
-
-## Core Principles
-
-- Keep functions small and single-purpose with shallow nesting.
-- Validate inputs explicitly at system boundaries.
-- Run tests, linters, and type-checks before finishing a task.
-`,
-		filepath.Join(absDir, "STYLE.md"): `# Personal Coding Style
-
-Customize this file with your personal preferences and conventions.
-
-## General
-
-- Prefer early returns over deeply nested conditionals.
-
-## Error Handling
-
-- Return explicit errors with context rather than swallowing failures.
-`,
-		filepath.Join(absDir, "skills", "code-review", "SKILL.md"): `---
-name: code-review
-description: Review diffs for correctness, edge cases, and adherence to personal coding style.
-profiles:
-  - review
----
-
-# Code Review
-
-1. Verify edge cases, error handling, and input validation.
-2. Check that new code follows STYLE.md and AGENTS.md conventions.
-3. Keep feedback concise and actionable.
-`,
+	realSrc, err := filepath.EvalSymlinks(srcBrainDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source brain %q: %w", srcBrainDir, err)
 	}
 
 	var created []string
-	for path, content := range files {
-		if _, err := os.Stat(path); err == nil {
-			continue
+	copyOne := func(rel string) error {
+		srcPath := filepath.Join(realSrc, filepath.FromSlash(rel))
+		info, statErr := os.Lstat(srcPath)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return nil
+			}
+			return statErr
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, fmt.Errorf("create directory for %q: %w", path, err)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to copy symlink %q", srcPath)
 		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			return nil, fmt.Errorf("write %q: %w", path, err)
+		dstPath := filepath.Join(absDest, filepath.FromSlash(rel))
+		if _, err := os.Lstat(dstPath); err == nil {
+			return nil
 		}
-		rel, _ := filepath.Rel(absDir, path)
+		if err := copyRegularFile(srcPath, dstPath); err != nil {
+			return err
+		}
 		created = append(created, rel)
+		return nil
 	}
+
+	if err := copyOne("AGENTS.md"); err != nil {
+		return nil, err
+	}
+	if err := copyOne("STYLE.md"); err != nil {
+		return nil, err
+	}
+
+	skillsSrc := filepath.Join(realSrc, "skills")
+	if info, statErr := os.Lstat(skillsSrc); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing to copy symlinked skills directory %q", skillsSrc)
+		}
+		if info.IsDir() {
+			err = filepath.WalkDir(skillsSrc, func(path string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.Type()&os.ModeSymlink != 0 {
+					return fmt.Errorf("refusing to copy symlink %q", path)
+				}
+				if d.IsDir() {
+					return nil
+				}
+				rel, relErr := filepath.Rel(realSrc, path)
+				if relErr != nil {
+					return relErr
+				}
+				return copyOne(filepath.ToSlash(rel))
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	sort.Strings(created)
 	return created, nil
+}
+
+func copyRegularFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Close()
 }
