@@ -179,4 +179,5 @@ Or pin MCP to a specific GitHub repo and branch:
 
 ## Related Documentation
 
+- [Usage & Step-by-Step Guide](./docs/usage.md)
 - [Architecture](./docs/architecture.md)
