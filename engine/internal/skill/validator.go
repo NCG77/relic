@@ -15,6 +15,8 @@ const (
 	MaxNameLength = 64
 	// MaxDescriptionLength is the maximum rune count allowed for skill descriptions.
 	MaxDescriptionLength = 1024
+	// MaxMarkdownBytes caps individual brain Markdown files to prevent memory DoS.
+	MaxMarkdownBytes = 5 << 20 // 5 MiB
 )
 
 var (
@@ -210,18 +212,30 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	}
 	var errs []ValidationError
 
-	agentsInfo, err := os.Stat(brain.AgentsPath)
+	agentsInfo, err := os.Lstat(brain.AgentsPath)
 	if err != nil {
 		errs = append(errs, ValidationError{
 			File:    brain.AgentsPath,
 			Field:   "AGENTS.md",
 			Message: fmt.Sprintf("missing or unreadable AGENTS.md: %v", err),
 		})
+	} else if agentsInfo.Mode()&os.ModeSymlink != 0 {
+		errs = append(errs, ValidationError{
+			File:    brain.AgentsPath,
+			Field:   "AGENTS.md",
+			Message: "AGENTS.md must not be a symlink",
+		})
 	} else if agentsInfo.IsDir() {
 		errs = append(errs, ValidationError{
 			File:    brain.AgentsPath,
 			Field:   "AGENTS.md",
 			Message: "AGENTS.md must be a file, not a directory",
+		})
+	} else if agentsInfo.Size() > MaxMarkdownBytes {
+		errs = append(errs, ValidationError{
+			File:    brain.AgentsPath,
+			Field:   "AGENTS.md",
+			Message: fmt.Sprintf("AGENTS.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
 		})
 	} else {
 		agentsData, readErr := os.ReadFile(brain.AgentsPath)
@@ -243,12 +257,24 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		}
 	}
 
-	if styleInfo, statErr := os.Stat(brain.StylePath); statErr == nil {
-		if styleInfo.IsDir() {
+	if styleInfo, statErr := os.Lstat(brain.StylePath); statErr == nil {
+		if styleInfo.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, ValidationError{
+				File:    brain.StylePath,
+				Field:   "STYLE.md",
+				Message: "STYLE.md must not be a symlink",
+			})
+		} else if styleInfo.IsDir() {
 			errs = append(errs, ValidationError{
 				File:    brain.StylePath,
 				Field:   "STYLE.md",
 				Message: "STYLE.md must be a file, not a directory",
+			})
+		} else if styleInfo.Size() > MaxMarkdownBytes {
+			errs = append(errs, ValidationError{
+				File:    brain.StylePath,
+				Field:   "STYLE.md",
+				Message: fmt.Sprintf("STYLE.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
 			})
 		} else {
 			styleData, readErr := os.ReadFile(brain.StylePath)
@@ -271,12 +297,20 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	}
 
 	skillsDir := filepath.Join(dir, "skills")
-	skillsInfo, err := os.Stat(skillsDir)
+	skillsInfo, err := os.Lstat(skillsDir)
 	if err != nil {
 		errs = append(errs, ValidationError{
 			File:    skillsDir,
 			Field:   "skills",
 			Message: fmt.Sprintf("missing or unreadable skills directory: %v", err),
+		})
+		return brain, errs, nil
+	}
+	if skillsInfo.Mode()&os.ModeSymlink != 0 {
+		errs = append(errs, ValidationError{
+			File:    skillsDir,
+			Field:   "skills",
+			Message: "skills directory must not be a symlink",
 		})
 		return brain, errs, nil
 	}
@@ -307,13 +341,31 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		skillDir := filepath.Join(skillsDir, entry.Name())
 		skillPath := filepath.Join(skillDir, "SKILL.md")
 
-		skillInfo, statErr := os.Stat(skillPath)
+		skillInfo, statErr := os.Lstat(skillPath)
 		if statErr != nil || skillInfo.IsDir() {
 			errs = append(errs, ValidationError{
 				Skill:   entry.Name(),
 				File:    skillPath,
 				Field:   "SKILL.md",
 				Message: "missing SKILL.md in skill directory",
+			})
+			continue
+		}
+		if skillInfo.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, ValidationError{
+				Skill:   entry.Name(),
+				File:    skillPath,
+				Field:   "SKILL.md",
+				Message: "SKILL.md must not be a symlink",
+			})
+			continue
+		}
+		if skillInfo.Size() > MaxMarkdownBytes {
+			errs = append(errs, ValidationError{
+				Skill:   entry.Name(),
+				File:    skillPath,
+				Field:   "SKILL.md",
+				Message: fmt.Sprintf("SKILL.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
 			})
 			continue
 		}
