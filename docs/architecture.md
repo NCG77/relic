@@ -1,90 +1,86 @@
 # Relic Architecture
 
-Relic is a Git-first personal AI engineering brain built as a single Go module (`github.com/NCG77/relic/engine`, Go 1.25). Any GitHub repository or local directory containing `AGENTS.md`, optional `STYLE.md`, and `skills/*/SKILL.md` acts as the single source of truth.
+Relic is a Git-first personal AI engineering brain built as a single Go module (`github.com/NCG77/relic/engine`, Go 1.25). `NCG77/relic` serves as the engine and `starter-brain/` blueprint; each user creates or clones their own isolated brain repository (`AGENTS.md`, optional `STYLE.md`, and `skills/*/SKILL.md`) with branches for different workflows.
 
 ## System Overview
 
 ```text
-Brain Repository (GitHub URL or local clone)
+Brain Repository (GitHub URL / branch / subpath, or local clone)
   ├── AGENTS.md                 (general engineering standards)
   ├── STYLE.md                  (personal coding style & preferences)
   └── skills/<name>/SKILL.md    (Agent Skills Spec v1 modules + references/assets)
          │
          ▼
   engine/cmd/relic (single Go binary)
-    ├── internal/config   ──► ~/.relic/config.json + ~/.relic/brains/<owner>/<repo>
-    ├── internal/gitops   ──► git clone / pull / add+commit / push
-    ├── internal/skill    ──► Parse & ValidateBrainDir (AGENTS.md, STYLE.md, skills/)
-    ├── internal/style    ──► AppendRule into STYLE.md sections
-    ├── internal/syncer   ──► Sync merged rules + skills to Claude, Cursor, Codex, Antigravity
+    ├── internal/starter  ──► Embedded starter-brain/ (go:embed) for offline `relic init`
+    ├── internal/config   ──► ~/.relic/config.json, sync-state.json (0600), branch cache & TTL
+    ├── internal/gitops   ──► Hardened git clone/pull/switch/commit/push/exclude helpers
+    ├── internal/skill    ──► Parse & ValidateBrainDir (symlink & 5 MiB size guards)
+    ├── internal/style    ──► AppendRule, ForgetRule, ReplaceRule, CheckBudget (atomic writes)
+    ├── internal/syncer   ──► Sync (--exclude via .git/info/exclude) & surgical Unsync
     ├── internal/compiler ──► Compile dist/{brain-full.md, llms.txt, profiles/*.md}
-    └── mcp.go            ──► Local stdio MCP server (mcp.StdioTransport)
+    └── mcp.go            ──► Local stdio MCP server (mcp.StdioTransport, 7 tools)
 ```
 
 ## Packages
 
 ### 1. Skill Parser & Validator (`engine/internal/skill`)
 
-- **`parser.go`**: `ParseFile` and `Parse` strip UTF-8 BOM (`\uFEFF`), normalize `\r\n`/`\r` to `\n`, require opening and closing `---` YAML frontmatter delimiters, unmarshal `Frontmatter` (`name`, `description`, `license`, `profiles`, `disable-model-invocation`), and preserve the trimmed Markdown body.
-- **`validator.go`**: `ValidateBrainDir(dir)` requires a readable, non-empty `AGENTS.md` and a `skills/` directory, optionally loads `STYLE.md`, and validates every subdirectory under `skills/` (sorted alphabetically):
-  - `name`: `^[a-z0-9]+(-[a-z0-9]+)*$`, `<= 64` runes/bytes, must match parent folder name, unique across the brain.
-  - `description`: non-empty, `<= 1024` runes.
-  - `profiles`: each slug `<= 64` chars, matching `^[a-z0-9]+([_-][a-z0-9]+)*$`, no path traversal characters.
-  - `body`: non-empty Markdown body.
+- **`parser.go`**: `ParseFile` and `Parse` strip UTF-8 BOM (`\uFEFF`), normalize `\r\n`/`\r` to `\n`, require opening and closing `---` YAML frontmatter delimiters, unmarshal `Frontmatter`, and preserve the trimmed Markdown body.
+- **`validator.go`**: `ValidateBrainDir(dir)` requires a non-empty `AGENTS.md` and a `skills/` directory, optionally loads `STYLE.md`, uses `os.Lstat` to reject symlinks on `AGENTS.md`, `STYLE.md`, `skills/`, and `SKILL.md`, and enforces `MaxMarkdownBytes` (`5 MiB`).
 - `Brain.CombinedInstructions()` merges `AGENTS.md` and `STYLE.md` into a single Markdown document used by both `syncer` and `compiler`.
 
-### 2. Config & Source Resolution (`engine/internal/config`)
+### 2. Config, Source Resolution & TTL Cache (`engine/internal/config`)
 
-- Stores configuration in `$RELIC_HOME/config.json` (defaults to `~/.relic/config.json`).
-- `ParseSource(raw)` accepts:
+- Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
+- `ParseSource(raw, branchOverride)` accepts:
   - `https://github.com/<owner>/<repo>[.git]`
-  - `git@github.com:<owner>/<repo>.git`
-  - `<owner>/<repo>` slugs (when no matching relative local directory exists)
-  - Any local directory path (resolved via `filepath.Abs`)
-- Remote GitHub repositories are cached under `$RELIC_HOME/brains/<owner>/<repo>`.
+  - `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]` (`<branch>` is parsed as a single path segment; use `owner/repo@<branch>` or `--branch <branch>` for slash-containing branch names)
+  - `git@github.com:<owner>/<repo>[.git]` (normalized to `https://github.com/<owner>/<repo>.git` for cloning)
+  - `<owner>/<repo>[@<branch>]` slugs (when no matching relative local directory exists)
+  - Local directory paths (resolved via `filepath.Abs`)
+- Rejects `http://`, non-`github.com` hosts, `ext::`/`fd::`/`git::` transports, leading `-`, `..` traversal, and invalid Git ref characters.
+- Remote repositories cache under `$RELIC_HOME/brains/<owner>/<repo>[@<sanitized-branch-key>]` (hashing non-alphanumeric branches like `feat/go` to prevent collisions or nested directories) with `DefaultCacheTTL = 5m`.
+- `ResolveBrainSubdir(repoRoot, explicitSubpath)` supports explicit subpaths (verified against symlink escapes via `filepath.EvalSymlinks` + `IsWithinDir`) and auto-detects `starter-brain/AGENTS.md` when root `AGENTS.md` is absent.
 
-### 3. Git Operations (`engine/internal/gitops`)
+### 3. Hardened Git Operations (`engine/internal/gitops`)
 
-Wraps the local `git` CLI cleanly without storing credentials inside Relic:
-- `CloneOrPull(repoURL, destDir)`: `git clone --depth 1` on first use, or `git pull --ff-only` when cached.
-- `CommitFile(repoDir, relPath, message)`: stages `relPath` (used for `STYLE.md`) and creates a local commit only when `repoDir` is a Git working tree with staged diffs.
-- `Pull(repoDir)` / `Push(repoDir)`: explicit remote synchronization controlled by the user.
+Wraps the local `git` CLI with:
+- `GIT_TERMINAL_PROMPT=0` so stdio MCP never blocks on prompts.
+- `-c core.hooksPath=`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`.
+- `--no-recurse-submodules`, `--branch=<branch>`, and `--` option terminators on `clone`, `add`, and `diff --cached`.
+- `CloneOrPull` performs shallow single-branch clones and enforces TTL caching unless `force` is true; `SwitchBranch` switches local branches (rejecting leading `-`); `ExcludeFile` uses `git rev-parse --git-path info/exclude` for worktree compatibility; `CommitFile` validates clean relative paths and commits only when staged diffs exist.
 
 ### 4. Personal Coding Style Store (`engine/internal/style`)
 
-- `AppendRule(stylePath, section, rule)` creates `STYLE.md` if absent, locates `## <section>` (case-insensitive, defaulting to `## General`, or creates a new `## <section>` block), deduplicates existing bullet items, and appends `- <rule>`.
-- Both `relic learn` and the MCP `save_style_rule` tool call `AppendRule` followed by `gitops.CommitFile(..., "STYLE.md", "style: <rule>")`.
+- Rejects control characters, newlines (`\r`/`\n`), and rules exceeding `MaxRuleLength` (`500` chars).
+- Writes atomically via temp file + rename and refuses symlinks.
+- Provides `AppendRule`, `ForgetRule`, `ReplaceRule`, `ListRules`, `CountRules`, and `CheckBudget` (`MaxRecommendedRules = 40`, `MaxRecommendedLines = 100`).
+- Ambiguous substring matches in `ForgetRule` and `ReplaceRule` return an error listing candidates rather than modifying unintended rules.
 
 ### 5. Multi-Agent Syncer (`engine/internal/syncer`)
 
-`Sync(brain, opts)` distributes `brain.CombinedInstructions()` and active skill directories (skipping `disable-model-invocation: true` skills, copying `SKILL.md` plus `references/`, `assets/`, `scripts/`) across:
+- `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths.
+- Uses `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`; writes `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter.
+- `--exclude` writes a `# relic:start` / `# relic:end` block into `.git/info/exclude` (merging with previously synced paths from `sync-state.json`).
+- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes only skill directories recorded in `sync-state.json`, and removes the Relic block from `.git/info/exclude`.
 
-| Agent | `--project` Targets | `--global` Targets |
-| :--- | :--- | :--- |
-| **Codex / Universal** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
-| **Claude Code** | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
-| **Cursor** | `.cursor/rules/relic.mdc`, `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
-| **Antigravity** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/antigravity/skills/<name>/` |
+### 6. Embedded Starter Blueprint (`engine/internal/starter`)
 
-- Instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) use `<!-- relic:start -->` / `<!-- relic:end -->` markers so project-specific instructions outside those markers are preserved on re-sync. Cursor project rules are written to `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter.
-- Sync skips overwriting `brain.AgentsPath` if `relic sync --project` is run directly inside the brain repository itself.
-
-### 6. Compiler (`engine/internal/compiler`)
-
-`Compile(brainDir, outDir)` validates the brain and writes static bundles into `outDir` (default `dist`):
-- `brain-full.md`: `CombinedInstructions()` followed by all active skills (`disable-model-invocation: false`).
-- `llms.txt`: Title/summary from `AGENTS.md`, link to `brain-full.md`, all skills (marking `manual-only` when `disable-model-invocation: true`), and profile links.
-- `profiles/<profile>.md`: `CombinedInstructions()` followed by active skills tagged with `<profile>`.
+- Embeds `engine/internal/starter/brain/` via `//go:embed all:brain` so `relic init` works offline and via `go install` / release binaries without requiring a local clone of `NCG77/relic`.
 
 ### 7. Unified CLI & Local Stdio MCP (`engine/cmd/relic`)
 
-- `main.go` + `resolve.go`: CLI subcommands (`init`, `use`, `sync`, `learn`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`).
+- `main.go` + `resolve.go`: CLI subcommands (`init`, `use`, `sync`, `unsync`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
-  - `get_style(source?)`
-  - `list_skills(source?)`
-  - `load_skill(skill_name, source?)`
-  - `load_profile(profile, source?)`
-  - `save_style_rule(rule, section?)`
+  - Read tools (support `source?`, `branch?`, `refresh?`): `get_style`, `list_skills`, `load_skill`, `load_profile`.
+  - Write tools (scoped to server `--source`/`--branch` defaults when set, or otherwise the active configured brain): `save_style_rule`, `replace_style_rule`, `forget_style_rule`.
+  - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
+
+### 8. CI & Release Automation (`.github/workflows/`)
+
+- `ci.yml`: Least-privilege (`contents: read`) workflow running `go vet`, `go test`, `go build`, and `validate ../starter-brain`.
+- `release.yml`: Tag-triggered (`v*`, `contents: write`) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w"`, and SHA-256 `checksums.txt`.
 
 ## References
 
@@ -94,6 +90,8 @@ Wraps the local `git` CLI cleanly without storing credentials inside Relic:
 - [Git Operations](../engine/internal/gitops/gitops.go)
 - [Style Store](../engine/internal/style/style.go)
 - [Agent Syncer](../engine/internal/syncer/syncer.go)
+- [Embedded Starter](../engine/internal/starter/starter.go)
 - [Skill Validator](../engine/internal/skill/validator.go)
 - [Brain Compiler](../engine/internal/compiler/compiler.go)
-- [Starter Brain](../starter-brain/AGENTS.md)
+- [CI Workflow](../.github/workflows/ci.yml)
+- [Release Workflow](../.github/workflows/release.yml)
