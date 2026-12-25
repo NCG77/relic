@@ -50,7 +50,8 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	}
 	sort.Strings(profileNames)
 
-	brainFullContent := renderCompiledBundle(brain.AgentsMD, activeSkills)
+	combinedInstructions := brain.CombinedInstructions()
+	brainFullContent := renderCompiledBundle(combinedInstructions, activeSkills)
 	brainFullPath := filepath.Join(outDir, "brain-full.md")
 	if err := os.WriteFile(brainFullPath, []byte(brainFullContent), 0o644); err != nil {
 		return nil, fmt.Errorf("write %q: %w", brainFullPath, err)
@@ -69,7 +70,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			return nil, fmt.Errorf("create profiles directory %q: %w", profilesDir, err)
 		}
 		for _, profile := range profileNames {
-			content := renderCompiledBundle(brain.AgentsMD, profileMap[profile])
+			content := renderCompiledBundle(combinedInstructions, profileMap[profile])
 			profilePath := filepath.Join(profilesDir, profile+".md")
 			if err := os.WriteFile(profilePath, []byte(content), 0o644); err != nil {
 				return nil, fmt.Errorf("write %q: %w", profilePath, err)

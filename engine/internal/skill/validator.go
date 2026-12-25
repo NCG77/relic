@@ -48,12 +48,33 @@ func (e ValidationError) Error() string {
 	return e.Message
 }
 
-// Brain represents a validated brain directory containing AGENTS.md and its skills.
+// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, and its skills.
 type Brain struct {
 	Dir        string
 	AgentsPath string
 	AgentsMD   string
+	StylePath  string
+	StyleMD    string
 	Skills     []*Skill
+}
+
+// CombinedInstructions returns AGENTS.md merged with STYLE.md (when present).
+func (b *Brain) CombinedInstructions() string {
+	if b == nil {
+		return ""
+	}
+	agents := strings.TrimRight(b.AgentsMD, "\n")
+	style := strings.TrimSpace(b.StyleMD)
+	if style == "" {
+		if agents == "" {
+			return ""
+		}
+		return agents + "\n"
+	}
+	if agents == "" {
+		return style + "\n"
+	}
+	return agents + "\n\n" + style + "\n"
 }
 
 // ValidateSkill validates a parsed Skill against the Agent Skills Spec.
@@ -172,7 +193,7 @@ func validateProfiles(s *Skill) []ValidationError {
 	return errs
 }
 
-// ValidateBrainDir validates AGENTS.md and all skills/*/SKILL.md files under dir.
+// ValidateBrainDir validates AGENTS.md, optional STYLE.md, and all skills/*/SKILL.md files under dir.
 func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -185,6 +206,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	brain := &Brain{
 		Dir:        filepath.Clean(dir),
 		AgentsPath: filepath.Join(dir, "AGENTS.md"),
+		StylePath:  filepath.Join(dir, "STYLE.md"),
 	}
 	var errs []ValidationError
 
@@ -219,6 +241,33 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 				})
 			}
 		}
+	}
+
+	if styleInfo, statErr := os.Stat(brain.StylePath); statErr == nil {
+		if styleInfo.IsDir() {
+			errs = append(errs, ValidationError{
+				File:    brain.StylePath,
+				Field:   "STYLE.md",
+				Message: "STYLE.md must be a file, not a directory",
+			})
+		} else {
+			styleData, readErr := os.ReadFile(brain.StylePath)
+			if readErr != nil {
+				errs = append(errs, ValidationError{
+					File:    brain.StylePath,
+					Field:   "STYLE.md",
+					Message: fmt.Sprintf("cannot read STYLE.md: %v", readErr),
+				})
+			} else {
+				brain.StyleMD = normalizeLineEndings(strings.TrimPrefix(string(styleData), "\uFEFF"))
+			}
+		}
+	} else if !os.IsNotExist(statErr) {
+		errs = append(errs, ValidationError{
+			File:    brain.StylePath,
+			Field:   "STYLE.md",
+			Message: fmt.Sprintf("cannot stat STYLE.md: %v", statErr),
+		})
 	}
 
 	skillsDir := filepath.Join(dir, "skills")
