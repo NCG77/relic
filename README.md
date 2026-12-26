@@ -27,17 +27,30 @@ Your Brain Repo (or NCG77/relic starter-brain blueprint)
 
 ### 1. Install `relic`
 
-**From GitHub Releases (no Go required):**
-Download the binary for your OS/architecture (`windows`, `darwin`, `linux` — `amd64`/`arm64`) from [Releases](https://github.com/NCG77/relic/releases), verify against `checksums.txt`, and place it on your `PATH`.
+**Option A — Prebuilt Binary (no Go required):**
+Download the binary for your OS/architecture from [Releases](https://github.com/NCG77/relic/releases), verify its SHA-256 against `checksums.txt`, rename it to `relic` (or `relic.exe`), and place it on your `PATH`.
 
-**Or build from source (Go 1.25+ and Git):**
+**Option B — Direct `go install` (Go 1.25+ and Git):**
+
+```bash
+go install github.com/NCG77/relic/engine/cmd/relic@latest
+```
+
+**Option C — Build from source (Go 1.25+ and Git):**
 
 ```bash
 cd engine
-go install ./cmd/relic
-# or build locally:
-go build -o relic ./cmd/relic
+go build -trimpath -ldflags="-s -w" -o relic ./cmd/relic
 ```
+
+On Windows PowerShell:
+
+```powershell
+cd engine
+go build -trimpath -ldflags="-s -w" -o relic.exe ./cmd/relic
+```
+
+See [docs/usage.md](./docs/usage.md) for checksum verification, `PATH` setup, and publishing GitHub Releases.
 
 ### 2. Create or Select Your Personal Brain Repo
 

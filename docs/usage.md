@@ -27,23 +27,68 @@ No web app, no database, and no background HTTP server required.
 
 ## Step 1: Install `relic`
 
-### Option A — Prebuilt Binary (No Go Required)
-1. Download the binary for your OS and architecture (`windows`, `darwin`, `linux` — `amd64` / `arm64`) from [Releases](https://github.com/NCG77/relic/releases).
-2. Verify its SHA-256 hash against `checksums.txt`.
-3. Put `relic` (or `relic.exe`) on your `PATH`.
+### Option A — Prebuilt Binary from GitHub Releases (No Go Required)
 
-### Option B — Build from Source
+1. Go to [GitHub Releases](https://github.com/NCG77/relic/releases) and download the binary matching your OS and architecture plus `checksums.txt`:
+   - Windows: `relic_<version>_windows_amd64.exe` or `relic_<version>_windows_arm64.exe`
+   - macOS: `relic_<version>_darwin_arm64` (Apple Silicon) or `relic_<version>_darwin_amd64` (Intel)
+   - Linux: `relic_<version>_linux_amd64` or `relic_<version>_linux_arm64`
+2. Verify the SHA-256 hash against `checksums.txt`:
+
+   **Windows (PowerShell):**
+   ```powershell
+   Get-FileHash .\relic_v0.1.0_windows_amd64.exe -Algorithm SHA256
+   Get-Content .\checksums.txt | Select-String "windows_amd64"
+   ```
+
+   **Linux / macOS:**
+   ```bash
+   # Linux
+   sha256sum -c --ignore-missing checksums.txt
+   # macOS
+   shasum -a 256 relic_v0.1.0_darwin_arm64
+   grep darwin_arm64 checksums.txt
+   ```
+
+3. Rename and place the binary on your `PATH`:
+
+   **Windows (PowerShell):**
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
+   Move-Item .\relic_v0.1.0_windows_amd64.exe "$HOME\.local\bin\relic.exe"
+   # Add $HOME\.local\bin to your user PATH if not already present, then reopen terminal
+   ```
+
+   **Linux / macOS:**
+   ```bash
+   chmod +x ./relic_v0.1.0_darwin_arm64
+   sudo mv ./relic_v0.1.0_darwin_arm64 /usr/local/bin/relic
+   ```
+
+### Option B — Direct `go install` (Go 1.25+ & Git)
+
+```bash
+go install github.com/NCG77/relic/engine/cmd/relic@latest
+```
+
+Make sure your Go bin directory (`go env GOBIN` if set, otherwise `go env GOPATH`/bin) is on your `PATH`. Because `engine` is a subdirectory module and release tags use `v*` (not `engine/v*`), `@latest` installs the latest commit on the default branch.
+
+### Option C — Build from Source (Go 1.25+ & Git)
+
+**macOS / Linux:**
 ```bash
 git clone https://github.com/NCG77/relic.git
 cd relic/engine
-go install ./cmd/relic
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o relic ./cmd/relic
 ```
 
-On Windows PowerShell:
+**Windows (PowerShell):**
 ```powershell
 git clone https://github.com/NCG77/relic.git
 cd relic\engine
-go build -o relic.exe ./cmd/relic
+$env:CGO_ENABLED = "0"
+go build -trimpath -ldflags="-s -w" -o relic.exe ./cmd/relic
+Remove-Item Env:CGO_ENABLED
 ```
 
 Verify installation:
@@ -175,6 +220,8 @@ Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent 
 }
 ```
 
+*(On Windows, if `relic.exe` is not on your `PATH`, pass the full path as `"command"`, e.g. `"C:\\Users\\you\\.local\\bin\\relic.exe"`.)*
+
 Pin to a specific repo and branch directly:
 ```json
 {
@@ -263,6 +310,19 @@ relic validate ./my-brain
 # Compile portable Markdown bundles (brain-full.md, llms.txt, profiles/*.md)
 relic compile ./my-brain --out dist
 ```
+
+---
+
+## Publishing a GitHub Release (Maintainers)
+
+`.github/workflows/release.yml` automatically builds all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generates `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
+
+```bash
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+*(Ensure **Settings → Actions → General → Workflow permissions** allows read and write permissions for workflows on GitHub.)*
 
 ---
 
