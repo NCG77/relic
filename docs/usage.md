@@ -338,4 +338,5 @@ git push origin v0.1.1
 ## Further Reading
 
 - [README](../README.md)
+- [Complete Command Reference](./commands.md)
 - [Architecture Specification](./architecture.md)
