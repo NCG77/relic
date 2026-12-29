@@ -34,7 +34,7 @@ const (
 	AgentClaude Agent = "claude"
 	// AgentCursor targets .cursor/rules/relic.mdc / .cursor/skills (project) or ~/.cursor/skills (global).
 	AgentCursor Agent = "cursor"
-	// AgentAntigravity targets AGENTS.md / .agents/skills (project) or ~/.gemini/GEMINI.md / ~/.gemini/antigravity/skills (global).
+	// AgentAntigravity targets AGENTS.md / .agents/skills (project) or ~/.gemini/GEMINI.md / ~/.gemini/config/skills (global).
 	AgentAntigravity Agent = "antigravity"
 )
 
@@ -206,7 +206,7 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 				addSkillRoot(filepath.Join(homeDir, ".cursor", "skills"))
 			case AgentAntigravity:
 				addInstr(filepath.Join(homeDir, ".gemini", "GEMINI.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".gemini", "antigravity", "skills"))
+				addSkillRoot(filepath.Join(homeDir, ".gemini", "config", "skills"))
 			}
 		}
 	}
