@@ -133,7 +133,7 @@ relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 | `claude` | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
 | `cursor` | `.cursor/rules/relic.mdc`, `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
 | `codex` | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
-| `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/antigravity/skills/<name>/` |
+| `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
 ### `relic unsync`
 Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (if it has Relic's header), skill folders tracked in `$RELIC_HOME/sync-state.json`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).

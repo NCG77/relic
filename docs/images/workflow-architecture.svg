@@ -146,7 +146,7 @@
     <!-- Antigravity -->
     <rect x="16" y="278" width="216" height="60" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
     <text x="30" y="303" class="sans" font-size="13.5" font-weight="600" fill="#f0f6fc">Antigravity</text>
-    <text x="30" y="323" class="mono" font-size="11" fill="#8b949e">GEMINI.md · antigravity/skills</text>
+    <text x="30" y="323" class="mono" font-size="11" fill="#8b949e">GEMINI.md · config/skills</text>
   </g>
 
   <!-- Arrow 3 -> 4 -->

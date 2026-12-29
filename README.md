@@ -103,7 +103,7 @@ relic unsync --project
 | **Codex / Universal** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
 | **Claude Code** | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
 | **Cursor** | `.cursor/rules/relic.mdc` (`alwaysApply: true`), `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
-| **Antigravity** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/antigravity/skills/<name>/` |
+| **Antigravity** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
 Relic wraps injected rules in `<!-- relic:start -->` / `<!-- relic:end -->` markers so existing instructions in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are preserved.
 
@@ -195,3 +195,4 @@ Or pin MCP to a specific GitHub repo and branch:
 - [Usage & Step-by-Step Guide](./docs/usage.md)
 - [Complete Command Reference](./docs/commands.md)
 - [Architecture](./docs/architecture.md)
+- [License (MIT)](./LICENSE)
