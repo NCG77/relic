@@ -10,17 +10,19 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | :--- | :--- | :--- |
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--exclude] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
-| `unsync` | `relic unsync [--project \| --global] [--agents <list>]` | `--project` default; `-g` for `--global` |
+| `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
 | `replace` | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place |
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
-| `pull` | `relic pull` | Fast-forward pulls active brain and updates cache timestamp |
+| `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
-| `status` | `relic status` | Shows active brain, branch, origin, cache TTL, style budget, and skills |
+| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, and skills |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`) |
-| `mcp` | `relic mcp [--source <url\|path>] [--branch <b>]` | `-b` alias for `--branch`; runs over `stdin`/`stdout` |
+| `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
+| `version` | `relic version` | Aliases: `-v`, `--version` |
 | `help` | `relic help` / `relic --help` / `relic <cmd> --help` | `-h` / `--help` |
 
 ---
@@ -62,7 +64,7 @@ relic init work-brain --from owner/my-brain -b work
 ```
 
 ### `relic use`
-Register a local clone or clone/pull a public GitHub repo (cached with a **5-minute TTL**).
+Register a local clone or clone a public GitHub repo (**stays pinned** at the cloned commit — no silent auto-pull).
 
 ```bash
 # Local brain repo
@@ -82,7 +84,7 @@ relic use https://github.com/owner/repo/tree/work/my-brain
 # SSH URL
 relic use git@github.com:owner/my-brain.git
 
-# Bypass 5-minute TTL cache and force a git pull
+# Explicitly pull latest updates from origin
 relic use NCG77/relic@personal --refresh
 ```
 
@@ -91,9 +93,10 @@ relic use NCG77/relic@personal --refresh
 ### `relic status` / `relic pull` / `relic push`
 
 ```bash
-relic status    # Inspect active brain path, branch, origin, last pull, style rules & budget, skills
-relic pull      # Force fast-forward git pull on active brain and refresh TTL timestamp
-relic push      # Push local STYLE.md commits to origin
+relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills
+relic pull --dry-run   # Fetch & print incoming commits + diff stat without applying
+relic pull             # Fetch, print incoming commits + diff stat, and fast-forward
+relic push             # Push local STYLE.md commits to origin
 ```
 
 ---
@@ -124,6 +127,12 @@ relic sync --project --exclude --profile planning
 relic sync --project --exclude --profile security
 relic sync --project --exclude --profile review
 
+# Explicitly overwrite existing unmanaged skill dirs with the same name
+relic sync --project --force
+
+# Explicitly copy scripts/ and executable/script files from skills (skipped by default)
+relic sync --project --allow-scripts
+
 # One-off sync from another repo/branch without switching active brain
 relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 ```
@@ -136,7 +145,7 @@ relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 | `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
 ### `relic unsync`
-Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (if it has Relic's header), skill folders tracked in `$RELIC_HOME/sync-state.json`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
+Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (if it has Relic's header), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
 
 ```bash
 relic unsync --project
@@ -191,8 +200,11 @@ relic compile ./my-brain -o build/brain
 ## Local Stdio MCP Server (`relic mcp`)
 
 ```bash
-# Serve active brain over stdin/stdout
+# Serve active brain over stdin/stdout (read-only by default: 4 tools)
 relic mcp
+
+# Opt into STYLE.md write tools (save_style_rule, replace_style_rule, forget_style_rule)
+relic mcp --allow-writes
 
 # Pin default source and branch
 relic mcp --source NCG77/relic --branch personal
@@ -216,15 +228,15 @@ relic mcp --source ./my-brain -b work
 
 ### MCP Tools
 
-| Tool | Arguments | Behavior |
-| :--- | :--- | :--- |
-| `get_style` | `source?`, `branch?`, `refresh?` | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
-| `list_skills` | `source?`, `branch?`, `refresh?` | Lists skill names, descriptions, profiles, and manual-only flags. |
-| `load_skill` | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
-| `load_profile` | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills matching `<profile>`. |
-| `save_style_rule` | `rule`, `section?` | Appends a single-line rule to `STYLE.md` and commits locally. |
-| `replace_style_rule` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
-| `forget_style_rule` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
+| Tool | Mode | Arguments | Behavior |
+| :--- | :--- | :--- | :--- |
+| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
+| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists skill names, descriptions, profiles, and manual-only flags. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
+| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills matching `<profile>`. |
+| `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a single-line rule to `STYLE.md` and commits locally. |
+| `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
+| `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
 
 *(Write tools always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
 
@@ -235,9 +247,9 @@ relic mcp --source ./my-brain -b work
 | Variable / Path | Purpose |
 | :--- | :--- |
 | `RELIC_HOME` | Override Relic config and cache directory (defaults to `~/.relic`). |
-| `$RELIC_HOME/config.json` | Active brain pointer, registered brains, and TTL timestamps (`0600` perms). |
+| `$RELIC_HOME/config.json` | Active brain pointer, registered brains, and last pull timestamps (`0600` perms). |
 | `$RELIC_HOME/sync-state.json` | Tracks Relic-synced files and skill dirs for surgical `unsync` (`0600` perms). |
-| `$RELIC_HOME/brains/<owner>/<repo>[@<key>]` | Cached shallow clones of remote GitHub brain repos (`5m` TTL). |
+| `$RELIC_HOME/brains/<owner>/<repo>[@<key>]` | Pinned shallow clones of remote GitHub brain repos (updated only via `relic pull` / `--refresh`). |
 
 ---
 

@@ -11,7 +11,7 @@ No web app, no database, and no background HTTP server required.
 ![Relic Workflow Architecture](./images/workflow-architecture.svg)
 
 1. **Brain Repo (GitHub or Local Clone):** Holds `AGENTS.md`, `STYLE.md`, and `skills/*/SKILL.md` (with optional branches like `main`, `work`, or `frontend`).
-2. **`relic` CLI (Single Go Binary):** Clones/caches remote repos (5-minute TTL), validates specs, manages `STYLE.md`, syncs files into coding agents, and runs a local `stdio` MCP server.
+2. **`relic` CLI (Single Go Binary):** Clones and pins remote repos (manual `relic pull --dry-run` / `relic pull` with diff), validates specs, manages `STYLE.md`, safely syncs skills (`.relic-managed`, skips `scripts/` by default), and runs a read-only local `stdio` MCP server (`--allow-writes` opt-in).
 3. **Coding Agents:** Read synced rules/skills directly from disk **or** call `relic mcp` over `stdin`/`stdout`.
 4. **Memory Feedback Loop:** Whenever you correct the AI or run `relic learn`, `STYLE.md` updates atomically and commits locally — run `relic push` whenever you want to publish changes to GitHub.
 
@@ -150,12 +150,14 @@ relic use ./my-brain
 # Switch branches on your local brain repo
 relic use ./my-brain --branch work
 
-# Use any public GitHub repo directly (cached under ~/.relic/brains/ with a 5m TTL)
+# Use any public GitHub repo directly (stored under ~/.relic/brains/, stays pinned)
 relic use https://github.com/NCG77/relic            # auto-detects starter-brain/
 relic use owner/my-brain@work                       # specific branch
 relic use https://github.com/owner/repo/tree/work/my-brain  # branch + subpath
 
-# Force refresh ignoring the 5-minute TTL cache
+# Preview or apply remote updates explicitly (never auto-pulls silently)
+relic pull --dry-run
+relic pull
 relic use owner/my-brain@work --refresh
 ```
 
@@ -186,6 +188,12 @@ relic sync --project --exclude
 # Sync globally into user home directories
 relic sync --global
 
+# Opt into overwriting existing unmanaged skill folders (skipped by default)
+relic sync --project --force
+
+# Opt into copying scripts/ and executable files from skills (skipped by default)
+relic sync --project --allow-scripts
+
 # Filter specific agents or skill profile
 relic sync --project --agents claude,cursor --profile coding
 ```
@@ -207,7 +215,7 @@ relic unsync --global
 
 ### Option B — Local Stdio MCP (`relic mcp`)
 
-Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent spawns `relic mcp` directly over `stdin`/`stdout` — no ports or background processes:
+Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent spawns `relic mcp` directly over `stdin`/`stdout` in **read-only mode by default** — no ports or background processes:
 
 ```json
 {
@@ -222,33 +230,33 @@ Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent 
 
 *(On Windows, if `relic.exe` is not on your `PATH`, pass the full path as `"command"`, e.g. `"C:\\Users\\you\\.local\\bin\\relic.exe"`.)*
 
-Pin to a specific repo and branch directly:
+Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want the AI to edit `STYLE.md`:
 ```json
 {
   "mcpServers": {
     "relic": {
       "command": "relic",
-      "args": ["mcp", "--source", "owner/my-brain", "--branch", "work"]
+      "args": ["mcp", "--source", "owner/my-brain", "--branch", "work", "--allow-writes"]
     }
   }
 }
 ```
 
-| MCP Tool | Arguments | What It Does |
-| :--- | :--- | :--- |
-| `get_style` | `source?`, `branch?`, `refresh?` | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
-| `list_skills` | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
-| `load_skill` | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
-| `load_profile` | `profile`, `source?`, `branch?`, `refresh?` | Loads merged instructions + all active skills tagged with `<profile>`. |
-| `save_style_rule` | `rule`, `section?` | Appends a rule to `STYLE.md` and creates a local `git commit`. |
-| `replace_style_rule` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
-| `forget_style_rule` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
+| MCP Tool | Mode | Arguments | What It Does |
+| :--- | :--- | :--- | :--- |
+| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
+| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
+| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Loads merged instructions + all active skills tagged with `<profile>`. |
+| `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a rule to `STYLE.md` and creates a local `git commit`. |
+| `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
+| `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
 
 ---
 
 ## Step 5: Save & Evolve Your Coding Style (`STYLE.md`)
 
-From the terminal (or by telling your AI *"remember I prefer early returns"* when MCP is connected):
+From the terminal (or by telling your AI *"remember I prefer early returns"* when MCP is connected with `--allow-writes`):
 
 ```bash
 # Add a new rule
@@ -329,9 +337,11 @@ git push origin v0.1.1
 ## Security Built-In
 
 - Accepts only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
-- Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `--no-recurse-submodules` on `clone`/`pull`, strict branch/subpath checks, and disabled `ext`/`fd` protocols in `runGit`.
+- Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `submodule.recurse=false`, `--no-recurse-submodules` on `clone`/`fetch`, strict branch/subpath checks, and disabled `ext`/`fd` protocols in `runGit`.
 - Symlinks are rejected across brain validation, skill syncing, blueprint copying, and `load_skill`, with a `5 MiB` file-size cap on brain Markdown files.
-- `relic unsync` removes only Relic-tracked skills recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions).
+- `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force` is passed) and skips `scripts/` plus executable/script files (unless `--allow-scripts` is passed).
+- `relic unsync` removes only Relic-tracked, `.relic-managed` skill folders recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions).
+- Remote brains stay pinned until you run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`; `relic mcp` is read-only unless `--allow-writes` is passed.
 
 ---
 

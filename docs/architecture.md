@@ -13,13 +13,13 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
          ▼
   engine/cmd/relic (single Go binary)
     ├── internal/starter  ──► Embedded starter-brain/ (go:embed) for offline `relic init`
-    ├── internal/config   ──► ~/.relic/config.json, sync-state.json (0600), branch cache & TTL
-    ├── internal/gitops   ──► Hardened git clone/pull/switch/commit/push/exclude helpers
+    ├── internal/config   ──► ~/.relic/config.json, sync-state.json (0600), branch cache
+    ├── internal/gitops   ──► Hardened git clone/pinned pull-with-diff/switch/commit/push/exclude
     ├── internal/skill    ──► Parse & ValidateBrainDir (symlink & 5 MiB size guards)
     ├── internal/style    ──► AppendRule, ForgetRule, ReplaceRule, CheckBudget (atomic writes)
-    ├── internal/syncer   ──► Sync (--exclude via .git/info/exclude) & surgical Unsync
+    ├── internal/syncer   ──► Safe Sync (.relic-managed, no scripts default, --exclude) & Unsync
     ├── internal/compiler ──► Compile dist/{brain-full.md, llms.txt, profiles/*.md}
-    └── mcp.go            ──► Local stdio MCP server (mcp.StdioTransport, 7 tools)
+    └── mcp.go            ──► Local stdio MCP server (read-only default; --allow-writes)
 ```
 
 ## Packages
@@ -30,7 +30,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
 - **`validator.go`**: `ValidateBrainDir(dir)` requires a non-empty `AGENTS.md` and a `skills/` directory, optionally loads `STYLE.md`, uses `os.Lstat` to reject symlinks on `AGENTS.md`, `STYLE.md`, `skills/`, and `SKILL.md`, and enforces `MaxMarkdownBytes` (`5 MiB`).
 - `Brain.CombinedInstructions()` merges `AGENTS.md` and `STYLE.md` into a single Markdown document used by both `syncer` and `compiler`.
 
-### 2. Config, Source Resolution & TTL Cache (`engine/internal/config`)
+### 2. Config, Source Resolution & Branch Cache (`engine/internal/config`)
 
 - Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
 - `ParseSource(raw, branchOverride)` accepts:
@@ -40,7 +40,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
   - `<owner>/<repo>[@<branch>]` slugs (when no matching relative local directory exists)
   - Local directory paths (resolved via `filepath.Abs`)
 - Rejects `http://`, non-`github.com` hosts, `ext::`/`fd::`/`git::` transports, leading `-`, `..` traversal, and invalid Git ref characters.
-- Remote repositories cache under `$RELIC_HOME/brains/<owner>/<repo>[@<sanitized-branch-key>]` (hashing non-alphanumeric branches like `feat/go` to prevent collisions or nested directories) with `DefaultCacheTTL = 5m`.
+- Remote repositories cache under `$RELIC_HOME/brains/<owner>/<repo>[@<sanitized-branch-key>]` (hashing non-alphanumeric branches like `feat/go` to prevent collisions or nested directories). Clones stay pinned at their current commit until updated explicitly via `relic pull` or `--refresh`.
 - `ResolveBrainSubdir(repoRoot, explicitSubpath)` supports explicit subpaths (verified against symlink escapes via `filepath.EvalSymlinks` + `IsWithinDir`) and auto-detects `starter-brain/AGENTS.md` when root `AGENTS.md` is absent.
 
 ### 3. Hardened Git Operations (`engine/internal/gitops`)
@@ -49,7 +49,7 @@ Wraps the local `git` CLI with:
 - `GIT_TERMINAL_PROMPT=0` so stdio MCP never blocks on prompts.
 - `-c core.hooksPath=`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`.
 - `--no-recurse-submodules`, `--branch=<branch>`, and `--` option terminators on `clone`, `add`, and `diff --cached`.
-- `CloneOrPull` performs shallow single-branch clones and enforces TTL caching unless `force` is true; `SwitchBranch` switches local branches (rejecting leading `-`); `ExcludeFile` uses `git rev-parse --git-path info/exclude` for worktree compatibility; `CommitFile` validates clean relative paths and commits only when staged diffs exist.
+- `CloneOrPull` performs shallow single-branch clones and stays pinned unless `forcePull` is true (never silently auto-pulls); `PullWithSummary` fetches, computes commit log + diff stat, and fast-forwards unless `dryRun` is true; `HeadCommit` reports the pinned short SHA; `SwitchBranch` switches local branches (rejecting leading `-`); `ExcludeFile` uses `git rev-parse --git-path info/exclude` for worktree compatibility; `CommitFile` validates clean relative paths and commits only when staged diffs exist.
 
 ### 4. Personal Coding Style Store (`engine/internal/style`)
 
@@ -61,9 +61,11 @@ Wraps the local `git` CLI with:
 ### 5. Multi-Agent Syncer (`engine/internal/syncer`)
 
 - `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths.
+- Every Relic-created skill directory receives a `.relic-managed` marker (`managed-by: relic`). Existing directories lacking that marker are preserved and reported in `SkippedSkills` unless `Force` (`--force`) is true; symlinked destination dirs are always refused.
+- `scripts/` subdirectories and executable/script files (known extensions or executable mode bits) are skipped and reported in `SkippedScripts` unless `AllowScripts` (`--allow-scripts`) is true.
 - Uses `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`; writes `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter.
 - `--exclude` writes a `# relic:start` / `# relic:end` block into `.git/info/exclude` (merging with previously synced paths from `sync-state.json`).
-- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes only skill directories recorded in `sync-state.json`, and removes the Relic block from `.git/info/exclude`.
+- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes only skill directories recorded in `sync-state.json` that still carry `.relic-managed`, and removes the Relic block from `.git/info/exclude`.
 
 ### 6. Embedded Starter Blueprint (`engine/internal/starter`)
 
@@ -73,8 +75,8 @@ Wraps the local `git` CLI with:
 
 - `main.go` + `resolve.go`: CLI subcommands (`init`, `use`, `sync`, `unsync`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
-  - Read tools (support `source?`, `branch?`, `refresh?`): `get_style`, `list_skills`, `load_skill`, `load_profile`.
-  - Write tools (scoped to server `--source`/`--branch` defaults when set, or otherwise the active configured brain): `save_style_rule`, `replace_style_rule`, `forget_style_rule`.
+  - Read tools (always registered; support `source?`, `branch?`, `refresh?`): `get_style`, `list_skills`, `load_skill`, `load_profile`.
+  - Write tools (registered **only** when `--allow-writes` is passed; scoped to server `--source`/`--branch` defaults when set, or otherwise the active configured brain): `save_style_rule`, `replace_style_rule`, `forget_style_rule`.
   - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
 
 ### 8. CI & Release Automation (`.github/workflows/`)
