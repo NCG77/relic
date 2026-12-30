@@ -320,6 +320,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	}
 
 	res.SkillsSynced = len(syncedSkillNames)
+	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
 	sort.Strings(res.InstructionFiles)
 	sort.Strings(res.SkillDirs)
 	sort.Strings(res.SkippedSkills)
@@ -545,6 +546,32 @@ func hasManagedMarker(dir string) bool {
 	return strings.HasPrefix(strings.TrimSpace(string(data)), "managed-by: relic")
 }
 
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	// For non-existent paths (e.g. during --dry-run), resolve the nearest existing ancestor
+	// so macOS /var -> /private/var symlinks and Windows 8.3 short names normalize identically.
+	var suffix []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		cur = parent
+	}
+}
+
 func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
 	excludeFile, err := gitops.ExcludeFile(targetDir)
 	if err != nil {
@@ -554,11 +581,11 @@ func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string
 	if err != nil {
 		return "", nil, err
 	}
-	repoRoot = filepath.Clean(repoRoot)
+	repoRoot = canonicalPath(repoRoot)
 
 	var patterns []string
 	addRel := func(absPath string, trailingSlash bool) {
-		rel, relErr := filepath.Rel(repoRoot, filepath.Clean(absPath))
+		rel, relErr := filepath.Rel(repoRoot, canonicalPath(absPath))
 		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") {
 			return
 		}
