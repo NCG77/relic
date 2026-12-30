@@ -279,12 +279,12 @@ func ValidateSubpath(subpath string) error {
 // ParseSource resolves a GitHub URL (with optional /tree/<branch>[/<subpath>]),
 // `owner/repo[@<branch>]` slug, or local directory path.
 func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
+	if strings.ContainsRune(raw, '\x00') || strings.ContainsAny(raw, "\r\n") {
+		return nil, fmt.Errorf("invalid source %q", raw)
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, errors.New("source path or GitHub URL must not be empty")
-	}
-	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsAny(trimmed, "\r\n") {
-		return nil, fmt.Errorf("invalid source %q", raw)
 	}
 
 	branchOverride = strings.TrimSpace(branchOverride)

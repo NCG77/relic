@@ -34,7 +34,7 @@ func sanitizeRule(rule string) (string, error) {
 	clean = strings.TrimPrefix(clean, "- ")
 	clean = strings.TrimPrefix(clean, "* ")
 	clean = strings.TrimSpace(clean)
-	if clean == "" {
+	if clean == "" || clean == "-" || clean == "*" {
 		return "", errors.New("rule must not be empty")
 	}
 	if utf8.RuneCountInString(clean) > MaxRuleLength {
