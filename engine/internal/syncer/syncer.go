@@ -1,6 +1,8 @@
 package syncer
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -47,33 +49,59 @@ const (
 	excludeStartMarker = "# relic:start"
 	excludeEndMarker   = "# relic:end"
 	cursorRuleHeader   = "---\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
+
+	// ManagedMarkerFile identifies skill directories created and owned by Relic.
+	ManagedMarkerFile    = ".relic-managed"
+	managedMarkerContent = "managed-by: relic\n"
 )
+
+var blockedScriptExts = map[string]bool{
+	".sh": true, ".bash": true, ".zsh": true, ".fish": true,
+	".ps1": true, ".psm1": true, ".psd1": true,
+	".bat": true, ".cmd": true, ".vbs": true, ".wsf": true,
+	".exe": true, ".dll": true, ".so": true, ".dylib": true,
+	".msi": true, ".app": true, ".bin": true, ".com": true, ".scr": true,
+	".py": true, ".pyw": true,
+	".js": true, ".mjs": true, ".cjs": true,
+	".ts": true, ".mts": true, ".cts": true,
+	".rb": true, ".pl": true, ".php": true, ".go": true, ".rs": true,
+}
 
 // Options configures how a brain is synced or unsynced across coding agent directories.
 type Options struct {
-	Scope     Scope
-	TargetDir string
-	HomeDir   string
-	Agents    []Agent
-	Profile   string
-	Exclude   bool
+	Scope        Scope
+	TargetDir    string
+	HomeDir      string
+	Agents       []Agent
+	Profile      string
+	Exclude      bool
+	Force        bool
+	AllowScripts bool
+	DryRun       bool
 }
 
-// Result summarizes all instruction files and skill directories written during Sync.
+// Result summarizes all instruction files, skill directories, and skipped entries from Sync.
 type Result struct {
 	InstructionFiles []string
 	SkillDirs        []string
+	SkippedSkills    []string
+	SkippedScripts   []string
 	SkillsSynced     int
 	ExcludeFile      string
 	ExcludeEntries   []string
+	DryRun           bool
 }
 
-// UnsyncResult summarizes all instruction files, skill dirs, and exclude blocks removed during Unsync.
+// UnsyncResult summarizes all instruction files, skill dirs, skipped unmanaged/modified entries,
+// and exclude blocks processed during Unsync.
 type UnsyncResult struct {
 	RemovedFiles   []string
 	CleanedFiles   []string
+	SkippedFiles   []string
 	RemovedDirs    []string
+	SkippedDirs    []string
 	ExcludeCleaned bool
+	DryRun         bool
 }
 
 // ParseAgents parses a comma-separated agent list into validated Agent values.
@@ -215,6 +243,9 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 }
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
+// Existing skill directories not marked with .relic-managed are preserved unless Force is true.
+// scripts/ folders and executable/script files are skipped unless AllowScripts is true.
+// When DryRun is true, no files, directories, exclude blocks, or state records are modified.
 func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
@@ -227,11 +258,24 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	skills := selectSkills(brain.Skills, opts.Profile)
 	combined := brain.CombinedInstructions()
-	res := &Result{SkillsSynced: len(skills)}
+	res := &Result{DryRun: opts.DryRun}
+	syncedSkillNames := make(map[string]bool)
+	newFileHashes := make(map[string]string)
 
 	for _, target := range instrTargets {
-		if err := writeInstructionFile(target.path, combined, target.format); err != nil {
-			return nil, err
+		if opts.DryRun {
+			if info, statErr := os.Lstat(target.path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing to write through symlink %q", target.path)
+			}
+			res.InstructionFiles = append(res.InstructionFiles, target.path)
+			continue
+		}
+		writtenHash, writeErr := writeInstructionFile(target.path, combined, target.format)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		if target.format == "cursor-mdc" {
+			newFileHashes[filepath.Clean(target.path)] = writtenHash
 		}
 		res.InstructionFiles = append(res.InstructionFiles, target.path)
 	}
@@ -249,39 +293,81 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 			if filepath.Clean(srcDir) == filepath.Clean(dstDir) {
 				continue
 			}
-			if err := syncSkillDir(srcDir, dstDir); err != nil {
-				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, err)
+
+			canReplace, skipReason, checkErr := checkDestinationOwnership(dstDir, opts.Force)
+			if checkErr != nil {
+				return nil, fmt.Errorf("inspect skill target %q: %w", dstDir, checkErr)
+			}
+			if !canReplace {
+				res.SkippedSkills = append(res.SkippedSkills, fmt.Sprintf("%s (%s)", dstDir, skipReason))
+				continue
+			}
+
+			var skipped []string
+			var syncErr error
+			if opts.DryRun {
+				skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
+			} else {
+				skipped, syncErr = syncSkillDir(srcDir, dstDir, opts.AllowScripts)
+			}
+			if syncErr != nil {
+				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, syncErr)
 			}
 			res.SkillDirs = append(res.SkillDirs, dstDir)
+			res.SkippedScripts = append(res.SkippedScripts, skipped...)
+			syncedSkillNames[s.Name] = true
 		}
 	}
 
+	res.SkillsSynced = len(syncedSkillNames)
 	sort.Strings(res.InstructionFiles)
 	sort.Strings(res.SkillDirs)
+	sort.Strings(res.SkippedSkills)
+	sort.Strings(res.SkippedScripts)
 
-	excludeInstr := res.InstructionFiles
-	excludeSkills := res.SkillDirs
-
-	// Record synced files/dirs in RelicHome so `relic unsync` only removes Relic-managed content.
-	syncState, stateErr := config.LoadSyncState()
-	if stateErr == nil {
-		prev := syncState.Targets[stateKey]
-		mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
-		mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
-		excludeInstr = mergedInstr
-		excludeSkills = mergedSkills
-		syncState.Targets[stateKey] = config.SyncRecord{
-			InstructionFiles: mergedInstr,
-			SkillDirs:        mergedSkills,
-			Excluded:         prev.Excluded || opts.Exclude,
+	if opts.DryRun {
+		if opts.Exclude && scope == ScopeProject {
+			targetDir := strings.TrimPrefix(stateKey, "project:")
+			if gitops.IsGitRepo(targetDir) {
+				excludeFile, patterns, exErr := computeGitExclude(targetDir, res.InstructionFiles, res.SkillDirs)
+				if exErr != nil {
+					return nil, exErr
+				}
+				res.ExcludeFile = excludeFile
+				res.ExcludeEntries = patterns
+			}
 		}
-		_ = config.SaveSyncState(syncState)
+		return res, nil
+	}
+
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev := syncState.Targets[stateKey]
+	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
+	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
+	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
+	for k, v := range prev.FileHashes {
+		mergedHashes[k] = v
+	}
+	for k, v := range newFileHashes {
+		mergedHashes[k] = v
+	}
+	syncState.Targets[stateKey] = config.SyncRecord{
+		InstructionFiles: mergedInstr,
+		SkillDirs:        mergedSkills,
+		FileHashes:       mergedHashes,
+		Excluded:         prev.Excluded || opts.Exclude,
+	}
+	if err := config.SaveSyncState(syncState); err != nil {
+		return nil, fmt.Errorf("save sync state: %w", err)
 	}
 
 	if opts.Exclude && scope == ScopeProject {
 		targetDir := strings.TrimPrefix(stateKey, "project:")
 		if gitops.IsGitRepo(targetDir) {
-			excludeFile, patterns, exErr := applyGitExclude(targetDir, excludeInstr, excludeSkills)
+			excludeFile, patterns, exErr := applyGitExclude(targetDir, mergedInstr, mergedSkills)
 			if exErr != nil {
 				return nil, exErr
 			}
@@ -293,20 +379,21 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	return res, nil
 }
 
-// Unsync removes Relic-managed instruction blocks, synced skill directories recorded in
-// sync-state.json, and any Relic block in .git/info/exclude for the target scope.
+// Unsync removes Relic-managed instruction blocks, skill directories owned by Relic
+// (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
+// files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
 	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
 	}
 
-	res := &UnsyncResult{}
-	syncState, _ := config.LoadSyncState()
-	record := config.SyncRecord{}
-	if syncState != nil {
-		record = syncState.Targets[stateKey]
+	res := &UnsyncResult{DryRun: opts.DryRun}
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, fmt.Errorf("load sync state: %w", stateErr)
 	}
+	record := syncState.Targets[stateKey]
 
 	candidateFiles := make([]string, 0, len(instrTargets)+len(record.InstructionFiles))
 	for _, t := range instrTargets {
@@ -324,30 +411,40 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		if readErr != nil {
 			return nil, fmt.Errorf("read %q: %w", filePath, readErr)
 		}
-		raw := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 
 		if strings.HasSuffix(filepath.ToSlash(filePath), ".cursor/rules/relic.mdc") {
-			if strings.HasPrefix(raw, cursorRuleHeader) {
+			expectedHash := record.FileHashes[filepath.Clean(filePath)]
+			actualHash := sha256Hex(rawBytes)
+			if expectedHash == "" || actualHash != expectedHash {
+				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (modified or missing hash record)", filePath))
+				continue
+			}
+			if !opts.DryRun {
 				if err := os.Remove(filePath); err != nil {
 					return nil, fmt.Errorf("remove %q: %w", filePath, err)
 				}
-				res.RemovedFiles = append(res.RemovedFiles, filePath)
 			}
+			res.RemovedFiles = append(res.RemovedFiles, filePath)
 			continue
 		}
 
+		raw := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
 		cleaned, changed := removeMarkedBlock(raw, relicStartMarker, relicEndMarker)
 		if !changed {
 			continue
 		}
 		if strings.TrimSpace(cleaned) == "" {
-			if err := os.Remove(filePath); err != nil {
-				return nil, fmt.Errorf("remove %q: %w", filePath, err)
+			if !opts.DryRun {
+				if err := os.Remove(filePath); err != nil {
+					return nil, fmt.Errorf("remove %q: %w", filePath, err)
+				}
 			}
 			res.RemovedFiles = append(res.RemovedFiles, filePath)
 		} else {
-			if err := os.WriteFile(filePath, []byte(cleaned), 0o644); err != nil {
-				return nil, fmt.Errorf("write %q: %w", filePath, err)
+			if !opts.DryRun {
+				if err := os.WriteFile(filePath, []byte(cleaned), 0o644); err != nil {
+					return nil, fmt.Errorf("write %q: %w", filePath, err)
+				}
 			}
 			res.CleanedFiles = append(res.CleanedFiles, filePath)
 		}
@@ -359,40 +456,96 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		if !config.IsWithinDir(targetBase, cleanDir) || cleanDir == filepath.Clean(targetBase) {
 			continue
 		}
-		if _, statErr := os.Lstat(cleanDir); statErr == nil {
+		info, statErr := os.Lstat(cleanDir)
+		if statErr != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !hasManagedMarker(cleanDir) {
+			res.SkippedDirs = append(res.SkippedDirs, cleanDir)
+			continue
+		}
+		if !opts.DryRun {
 			if err := os.RemoveAll(cleanDir); err != nil {
 				return nil, fmt.Errorf("remove synced skill %q: %w", cleanDir, err)
 			}
-			res.RemovedDirs = append(res.RemovedDirs, cleanDir)
 		}
+		res.RemovedDirs = append(res.RemovedDirs, cleanDir)
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
 		excludePath, exErr := gitops.ExcludeFile(targetBase)
-		if exErr == nil {
-			if data, readErr := os.ReadFile(excludePath); readErr == nil {
-				cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
-				if changed {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err == nil {
-						res.ExcludeCleaned = true
+		if exErr != nil {
+			return nil, exErr
+		}
+		data, readErr := os.ReadFile(excludePath)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
+		}
+		if readErr == nil {
+			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
+			if changed {
+				if !opts.DryRun {
+					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
+						return nil, fmt.Errorf("write %q: %w", excludePath, err)
 					}
 				}
+				res.ExcludeCleaned = true
 			}
 		}
 	}
 
-	if syncState != nil {
+	if !opts.DryRun {
 		delete(syncState.Targets, stateKey)
-		_ = config.SaveSyncState(syncState)
+		if err := config.SaveSyncState(syncState); err != nil {
+			return nil, fmt.Errorf("save sync state: %w", err)
+		}
 	}
 
 	sort.Strings(res.RemovedFiles)
 	sort.Strings(res.CleanedFiles)
+	sort.Strings(res.SkippedFiles)
 	sort.Strings(res.RemovedDirs)
+	sort.Strings(res.SkippedDirs)
 	return res, nil
 }
 
-func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
+func checkDestinationOwnership(dstDir string, force bool) (canReplace bool, skipReason string, err error) {
+	info, statErr := os.Lstat(dstDir)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return true, "", nil
+		}
+		return false, "", statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, "destination is a symlink", nil
+	}
+	if !info.IsDir() {
+		return false, "destination exists and is not a directory", nil
+	}
+	if hasManagedMarker(dstDir) {
+		return true, "", nil
+	}
+	if force {
+		return true, "", nil
+	}
+	return false, "existing directory is not managed by Relic; pass --force to overwrite", nil
+}
+
+func hasManagedMarker(dir string) bool {
+	markerPath := filepath.Join(dir, ManagedMarkerFile)
+	info, err := os.Lstat(markerPath)
+	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(data)), "managed-by: relic")
+}
+
+func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
 	excludeFile, err := gitops.ExcludeFile(targetDir)
 	if err != nil {
 		return "", nil, err
@@ -427,7 +580,14 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 	}
 	patterns = dedupeStrings(patterns)
 	sort.Strings(patterns)
+	return excludeFile, patterns, nil
+}
 
+func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
+	excludeFile, patterns, err := computeGitExclude(targetDir, instrFiles, skillDirs)
+	if err != nil {
+		return "", nil, err
+	}
 	if len(patterns) == 0 {
 		return excludeFile, nil, nil
 	}
@@ -476,40 +636,41 @@ func selectSkills(skills []*skill.Skill, profile string) []*skill.Skill {
 	return out
 }
 
-func writeInstructionFile(path, combined, format string) error {
+func writeInstructionFile(path, combined, format string) (string, error) {
 	if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to write through symlink %q", path)
+		return "", fmt.Errorf("refusing to write through symlink %q", path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create directory for %q: %w", path, err)
+		return "", fmt.Errorf("create directory for %q: %w", path, err)
 	}
 
 	if format == "cursor-mdc" {
-		mdc := cursorRuleHeader + "\n\n" + strings.TrimSpace(combined) + "\n"
-		if err := os.WriteFile(path, []byte(mdc), 0o644); err != nil {
-			return fmt.Errorf("write %q: %w", path, err)
+		content := []byte(cursorRuleHeader + "\n\n" + strings.TrimSpace(combined) + "\n")
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			return "", fmt.Errorf("write %q: %w", path, err)
 		}
-		return nil
+		return sha256Hex(content), nil
 	}
 
 	managedBlock := relicStartMarker + "\n" + strings.TrimSpace(combined) + "\n" + relicEndMarker
 	existingBytes, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return fmt.Errorf("read %q: %w", path, err)
+			return "", fmt.Errorf("read %q: %w", path, err)
 		}
-		if err := os.WriteFile(path, []byte(managedBlock+"\n"), 0o644); err != nil {
-			return fmt.Errorf("write %q: %w", path, err)
+		content := []byte(managedBlock + "\n")
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			return "", fmt.Errorf("write %q: %w", path, err)
 		}
-		return nil
+		return sha256Hex(content), nil
 	}
 
 	existing := strings.ReplaceAll(string(existingBytes), "\r\n", "\n")
-	updated := upsertMarkedBlock(existing, managedBlock, relicStartMarker, relicEndMarker)
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-		return fmt.Errorf("write %q: %w", path, err)
+	updated := []byte(upsertMarkedBlock(existing, managedBlock, relicStartMarker, relicEndMarker))
+	if err := os.WriteFile(path, updated, 0o644); err != nil {
+		return "", fmt.Errorf("write %q: %w", path, err)
 	}
-	return nil
+	return sha256Hex(updated), nil
 }
 
 func upsertMarkedBlock(existing, block, startMarker, endMarker string) string {
@@ -556,17 +717,76 @@ func removeMarkedBlock(existing, startMarker, endMarker string) (string, bool) {
 	}
 }
 
-func syncSkillDir(srcDir, dstDir string) error {
+func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, error) {
 	realSrc, err := filepath.EvalSymlinks(srcDir)
 	if err != nil {
-		return fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
+		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
 	}
-	if err := os.RemoveAll(dstDir); err != nil {
-		return err
-	}
-	return filepath.WalkDir(realSrc, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
+	var skipped []string
+	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to copy symlink %q from skill directory", path)
+		}
+		rel, err := filepath.Rel(realSrc, path)
+		if err != nil || rel == "." {
 			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
+				skipped = append(skipped, skillName+"/"+relSlash+"/")
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == ManagedMarkerFile || allowScripts {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if isBlockedScriptFile(d.Name(), info.Mode()) {
+			skipped = append(skipped, skillName+"/"+relSlash)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return skipped, nil
+}
+
+// syncSkillDir stages the entire skill into a sibling temp directory before swapping it
+// into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.
+func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, err error) {
+	realSrc, err := filepath.EvalSymlinks(srcDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
+	}
+
+	parentDir := filepath.Dir(dstDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create skill root %q: %w", parentDir, err)
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	cleanStage := true
+	defer func() {
+		if cleanStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	skillName := filepath.Base(dstDir)
+	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to copy symlink %q from skill directory", path)
@@ -575,15 +795,100 @@ func syncSkillDir(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dstDir, rel)
-		if !config.IsWithinDir(dstDir, target) {
-			return fmt.Errorf("unsafe destination path %q", target)
+		if rel == "." {
+			return nil
 		}
+		relSlash := filepath.ToSlash(rel)
+
 		if d.IsDir() {
+			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
+				skipped = append(skipped, skillName+"/"+relSlash+"/")
+				return filepath.SkipDir
+			}
+			target := filepath.Join(stageDir, rel)
+			if !config.IsWithinDir(stageDir, target) {
+				return fmt.Errorf("unsafe destination path %q", target)
+			}
 			return os.MkdirAll(target, 0o755)
+		}
+
+		if d.Name() == ManagedMarkerFile {
+			return nil
+		}
+
+		if !allowScripts {
+			info, infoErr := d.Info()
+			if infoErr != nil {
+				return infoErr
+			}
+			if isBlockedScriptFile(d.Name(), info.Mode()) {
+				skipped = append(skipped, skillName+"/"+relSlash)
+				return nil
+			}
+		}
+
+		target := filepath.Join(stageDir, rel)
+		if !config.IsWithinDir(stageDir, target) {
+			return fmt.Errorf("unsafe destination path %q", target)
 		}
 		return copyFile(path, target)
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	markerPath := filepath.Join(stageDir, ManagedMarkerFile)
+	if err := os.WriteFile(markerPath, []byte(managedMarkerContent), 0o644); err != nil {
+		return nil, fmt.Errorf("write managed marker %q: %w", markerPath, err)
+	}
+
+	if err := swapDir(stageDir, dstDir); err != nil {
+		return nil, err
+	}
+	cleanStage = false
+	return skipped, nil
+}
+
+func swapDir(stageDir, dstDir string) error {
+	parentDir := filepath.Dir(dstDir)
+	_, statErr := os.Lstat(dstDir)
+	if statErr != nil {
+		if !os.IsNotExist(statErr) {
+			return statErr
+		}
+		return os.Rename(stageDir, dstDir)
+	}
+
+	backupDir, err := os.MkdirTemp(parentDir, ".relic-backup-*")
+	if err != nil {
+		return fmt.Errorf("create backup dir: %w", err)
+	}
+	// Remove empty temp placeholder so os.Rename(dstDir, backupDir) succeeds cross-platform.
+	if err := os.Remove(backupDir); err != nil {
+		return err
+	}
+	if err := os.Rename(dstDir, backupDir); err != nil {
+		return fmt.Errorf("move existing dir to backup: %w", err)
+	}
+	if err := os.Rename(stageDir, dstDir); err != nil {
+		_ = os.Rename(backupDir, dstDir)
+		return fmt.Errorf("swap staged skill into %q: %w", dstDir, err)
+	}
+	_ = os.RemoveAll(backupDir)
+	return nil
+}
+
+func isBlockedScriptFile(name string, mode os.FileMode) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	if blockedScriptExts[ext] {
+		return true
+	}
+	return mode&0o111 != 0
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func copyFile(src, dst string) error {

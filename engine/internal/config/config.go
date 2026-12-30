@@ -14,9 +14,6 @@ import (
 	"time"
 )
 
-// DefaultCacheTTL is how long a cached remote GitHub brain is reused before re-pulling.
-const DefaultCacheTTL = 5 * time.Minute
-
 // BrainEntry describes a registered local or cloned GitHub brain repository.
 type BrainEntry struct {
 	Name         string    `json:"name"`
@@ -46,9 +43,10 @@ type Config struct {
 
 // SyncRecord tracks Relic-managed files and skills written to a target directory.
 type SyncRecord struct {
-	InstructionFiles []string `json:"instruction_files,omitempty"`
-	SkillDirs        []string `json:"skill_dirs,omitempty"`
-	Excluded         bool     `json:"excluded,omitempty"`
+	InstructionFiles []string          `json:"instruction_files,omitempty"`
+	SkillDirs        []string          `json:"skill_dirs,omitempty"`
+	FileHashes       map[string]string `json:"file_hashes,omitempty"`
+	Excluded         bool              `json:"excluded,omitempty"`
 }
 
 // SyncState maps target directory keys to their SyncRecord.
@@ -232,17 +230,6 @@ func ActiveEntry(cfg *Config) (*BrainEntry, error) {
 		return nil, fmt.Errorf("active brain %q not found in config; run `relic use <github-url-or-local-path>`", cfg.ActiveBrain)
 	}
 	return &entry, nil
-}
-
-// NeedsPull reports whether entry is a remote brain whose cache TTL has elapsed.
-func NeedsPull(entry *BrainEntry, ttl time.Duration, now time.Time) bool {
-	if entry == nil || !entry.IsRemote {
-		return false
-	}
-	if entry.LastPulledAt.IsZero() {
-		return true
-	}
-	return now.Sub(entry.LastPulledAt) >= ttl
 }
 
 // ValidateBranch rejects branch names that could inject git flags or violate ref rules.
