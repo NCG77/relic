@@ -1,0 +1,226 @@
+package skill
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestValidateSkill_Names(t *testing.T) {
+	tests := []struct {
+		name      string
+		skillName string
+		dirName   string
+		wantValid bool
+	}{
+		{name: "valid simple", skillName: "review", dirName: "review", wantValid: true},
+		{name: "valid hyphenated", skillName: "no-comments", dirName: "no-comments", wantValid: true},
+		{name: "valid alphanumeric", skillName: "api-v2-check", dirName: "api-v2-check", wantValid: true},
+		{name: "valid max 64 chars", skillName: strings.Repeat("a", 64), dirName: strings.Repeat("a", 64), wantValid: true},
+		{name: "empty name", skillName: "", dirName: "review", wantValid: false},
+		{name: "uppercase rejected", skillName: "No-Comments", dirName: "No-Comments", wantValid: false},
+		{name: "leading hyphen rejected", skillName: "-review", dirName: "-review", wantValid: false},
+		{name: "trailing hyphen rejected", skillName: "review-", dirName: "review-", wantValid: false},
+		{name: "consecutive hyphens rejected", skillName: "no--comments", dirName: "no--comments", wantValid: false},
+		{name: "underscore rejected", skillName: "no_comments", dirName: "no_comments", wantValid: false},
+		{name: "space rejected", skillName: "no comments", dirName: "no comments", wantValid: false},
+		{name: "over 64 chars rejected", skillName: strings.Repeat("a", 65), dirName: strings.Repeat("a", 65), wantValid: false},
+		{name: "folder mismatch rejected", skillName: "no-comments", dirName: "other-folder", wantValid: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Skill{
+				Frontmatter: Frontmatter{
+					Name:        tc.skillName,
+					Description: "Valid description explaining when to trigger.",
+				},
+				Body:     "# Heading\n\nBody text.",
+				DirName:  tc.dirName,
+				FilePath: "skills/" + tc.dirName + "/SKILL.md",
+			}
+
+			errs := ValidateSkill(s)
+			if tc.wantValid && len(errs) > 0 {
+				t.Fatalf("expected valid skill, got errors: %v", errs)
+			}
+			if !tc.wantValid && len(errs) == 0 {
+				t.Fatal("expected validation errors, got none")
+			}
+		})
+	}
+}
+
+func TestValidateSkill_DescriptionBodyAndProfiles(t *testing.T) {
+	tests := []struct {
+		name      string
+		desc      string
+		body      string
+		profiles  []string
+		wantValid bool
+	}{
+		{
+			name:      "valid at max description length",
+			desc:      strings.Repeat("x", 1024),
+			body:      "# Valid",
+			profiles:  []string{"core", "code-review", "qa_team"},
+			wantValid: true,
+		},
+		{
+			name:      "empty description",
+			desc:      "   \t\n  ",
+			body:      "# Valid",
+			wantValid: false,
+		},
+		{
+			name:      "description over 1024 chars",
+			desc:      strings.Repeat("x", 1025),
+			body:      "# Valid",
+			wantValid: false,
+		},
+		{
+			name:      "empty body",
+			desc:      "Valid description.",
+			body:      "   \n  ",
+			wantValid: false,
+		},
+		{
+			name:      "empty profile string",
+			desc:      "Valid description.",
+			body:      "# Valid",
+			profiles:  []string{"core", ""},
+			wantValid: false,
+		},
+		{
+			name:      "path traversal profile",
+			desc:      "Valid description.",
+			body:      "# Valid",
+			profiles:  []string{"../secrets"},
+			wantValid: false,
+		},
+		{
+			name:      "slash in profile",
+			desc:      "Valid description.",
+			body:      "# Valid",
+			profiles:  []string{"core/sub"},
+			wantValid: false,
+		},
+		{
+			name:      "uppercase in profile",
+			desc:      "Valid description.",
+			body:      "# Valid",
+			profiles:  []string{"Core"},
+			wantValid: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Skill{
+				Frontmatter: Frontmatter{
+					Name:        "test-skill",
+					Description: tc.desc,
+					Profiles:    tc.profiles,
+				},
+				Body:     tc.body,
+				DirName:  "test-skill",
+				FilePath: "skills/test-skill/SKILL.md",
+			}
+
+			errs := ValidateSkill(s)
+			if tc.wantValid && len(errs) > 0 {
+				t.Fatalf("expected valid skill, got errors: %v", errs)
+			}
+			if !tc.wantValid && len(errs) == 0 {
+				t.Fatal("expected validation errors, got none")
+			}
+		})
+	}
+}
+
+func TestValidateBrainDir(t *testing.T) {
+	t.Run("valid brain directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Team Brain\n\nFollow standards.\n")
+		writeTestFile(t, filepath.Join(dir, "STYLE.md"), "# Personal Coding Style\n\n- Prefer early returns.\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha skill.\nprofiles: [core]\n---\n\n# Alpha\n")
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("ValidateBrainDir() unexpected error: %v", err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected no validation errors, got: %v", errs)
+		}
+		if len(brain.Skills) != 1 || brain.Skills[0].Name != "alpha" {
+			t.Fatalf("unexpected skills: %+v", brain.Skills)
+		}
+		if !strings.Contains(brain.StyleMD, "Prefer early returns.") {
+			t.Fatalf("expected STYLE.md to be loaded, got: %q", brain.StyleMD)
+		}
+		combined := brain.CombinedInstructions()
+		if !strings.Contains(combined, "# Team Brain") || !strings.Contains(combined, "Prefer early returns.") {
+			t.Fatalf("CombinedInstructions() missing expected content:\n%s", combined)
+		}
+	})
+
+	t.Run("missing AGENTS.md", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for missing AGENTS.md")
+		}
+	})
+
+	t.Run("missing skills directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Team Brain\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for missing skills directory")
+		}
+	})
+
+	t.Run("skill directory missing SKILL.md", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Team Brain\n")
+		if err := os.MkdirAll(filepath.Join(dir, "skills", "empty-skill"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for missing SKILL.md")
+		}
+	})
+
+	t.Run("non-existent brain dir returns error", func(t *testing.T) {
+		_, _, err := ValidateBrainDir(filepath.Join(t.TempDir(), "missing"))
+		if err == nil {
+			t.Fatal("expected error for non-existent directory")
+		}
+	})
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

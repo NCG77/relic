@@ -1,0 +1,142 @@
+package gitops
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestGitOps_PinnedClonePullDiffCommitAndPush(t *testing.T) {
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n")
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "initial")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	runTestGit(t, seedDir, "checkout", "-b", "work")
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Work Style\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "work branch")
+	runTestGit(t, seedDir, "push", "-u", "origin", "work")
+
+	cloneDir := filepath.Join(t.TempDir(), "cloned-work")
+	cloned, pulled, err := CloneOrPull(remoteDir, cloneDir, "work", false)
+	if err != nil {
+		t.Fatalf("CloneOrPull() clone error: %v", err)
+	}
+	if !cloned || pulled {
+		t.Fatalf("expected cloned=true pulled=false, got cloned=%v pulled=%v", cloned, pulled)
+	}
+	if got := CurrentBranch(cloneDir); got != "work" {
+		t.Fatalf("CurrentBranch() = %q, want work", got)
+	}
+	pinnedSHA := HeadCommit(cloneDir)
+	if pinnedSHA == "" {
+		t.Fatal("expected non-empty HeadCommit")
+	}
+
+	// Push a new commit to the remote work branch.
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Work Style\n\n- Remote rule.\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "add remote rule")
+	runTestGit(t, seedDir, "push")
+
+	// Without forcePull, CloneOrPull must stay pinned at the original commit.
+	cloned2, pulled2, err := CloneOrPull(remoteDir, cloneDir, "work", false)
+	if err != nil || cloned2 || pulled2 {
+		t.Fatalf("expected pinned clone (no auto-pull), got cloned=%v pulled=%v err=%v", cloned2, pulled2, err)
+	}
+	if got := HeadCommit(cloneDir); got != pinnedSHA {
+		t.Fatalf("clone auto-pulled unexpectedly: got %s, want %s", got, pinnedSHA)
+	}
+
+	// Dry-run reports incoming commit and diff stat without advancing HEAD.
+	dryRes, err := PullWithSummary(cloneDir, true)
+	if err != nil {
+		t.Fatalf("PullWithSummary(dryRun) error: %v", err)
+	}
+	if dryRes.Updated || !strings.Contains(dryRes.Commits, "add remote rule") || !strings.Contains(dryRes.DiffStat, "STYLE.md") {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+	if got := HeadCommit(cloneDir); got != pinnedSHA {
+		t.Fatalf("dry-run modified HEAD: got %s, want %s", got, pinnedSHA)
+	}
+
+	// Applying pull advances HEAD and reports the same diff summary.
+	pullRes, err := PullWithSummary(cloneDir, false)
+	if err != nil {
+		t.Fatalf("PullWithSummary(apply) error: %v", err)
+	}
+	if !pullRes.Updated || !strings.Contains(pullRes.Commits, "add remote rule") {
+		t.Fatalf("unexpected apply result: %+v", pullRes)
+	}
+	if got := HeadCommit(cloneDir); got == pinnedSHA {
+		t.Fatal("expected HEAD to advance after PullWithSummary(apply)")
+	}
+
+	// Already up-to-date pull reports BeforeSHA == AfterSHA.
+	noopRes, err := PullWithSummary(cloneDir, false)
+	if err != nil || noopRes.Updated || noopRes.BeforeSHA != noopRes.AfterSHA {
+		t.Fatalf("unexpected up-to-date result: %+v err=%v", noopRes, err)
+	}
+
+	// Security rejections.
+	for _, bad := range []string{"ext::sh -c id", "fd::0", "git::https://example.com"} {
+		if _, _, err := CloneOrPull(bad, filepath.Join(t.TempDir(), "bad-url"), "", false); err == nil {
+			t.Errorf("expected error for unsafe transport %q", bad)
+		}
+	}
+	if _, _, err := CloneOrPull(remoteDir, filepath.Join(t.TempDir(), "bad-branch"), "--upload-pack=evil", false); err == nil {
+		t.Fatal("expected error for branch option injection")
+	}
+	if err := SwitchBranch(cloneDir, "-evil"); err == nil {
+		t.Fatal("expected error for SwitchBranch option injection")
+	}
+	if _, err := CommitFile(cloneDir, "../outside", "bad"); err == nil {
+		t.Fatal("expected error for CommitFile traversal")
+	}
+
+	runTestGit(t, cloneDir, "config", "user.email", "test@example.com")
+	runTestGit(t, cloneDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(cloneDir, "STYLE.md"), "# Work Style\n\n- Remote rule.\n- Early returns.\n")
+	committed, err := CommitFile(cloneDir, "STYLE.md", "style: Early returns.")
+	if err != nil || !committed {
+		t.Fatalf("CommitFile() failed: committed=%v err=%v", committed, err)
+	}
+	if err := Push(cloneDir); err != nil {
+		t.Fatalf("Push() error: %v", err)
+	}
+
+	excludePath, err := ExcludeFile(cloneDir)
+	if err != nil || excludePath == "" {
+		t.Fatalf("ExcludeFile() failed: path=%q err=%v", excludePath, err)
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmdArgs := args
+	if dir != "" {
+		cmdArgs = append([]string{"-C", dir}, args...)
+	}
+	if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}

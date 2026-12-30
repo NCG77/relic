@@ -41,7 +41,7 @@ jobs:
             echo "Building $out"
             (
               cd engine
-              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "../$out" ./cmd/relic
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "../$out" ./cmd/relic
             )
           done
           (
