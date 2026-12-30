@@ -32,7 +32,7 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 
 	var cloned, pulled bool
 	if parsed.IsRemote {
-		cloned, pulled, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh, config.DefaultCacheTTL, lastPulled)
+		cloned, pulled, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 		if err != nil {
 			return nil, nil, false, false, err
 		}
@@ -94,7 +94,7 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 		}
 
 		if parsed.IsRemote {
-			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh, config.DefaultCacheTTL, lastPulled)
+			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 			if cloneErr != nil {
 				return nil, nil, cloneErr
 			}
@@ -114,7 +114,9 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 					entry.BrainDir = brainDir
 				}
 				cfg.Brains[entry.Name] = entry
-				_ = config.Save(cfg)
+				if saveErr := config.Save(cfg); saveErr != nil {
+					return nil, nil, fmt.Errorf("save config: %w", saveErr)
+				}
 			}
 		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
 			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
@@ -147,15 +149,17 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 	if err != nil {
 		return nil, nil, err
 	}
-	if entry.IsRemote && (forceRefresh || config.NeedsPull(entry, config.DefaultCacheTTL, time.Now().UTC())) {
-		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, forceRefresh, config.DefaultCacheTTL, entry.LastPulledAt)
+	if entry.IsRemote && forceRefresh {
+		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, true)
 		if cloneErr != nil {
 			return nil, nil, cloneErr
 		}
 		if cloned || pulled {
 			entry.LastPulledAt = time.Now().UTC()
 			cfg.Brains[entry.Name] = *entry
-			_ = config.Save(cfg)
+			if saveErr := config.Save(cfg); saveErr != nil {
+				return nil, nil, fmt.Errorf("save config: %w", saveErr)
+			}
 		}
 	}
 

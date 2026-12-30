@@ -23,21 +23,21 @@ import (
 type sourceInput struct {
 	Source  string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL (including /tree/<branch>/<subpath>), owner/repo[@branch] slug, or local path"`
 	Branch  string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
-	Refresh bool   `json:"refresh,omitempty" jsonschema:"Set true to bypass the 5-minute remote cache and force a git pull"`
+	Refresh bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
 }
 
 type loadSkillInput struct {
 	SkillName string `json:"skill_name" jsonschema:"Exact name of the skill to load"`
 	Source    string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
 	Branch    string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
-	Refresh   bool   `json:"refresh,omitempty" jsonschema:"Set true to bypass the 5-minute remote cache and force a git pull"`
+	Refresh   bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
 }
 
 type loadProfileInput struct {
 	Profile string `json:"profile" jsonschema:"Profile name to load (e.g. coding, review, docs)"`
 	Source  string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
 	Branch  string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
-	Refresh bool   `json:"refresh,omitempty" jsonschema:"Set true to bypass the 5-minute remote cache and force a git pull"`
+	Refresh bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
 }
 
 type saveStyleRuleInput struct {
@@ -57,12 +57,15 @@ type replaceStyleRuleInput struct {
 
 func runMCP(args []string, stderr io.Writer) int {
 	var defaultSource, defaultBranch string
+	allowWrites := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
 			return 0
+		case arg == "--allow-writes":
+			allowWrites = true
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
@@ -89,7 +92,7 @@ func runMCP(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	server := newMCPServer(defaultSource, defaultBranch)
+	server := newMCPServer(defaultSource, defaultBranch, allowWrites)
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "relic mcp error: %v\n", err)
 		return 1
@@ -97,7 +100,7 @@ func runMCP(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func newMCPServer(defaultSource, defaultBranch string) *mcp.Server {
+func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "relic",
 		Version: "0.2.1",
@@ -198,6 +201,10 @@ func newMCPServer(defaultSource, defaultBranch string) *mcp.Server {
 		}
 		return textResult(b.String()), nil, nil
 	})
+
+	if !allowWrites {
+		return server
+	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_style_rule",
