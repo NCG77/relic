@@ -206,4 +206,7 @@ Pass `"--allow-writes"` in `args` only if you want the agent to modify `STYLE.md
 - [Usage & Step-by-Step Guide](./docs/usage.md)
 - [Complete Command Reference](./docs/commands.md)
 - [Architecture](./docs/architecture.md)
+- [Contributing Guidelines](./CONTRIBUTING.md)
+- [Code of Conduct](./CODE_OF_CONDUCT.md)
+- [Security Policy](./SECURITY.md)
 - [License (MIT)](./LICENSE)

@@ -1,0 +1,36 @@
+# Security Policy
+
+## Supported Versions
+
+Relic is currently in early active development. Security fixes are released on the latest `main` commit and newest `v0.1.x` release tag.
+
+| Version | Supported |
+| :--- | :---: |
+| Latest `v0.1.x` / `main` | Yes |
+| Older tags | No |
+
+## Reporting a Vulnerability
+
+Please **do not** report security vulnerabilities through public GitHub issues or pull requests.
+
+Instead, report privately via **GitHub Security Advisories**:
+https://github.com/NCG77/relic/security/advisories/new
+
+Include as much detail as possible:
+- Description of the vulnerability and potential impact
+- Exact steps, inputs, or proof-of-concept to reproduce
+- Affected OS, Go version, and Relic version (`relic version`)
+
+## What to Expect
+
+- **Acknowledgement:** Within 72 hours (best effort for an independent open-source project).
+- **Triage & Fix:** We will confirm impact, develop a fix + regression test privately, and publish a patched release with credit (if desired).
+
+## Threat Model Highlights
+
+Relic is designed to be safe by default when consuming external GitHub skill repositories:
+- Remote sources allow only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
+- Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`.
+- `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force`), skips `scripts/` and executables (unless `--allow-scripts`), stages copies atomically, and rejects symlinks.
+- Remote brains stay pinned until you explicitly run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`.
+- `relic mcp` is read-only by default; `STYLE.md` write tools require `--allow-writes`.
