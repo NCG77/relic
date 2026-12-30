@@ -179,6 +179,9 @@ You can use **file sync** (zero MCP config), **local stdio MCP** (enables live A
 Sync merged `AGENTS.md` + `STYLE.md` + active `skills/` into a project or globally:
 
 ```bash
+# Preview changes without modifying disk
+relic sync --project --exclude --dry-run
+
 # Sync into the current project (all 4 agents)
 relic sync --project
 
@@ -207,8 +210,9 @@ relic sync --project --agents claude,cursor --profile coding
 
 Relic wraps injected instructions in `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` so existing rules stay untouched (Cursor's `.cursor/rules/relic.mdc` is a dedicated Relic-managed file).
 
-To cleanly remove Relic-managed files, blocks, synced skill folders, and `.git/info/exclude` entries:
+To cleanly preview or remove Relic-managed files, blocks, unmodified `relic.mdc`, synced `.relic-managed` skill folders, and `.git/info/exclude` entries:
 ```bash
+relic unsync --project --dry-run
 relic unsync --project
 relic unsync --global
 ```

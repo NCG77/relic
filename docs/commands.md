@@ -94,6 +94,8 @@ relic use NCG77/relic@personal --refresh
 
 ```bash
 relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills
+relic list             # List all registered brains (* marks active; alias: ls)
+relic version          # Print Relic CLI version (-v, --version)
 relic pull --dry-run   # Fetch & print incoming commits + diff stat without applying
 relic pull             # Fetch, print incoming commits + diff stat, and fast-forward
 relic push             # Push local STYLE.md commits to origin
@@ -127,6 +129,9 @@ relic sync --project --exclude --profile planning
 relic sync --project --exclude --profile security
 relic sync --project --exclude --profile review
 
+# Preview exact sync writes, skips, and exclude entries without modifying disk
+relic sync --project --exclude --dry-run
+
 # Explicitly overwrite existing unmanaged skill dirs with the same name
 relic sync --project --force
 
@@ -145,9 +150,10 @@ relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 | `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
 ### `relic unsync`
-Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (if it has Relic's header), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
+Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (only if its SHA-256 hash matches `file_hashes` in `sync-state.json`), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
 
 ```bash
+relic unsync --project --dry-run
 relic unsync --project
 relic unsync --global
 relic unsync --project --agents claude,cursor

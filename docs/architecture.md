@@ -32,7 +32,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
 
 ### 2. Config, Source Resolution & Branch Cache (`engine/internal/config`)
 
-- Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
+- Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (including SHA-256 `FileHashes` for generated `.cursor/rules/relic.mdc`; defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
 - `ParseSource(raw, branchOverride)` accepts:
   - `https://github.com/<owner>/<repo>[.git]`
   - `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]` (`<branch>` is parsed as a single path segment; use `owner/repo@<branch>` or `--branch <branch>` for slash-containing branch names)
@@ -61,11 +61,14 @@ Wraps the local `git` CLI with:
 ### 5. Multi-Agent Syncer (`engine/internal/syncer`)
 
 - `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths.
+- Skill folders are staged into a sibling temp directory and atomically swapped into place (`swapDir`), so mid-copy failures or source symlinks never wipe an existing destination directory.
 - Every Relic-created skill directory receives a `.relic-managed` marker (`managed-by: relic`). Existing directories lacking that marker are preserved and reported in `SkippedSkills` unless `Force` (`--force`) is true; symlinked destination dirs are always refused.
-- `scripts/` subdirectories and executable/script files (known extensions or executable mode bits) are skipped and reported in `SkippedScripts` unless `AllowScripts` (`--allow-scripts`) is true.
-- Uses `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`; writes `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter.
+- `scripts/` subdirectories and executable/script files (known extensions or executable mode bits) are skipped (deduplicated) and reported in `SkippedScripts` unless `AllowScripts` (`--allow-scripts`) is true.
+- `DryRun` (`--dry-run`) on both `Sync` and `Unsync` computes and reports exact planned changes without touching files, `.git/info/exclude`, or `sync-state.json`.
+- Uses `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`; writes `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter and records its SHA-256 hash in `sync-state.json`.
 - `--exclude` writes a `# relic:start` / `# relic:end` block into `.git/info/exclude` (merging with previously synced paths from `sync-state.json`).
-- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes only skill directories recorded in `sync-state.json` that still carry `.relic-managed`, and removes the Relic block from `.git/info/exclude`.
+- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes `.cursor/rules/relic.mdc` only if its SHA-256 still matches `FileHashes` (otherwise preserves and reports in `SkippedFiles`), deletes only skill directories recorded in `sync-state.json` that still carry `.relic-managed`, and removes the Relic block from `.git/info/exclude`.
+- Errors from `LoadSyncState`, `SaveSyncState`, and `config.Save` are propagated explicitly instead of being ignored.
 
 ### 6. Embedded Starter Blueprint (`engine/internal/starter`)
 
@@ -73,16 +76,18 @@ Wraps the local `git` CLI with:
 
 ### 7. Unified CLI & Local Stdio MCP (`engine/cmd/relic`)
 
-- `main.go` + `resolve.go`: CLI subcommands (`init`, `use`, `sync`, `unsync`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`).
+- `main.go` + `resolve.go`: CLI subcommands (`init`, `use`, `list`/`ls`, `sync`, `unsync`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`, `version`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
   - Read tools (always registered; support `source?`, `branch?`, `refresh?`): `get_style`, `list_skills`, `load_skill`, `load_profile`.
   - Write tools (registered **only** when `--allow-writes` is passed; scoped to server `--source`/`--branch` defaults when set, or otherwise the active configured brain): `save_style_rule`, `replace_style_rule`, `forget_style_rule`.
   - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
 
-### 8. CI & Release Automation (`.github/workflows/`)
+### 8. CI, Security Scanning & Release Automation (`.github/`)
 
-- `ci.yml`: Least-privilege (`contents: read`) workflow running `go vet`, `go test`, `go build`, and `validate ../starter-brain`.
-- `release.yml`: Tag-triggered (`v*`, `contents: write`) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w"`, and SHA-256 `checksums.txt`.
+- `workflows/ci.yml`: Least-privilege (`contents: read`) cross-platform matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `go vet`, `go test -v -race -count=1 ./...` on Linux/macOS (`go test -v -count=1 ./...` on Windows), `govulncheck` on Linux, `go build`, and `validate ../starter-brain`.
+- `workflows/codeql.yml`: Custom CodeQL workflow (`security-extended` queries) scanning `go` and `actions` on push, PR, and weekly schedule.
+- `dependabot.yml`: Weekly update checks for Go modules (`/engine`) and GitHub Actions (`/`).
+- `workflows/release.yml`: Tag-triggered (`v*`, `contents: write`) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w -X main.version=${VERSION}"`, and SHA-256 `checksums.txt`.
 
 ## References
 
