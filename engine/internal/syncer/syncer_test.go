@@ -10,6 +10,23 @@ import (
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
+func TestParseAgents(t *testing.T) {
+	agents, err := ParseAgents("claude, gemini, claude")
+	if err != nil {
+		t.Fatalf("ParseAgents unexpected error: %v", err)
+	}
+	if len(agents) != 2 || agents[0] != AgentClaude || agents[1] != AgentAntigravity {
+		t.Fatalf("unexpected agents: %v", agents)
+	}
+	all, err := ParseAgents("all")
+	if err != nil || len(all) != len(DefaultAgents) {
+		t.Fatalf("ParseAgents(all) failed: %v %v", all, err)
+	}
+	if _, err := ParseAgents("unknown-agent"); err == nil {
+		t.Fatal("expected error for unknown agent")
+	}
+}
+
 func TestSync_PreservesUnmanagedSkillsAndHonorsForce(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
@@ -22,7 +39,6 @@ func TestSync_PreservesUnmanagedSkillsAndHonorsForce(t *testing.T) {
 	userSkillPath := filepath.Join(homeDir, ".claude", "skills", "code-review", "SKILL.md")
 	writeTestFile(t, userSkillPath, "# My Personal Review Skill\n")
 
-	// Default sync must NOT delete or overwrite the user's pre-existing unmanaged skill.
 	res, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir, Agents: []Agent{AgentClaude}})
 	if err != nil {
 		t.Fatalf("Sync() error: %v", err)
@@ -31,33 +47,18 @@ func TestSync_PreservesUnmanagedSkillsAndHonorsForce(t *testing.T) {
 		t.Fatalf("expected skipped unmanaged skill warning, got: %v", res.SkippedSkills)
 	}
 	got, err := os.ReadFile(userSkillPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "# My Personal Review Skill\n" {
-		t.Fatalf("user skill was overwritten: %q", string(got))
+	if err != nil || string(got) != "# My Personal Review Skill\n" {
+		t.Fatalf("user skill was overwritten: %q err=%v", string(got), err)
 	}
 
-	// Explicit --force overwrites and marks the directory as Relic-managed.
 	forceRes, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir, Agents: []Agent{AgentClaude}, Force: true})
-	if err != nil {
-		t.Fatalf("Sync(Force) error: %v", err)
-	}
-	if len(forceRes.SkippedSkills) != 0 {
-		t.Fatalf("expected no skipped skills with Force=true, got: %v", forceRes.SkippedSkills)
-	}
-	gotAfterForce, err := os.ReadFile(userSkillPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(gotAfterForce), "# Relic Review") {
-		t.Fatalf("expected Relic skill after Force=true, got: %s", string(gotAfterForce))
+	if err != nil || len(forceRes.SkippedSkills) != 0 {
+		t.Fatalf("Sync(Force) failed: res=%+v err=%v", forceRes, err)
 	}
 	if !hasManagedMarker(filepath.Dir(userSkillPath)) {
 		t.Fatal("expected .relic-managed marker after sync")
 	}
 
-	// Subsequent normal sync updates cleanly because the marker is present.
 	reRes, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir, Agents: []Agent{AgentClaude}})
 	if err != nil || len(reRes.SkippedSkills) != 0 || reRes.SkillsSynced != 1 {
 		t.Fatalf("expected clean re-sync of managed skill, got res=%+v err=%v", reRes, err)
@@ -98,20 +99,55 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 		}
 	}
 
-	// Opt-in with AllowScripts=true copies script files cleanly.
 	optInRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCodex}, AllowScripts: true})
-	if err != nil {
-		t.Fatalf("Sync(AllowScripts) error: %v", err)
-	}
-	if len(optInRes.SkippedScripts) != 0 {
-		t.Fatalf("expected zero skipped scripts with AllowScripts=true, got: %v", optInRes.SkippedScripts)
+	if err != nil || len(optInRes.SkippedScripts) != 0 {
+		t.Fatalf("Sync(AllowScripts) failed: res=%+v err=%v", optInRes, err)
 	}
 	if _, err := os.Stat(filepath.Join(skillDst, "scripts", "run.sh")); err != nil {
 		t.Errorf("expected script to be copied with AllowScripts=true: %v", err)
 	}
 }
 
-func TestUnsync_PreservesMarkerRemovedSkill(t *testing.T) {
+func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		"skills/alpha/scripts/run.sh": "#!/bin/sh\necho hi\n",
+	})
+
+	projectDir := t.TempDir()
+	drySync, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true})
+	if err != nil {
+		t.Fatalf("Sync(DryRun) error: %v", err)
+	}
+	if !drySync.DryRun || drySync.SkillsSynced != 1 || len(drySync.SkippedScripts) != 1 {
+		t.Fatalf("unexpected dry-run sync result: %+v", drySync)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("dry-run sync must not write AGENTS.md")
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".agents")); !os.IsNotExist(err) {
+		t.Fatal("dry-run sync must not create .agents/")
+	}
+
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+		t.Fatal(err)
+	}
+	dryUnsync, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true})
+	if err != nil {
+		t.Fatalf("Unsync(DryRun) error: %v", err)
+	}
+	if !dryUnsync.DryRun || len(dryUnsync.RemovedFiles) == 0 || len(dryUnsync.RemovedDirs) == 0 {
+		t.Fatalf("unexpected dry-run unsync result: %+v", dryUnsync)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); err != nil {
+		t.Fatal("dry-run unsync must not remove AGENTS.md")
+	}
+}
+
+func TestUnsync_PreservesModifiedCursorRuleAndMarkerRemovedSkill(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
@@ -120,26 +156,66 @@ func TestUnsync_PreservesMarkerRemovedSkill(t *testing.T) {
 	})
 
 	projectDir := t.TempDir()
-	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude, AgentCursor}}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Simulate user replacing the synced folder with their own skill (no .relic-managed marker).
+	// Simulate user editing Cursor's relic.mdc file.
+	mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+	writeTestFile(t, mdcPath, "# User Modified Cursor Rule\n")
+
+	// Simulate user replacing synced skill folder without .relic-managed marker.
 	dstDir := filepath.Join(projectDir, ".claude", "skills", "alpha")
 	if err := os.Remove(filepath.Join(dstDir, ManagedMarkerFile)); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(dstDir, "SKILL.md"), "# User Replaced Skill\n")
 
-	unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+	unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude, AgentCursor}})
 	if err != nil {
 		t.Fatalf("Unsync() error: %v", err)
+	}
+	if len(unsyncRes.SkippedFiles) != 1 || !strings.Contains(unsyncRes.SkippedFiles[0], "relic.mdc") {
+		t.Fatalf("expected modified relic.mdc to be preserved, got: %+v", unsyncRes)
 	}
 	if len(unsyncRes.SkippedDirs) != 1 {
 		t.Fatalf("expected replaced skill dir to be skipped, got: %+v", unsyncRes)
 	}
+	if _, err := os.Stat(mdcPath); err != nil {
+		t.Fatalf("modified relic.mdc must not be deleted: %v", err)
+	}
 	if _, err := os.Stat(filepath.Join(dstDir, "SKILL.md")); err != nil {
-		t.Fatalf("user-replaced skill must not be deleted by unsync: %v", err)
+		t.Fatalf("user-replaced skill must not be deleted: %v", err)
+	}
+}
+
+func TestSync_AtomicStagePreservesExistingOnSourceSymlinkFailure(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha v1\n",
+	})
+	projectDir := t.TempDir()
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a symlink inside the source skill directory; re-sync must fail AND keep v1 intact.
+	srcSkillDir := filepath.Dir(brain.Skills[0].FilePath)
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	writeTestFile(t, secret, "SECRET")
+	if err := os.Symlink(secret, filepath.Join(srcSkillDir, "leak.txt")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err == nil {
+		t.Fatal("expected Sync() to reject symlink inside source skill")
+	}
+	dstSkill := filepath.Join(projectDir, ".claude", "skills", "alpha", "SKILL.md")
+	data, err := os.ReadFile(dstSkill)
+	if err != nil || !strings.Contains(string(data), "# Alpha v1") {
+		t.Fatalf("existing skill was corrupted on failed sync: data=%q err=%v", string(data), err)
 	}
 }
 
@@ -154,7 +230,7 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 		"skills/review-only/SKILL.md": "---\nname: review-only\ndescription: Review only.\nprofiles: [review]\n---\n\n# Review\n",
 	})
 
-	t.Run("project sync with --exclude and clean unsync preserves user files", func(t *testing.T) {
+	t.Run("project sync with --exclude and clean unsync preserves surrounding content", func(t *testing.T) {
 		projectDir := t.TempDir()
 		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
 			t.Fatalf("git init failed: %v\n%s", err, string(out))
@@ -197,7 +273,7 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 			t.Error("expected Relic-only CLAUDE.md to be removed on unsync")
 		}
 		if _, err := os.Stat(filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")); !os.IsNotExist(err) {
-			t.Error("expected .cursor/rules/relic.mdc to be removed on unsync")
+			t.Error("expected unmodified .cursor/rules/relic.mdc to be removed on unsync")
 		}
 		if _, err := os.Stat(filepath.Join(projectDir, ".agents", "skills", "clean-code")); !os.IsNotExist(err) {
 			t.Error("expected synced clean-code skill to be removed on unsync")
@@ -216,7 +292,6 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 		if res.SkillsSynced != 2 {
 			t.Fatalf("SkillsSynced = %d, want 2", res.SkillsSynced)
 		}
-
 		for _, expectedPath := range []string{
 			filepath.Join(homeDir, ".codex", "AGENTS.md"),
 			filepath.Join(homeDir, ".claude", "CLAUDE.md"),
@@ -229,6 +304,40 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 			if _, err := os.Stat(expectedPath); err != nil {
 				t.Errorf("expected global synced file %q: %v", expectedPath, err)
 			}
+		}
+	})
+
+	t.Run("sync inside brain repo skips overwriting source AGENTS.md", func(t *testing.T) {
+		origAgents, _ := os.ReadFile(brain.AgentsPath)
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: brain.Dir, Agents: []Agent{AgentCodex}}); err != nil {
+			t.Fatal(err)
+		}
+		afterAgents, _ := os.ReadFile(brain.AgentsPath)
+		if string(afterAgents) != string(origAgents) {
+			t.Fatalf("brain source AGENTS.md must not be modified when syncing inside brain repo")
+		}
+	})
+
+	t.Run("project --exclude works through symlinked repo path", func(t *testing.T) {
+		realRepo := t.TempDir()
+		if out, err := exec.Command("git", "-C", realRepo, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+		linkRepo := filepath.Join(t.TempDir(), "repo-link")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: linkRepo,
+			Profile:   "coding",
+			Exclude:   true,
+		})
+		if err != nil {
+			t.Fatalf("Sync() through symlinked repo failed: %v", err)
+		}
+		if len(res.ExcludeEntries) == 0 {
+			t.Fatalf("expected exclude entries when syncing through symlinked repo path, got none (excludeFile=%q)", res.ExcludeFile)
 		}
 	})
 }

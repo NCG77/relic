@@ -298,6 +298,154 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 	<-serverErr
 }
 
+func TestCLI_VersionListStatusValidateCompileInitFromAndErrors(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"version"}, &stdout, &stderr); code != 0 || !strings.HasPrefix(stdout.String(), "relic ") {
+		t.Fatalf("version failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"list"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "No brains registered") {
+		t.Fatalf("empty list failed: code=%d out=%q", code, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("empty args want exit 2, got %d", code)
+	}
+	if code := run([]string{"bogus-cmd"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("unknown command want exit 2, got %d", code)
+	}
+	if code := run([]string{"--help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("--help want exit 0, got %d", code)
+	}
+	if code := run([]string{"use"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("use missing arg want exit 2, got %d", code)
+	}
+	if code := run([]string{"learn"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("learn missing rule want exit 2, got %d", code)
+	}
+	if code := run([]string{"replace", "only-one"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("replace missing second arg want exit 2, got %d", code)
+	}
+	if code := run([]string{"sync", "--agents", "invalid"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("sync invalid agent want exit 2, got %d", code)
+	}
+
+	// Init brain A, copy into brain B via `init --from`, switch active brain, check `list`, `status`, `validate`, `compile`.
+	brainA := filepath.Join(t.TempDir(), "brain-a")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", brainA}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init brainA failed: %s", stderr.String())
+	}
+
+	brainB := filepath.Join(t.TempDir(), "brain-b")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", brainB, "--from", brainA}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --from failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainB)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainB}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use brainB failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"list"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "* brain-b") {
+		t.Fatalf("list missing active brain-b: out=%q err=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Pinned at:") {
+		t.Fatalf("status missing Pinned at: out=%q err=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Valid brain:") {
+		t.Fatalf("validate active failed: out=%q err=%q", stdout.String(), stderr.String())
+	}
+
+	outDir := filepath.Join(t.TempDir(), "dist")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"compile", "--out", outDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("compile active failed: %s", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "brain-full.md")); err != nil {
+		t.Fatalf("missing compiled brain-full.md: %v", err)
+	}
+
+	// Dry-run sync and unsync leave disk clean.
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--dry-run"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Dry-run sync plan") {
+		t.Fatalf("sync --dry-run failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("sync --dry-run must not write AGENTS.md")
+	}
+
+	// Invalid brain directory returns exit code 1.
+	badBrain := filepath.Join(t.TempDir(), "bad")
+	writeCLIFile(t, filepath.Join(badBrain, "AGENTS.md"), "# Bad\n")
+	writeCLIFile(t, filepath.Join(badBrain, "skills", "bad", "SKILL.md"), "---\nname: BAD\ndescription: Bad.\n---\n\n# Bad\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", badBrain}, &stdout, &stderr); code != 1 {
+		t.Fatalf("validate badBrain want exit 1, got %d", code)
+	}
+
+	// Push without remote returns exit code 1 cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"push"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("push without remote want exit 1, got %d", code)
+	}
+}
+
+func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
+	brainDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	writeCLIFile(t, outside, "SECRET")
+
+	if _, err := readSafeSkillFile(brainDir, outside); err == nil {
+		t.Fatal("expected readSafeSkillFile to reject path outside brainDir")
+	}
+
+	big := filepath.Join(brainDir, "skills", "big", "SKILL.md")
+	writeCLIFile(t, big, strings.Repeat("x", (5<<20)+1))
+	if _, err := readSafeSkillFile(brainDir, big); err == nil {
+		t.Fatal("expected readSafeSkillFile to reject oversized SKILL.md")
+	}
+
+	var stderr bytes.Buffer
+	if code := runMCP([]string{"--help"}, &stderr); code != 0 || !strings.Contains(stderr.String(), "--allow-writes") {
+		t.Fatalf("mcp --help failed: code=%d err=%q", code, stderr.String())
+	}
+	stderr.Reset()
+	if code := runMCP([]string{"--unknown"}, &stderr); code != 2 {
+		t.Fatalf("mcp unknown flag want exit 2, got %d", code)
+	}
+}
+
 func writeCLIFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

@@ -45,7 +45,6 @@ func TestGitOps_PinnedClonePullDiffCommitAndPush(t *testing.T) {
 		t.Fatal("expected non-empty HeadCommit")
 	}
 
-	// Push a new commit to the remote work branch.
 	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Work Style\n\n- Remote rule.\n")
 	runTestGit(t, seedDir, "add", "STYLE.md")
 	runTestGit(t, seedDir, "commit", "-m", "add remote rule")
@@ -113,13 +112,68 @@ func TestGitOps_PinnedClonePullDiffCommitAndPush(t *testing.T) {
 	if err != nil || !committed {
 		t.Fatalf("CommitFile() failed: committed=%v err=%v", committed, err)
 	}
+	if committedAgain, err := CommitFile(cloneDir, "STYLE.md", "style: Early returns."); err != nil || committedAgain {
+		t.Fatalf("expected no-op commit to return false, got committed=%v err=%v", committedAgain, err)
+	}
 	if err := Push(cloneDir); err != nil {
 		t.Fatalf("Push() error: %v", err)
+	}
+
+	// Diverged non-fast-forward pull must fail cleanly rather than force-merging.
+	runTestGit(t, seedDir, "pull", "--ff-only")
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Diverged Remote\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "remote diverge")
+	runTestGit(t, seedDir, "push")
+
+	writeFile(t, filepath.Join(cloneDir, "STYLE.md"), "# Diverged Local\n")
+	if _, err := CommitFile(cloneDir, "STYLE.md", "local diverge"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PullWithSummary(cloneDir, false); err == nil {
+		t.Fatal("expected error on diverged non-fast-forward pull")
 	}
 
 	excludePath, err := ExcludeFile(cloneDir)
 	if err != nil || excludePath == "" {
 		t.Fatalf("ExcludeFile() failed: path=%q err=%v", excludePath, err)
+	}
+	if root, err := RepoRoot(cloneDir); err != nil || root == "" {
+		t.Fatalf("RepoRoot() failed: root=%q err=%v", root, err)
+	}
+}
+
+func TestGitOps_NonGitAndDetachedHead(t *testing.T) {
+	nonGit := t.TempDir()
+	if IsGitRepo(nonGit) {
+		t.Fatal("expected IsGitRepo=false for plain temp dir")
+	}
+	if got := OriginURL(nonGit); got != "" {
+		t.Fatalf("expected empty OriginURL, got %q", got)
+	}
+	if got := CurrentBranch(nonGit); got != "" {
+		t.Fatalf("expected empty CurrentBranch, got %q", got)
+	}
+	if got := HeadCommit(nonGit); got != "" {
+		t.Fatalf("expected empty HeadCommit, got %q", got)
+	}
+	if committed, err := CommitFile(nonGit, "STYLE.md", "msg"); err != nil || committed {
+		t.Fatalf("expected CommitFile on non-git dir to return false,nil; got %v,%v", committed, err)
+	}
+	if err := Push(nonGit); err == nil {
+		t.Fatal("expected Push on non-git dir to fail")
+	}
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repo, "a.txt"), "hello\n")
+	runTestGit(t, repo, "add", "a.txt")
+	runTestGit(t, repo, "commit", "-m", "init")
+	runTestGit(t, repo, "checkout", "--detach", "HEAD")
+	if got := CurrentBranch(repo); got != "" {
+		t.Fatalf("expected empty CurrentBranch on detached HEAD, got %q", got)
 	}
 }
 

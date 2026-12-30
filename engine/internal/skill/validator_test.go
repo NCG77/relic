@@ -207,6 +207,68 @@ func TestValidateBrainDir(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate skill name rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Team Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: First.\n---\n\n# First\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "beta", "SKILL.md"), "---\nname: alpha\ndescription: Duplicate.\n---\n\n# Second\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for duplicate skill name")
+		}
+	})
+
+	t.Run("oversized AGENTS.md rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), strings.Repeat("a", MaxMarkdownBytes+1))
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Ok.\n---\n\n# Ok\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for oversized AGENTS.md")
+		}
+	})
+
+	t.Run("symlinked AGENTS.md rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		secret := filepath.Join(t.TempDir(), "secret.md")
+		writeTestFile(t, secret, "# Secret\n")
+		if err := os.Symlink(secret, filepath.Join(dir, "AGENTS.md")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Ok.\n---\n\n# Ok\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for symlinked AGENTS.md")
+		}
+	})
+
+	t.Run("CombinedInstructions edge cases", func(t *testing.T) {
+		var nilBrain *Brain
+		if nilBrain.CombinedInstructions() != "" {
+			t.Fatal("expected empty string for nil brain")
+		}
+		onlyStyle := &Brain{StyleMD: "# Style\n"}
+		if got := onlyStyle.CombinedInstructions(); got != "# Style\n" {
+			t.Fatalf("unexpected onlyStyle output: %q", got)
+		}
+		onlyAgents := &Brain{AgentsMD: "# Agents\n"}
+		if got := onlyAgents.CombinedInstructions(); got != "# Agents\n" {
+			t.Fatalf("unexpected onlyAgents output: %q", got)
+		}
+	})
+
 	t.Run("non-existent brain dir returns error", func(t *testing.T) {
 		_, _, err := ValidateBrainDir(filepath.Join(t.TempDir(), "missing"))
 		if err == nil {
