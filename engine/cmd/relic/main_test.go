@@ -38,6 +38,9 @@ func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
 	if code := run([]string{"learn", "--section", "Error Handling", "Always wrap errors with %w."}, &stdout, &stderr); code != 0 {
 		t.Fatalf("learn exit code = %d, stderr = %s", code, stderr.String())
 	}
+	if !strings.Contains(stdout.String(), "committed locally") {
+		t.Fatalf("expected learn to commit STYLE.md locally, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
 
 	stdout.Reset()
 	stderr.Reset()
@@ -276,22 +279,22 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 		Name:      "save_style_rule",
 		Arguments: map[string]any{"section": "Avoid", "rule": "Avoid global mutable state."},
 	})
-	if err != nil || !strings.Contains(saveRes.Content[0].(*mcp.TextContent).Text, "local git commit") {
-		t.Fatalf("save_style_rule failed: err=%v res=%+v", err, saveRes)
+	if err != nil || len(saveRes.Content) == 0 || !strings.Contains(saveRes.Content[0].(*mcp.TextContent).Text, "local git commit") {
+		t.Fatalf("save_style_rule failed: err=%v text=%q", err, firstMCPText(saveRes))
 	}
 	replaceRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "replace_style_rule",
 		Arguments: map[string]any{"old_match": "global mutable state", "new_rule": "Avoid shared mutable globals."},
 	})
-	if err != nil || !strings.Contains(replaceRes.Content[0].(*mcp.TextContent).Text, "Replaced") {
-		t.Fatalf("replace_style_rule failed: err=%v res=%+v", err, replaceRes)
+	if err != nil || len(replaceRes.Content) == 0 || !strings.Contains(replaceRes.Content[0].(*mcp.TextContent).Text, "Replaced") {
+		t.Fatalf("replace_style_rule failed: err=%v text=%q", err, firstMCPText(replaceRes))
 	}
 	forgetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "forget_style_rule",
 		Arguments: map[string]any{"match": "shared mutable globals"},
 	})
-	if err != nil || !strings.Contains(forgetRes.Content[0].(*mcp.TextContent).Text, "Removed") {
-		t.Fatalf("forget_style_rule failed: err=%v res=%+v", err, forgetRes)
+	if err != nil || len(forgetRes.Content) == 0 || !strings.Contains(forgetRes.Content[0].(*mcp.TextContent).Text, "Removed") {
+		t.Fatalf("forget_style_rule failed: err=%v text=%q", err, firstMCPText(forgetRes))
 	}
 
 	cancel()
@@ -474,4 +477,33 @@ func initGitRepo(t *testing.T, dir string) {
 	runTestGit(t, dir, "config", "user.name", "Test User")
 	runTestGit(t, dir, "add", ".")
 	runTestGit(t, dir, "commit", "-m", "initial brain")
+}
+
+func firstMCPText(res *mcp.CallToolResult) string {
+	if res == nil || len(res.Content) == 0 {
+		return ""
+	}
+	if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+		return tc.Text
+	}
+	return ""
+}
+
+func TestRelativeStylePath_SymlinkedRepo(t *testing.T) {
+	realRoot := t.TempDir()
+	styleFile := filepath.Join(realRoot, "STYLE.md")
+	writeCLIFile(t, styleFile, "# Style\n")
+
+	linkRoot := filepath.Join(t.TempDir(), "brain-link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	realStyle, err := filepath.EvalSymlinks(styleFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := relativeStylePath(linkRoot, realStyle); got != "STYLE.md" {
+		t.Fatalf("relativeStylePath(%q, %q) = %q, want %q", linkRoot, realStyle, got, "STYLE.md")
+	}
 }

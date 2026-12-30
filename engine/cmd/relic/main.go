@@ -593,10 +593,7 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 }
 
 func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) {
-	relStyle := "STYLE.md"
-	if rel, err := filepath.Rel(entry.LocalPath, brain.StylePath); err == nil {
-		relStyle = rel
-	}
+	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
 
 	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
 	if commitErr != nil {

@@ -304,11 +304,25 @@ func readSafeSkillFile(brainDir, skillPath string) (string, error) {
 	return string(data), nil
 }
 
-func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
-	relStyle := "STYLE.md"
-	if rel, err := filepath.Rel(entry.LocalPath, brain.StylePath); err == nil {
-		relStyle = rel
+func relativeStylePath(repoRoot, stylePath string) string {
+	base := repoRoot
+	if realBase, err := filepath.EvalSymlinks(repoRoot); err == nil {
+		base = realBase
 	}
+	target := stylePath
+	if realTarget, err := filepath.EvalSymlinks(stylePath); err == nil {
+		target = realTarget
+	} else if realDir, dirErr := filepath.EvalSymlinks(filepath.Dir(stylePath)); dirErr == nil {
+		target = filepath.Join(realDir, filepath.Base(stylePath))
+	}
+	if rel, err := filepath.Rel(base, target); err == nil {
+		return rel
+	}
+	return "STYLE.md"
+}
+
+func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
+	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
 	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
 	if commitErr != nil {
 		return fmt.Sprintf("%s (git commit warning: %v).", summary, commitErr)
