@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 func runGit(dir string, args ...string) (string, error) {
@@ -15,6 +14,7 @@ func runGit(dir string, args ...string) (string, error) {
 		"-c", "core.hooksPath=",
 		"-c", "protocol.ext.allow=never",
 		"-c", "protocol.fd.allow=never",
+		"-c", "submodule.recurse=false",
 	}
 	if dir != "" {
 		cmdArgs = append(cmdArgs, "-C", dir)
@@ -38,6 +38,16 @@ func runGit(dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+// PullResult describes the outcome of fetching and optionally fast-forwarding a repository.
+type PullResult struct {
+	BeforeSHA string
+	AfterSHA  string
+	Updated   bool
+	DryRun    bool
+	Commits   string
+	DiffStat  string
 }
 
 // IsGitRepo reports whether dir is inside a Git working tree.
@@ -81,22 +91,32 @@ func CurrentBranch(dir string) string {
 	return out
 }
 
-// CloneOrPull clones repoURL into destDir (with optional branch), or fast-forward pulls
-// when already cloned and either force is true or ttl has elapsed since lastPulled.
-func CloneOrPull(repoURL, destDir, branch string, force bool, ttl time.Duration, lastPulled time.Time) (cloned, pulled bool, err error) {
+// HeadCommit returns the short SHA of HEAD in dir, or an empty string if unavailable.
+func HeadCommit(dir string) string {
+	out, err := runGit(dir, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+// CloneOrPull clones repoURL into destDir (with optional branch) when missing.
+// When already cloned, it stays pinned at the current commit unless forcePull is true.
+func CloneOrPull(repoURL, destDir, branch string, forcePull bool) (cloned, pulled bool, err error) {
 	lowerURL := strings.ToLower(strings.TrimSpace(repoURL))
 	if strings.HasPrefix(lowerURL, "ext::") || strings.HasPrefix(lowerURL, "fd::") || strings.HasPrefix(lowerURL, "git::") {
 		return false, false, fmt.Errorf("unsupported git transport in %q", repoURL)
 	}
 	gitDir := filepath.Join(destDir, ".git")
 	if info, statErr := os.Stat(gitDir); statErr == nil && info.IsDir() {
-		if !force && ttl > 0 && !lastPulled.IsZero() && time.Since(lastPulled) < ttl {
+		if !forcePull {
 			return false, false, nil
 		}
-		if err := Pull(destDir); err != nil {
-			return false, false, err
+		res, pullErr := PullWithSummary(destDir, false)
+		if pullErr != nil {
+			return false, false, pullErr
 		}
-		return false, true, nil
+		return false, res.Updated, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destDir), 0o700); err != nil {
@@ -118,6 +138,53 @@ func CloneOrPull(repoURL, destDir, branch string, force bool, ttl time.Duration,
 	return true, false, nil
 }
 
+// PullWithSummary fetches from origin, records incoming commits and diff stat,
+// and fast-forwards HEAD unless dryRun is true.
+func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
+	before, err := runGit(repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := runGit(repoDir, "fetch", "--no-recurse-submodules", "origin"); err != nil {
+		return nil, err
+	}
+	targetRef := "FETCH_HEAD"
+	after, err := runGit(repoDir, "rev-parse", targetRef)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &PullResult{
+		BeforeSHA: shortSHA(before),
+		AfterSHA:  shortSHA(after),
+		DryRun:    dryRun,
+	}
+	if before == after {
+		return res, nil
+	}
+
+	rangeSpec := before + ".." + after
+	commits, err := runGit(repoDir, "log", "--oneline", rangeSpec)
+	if err != nil {
+		return nil, err
+	}
+	diffStat, err := runGit(repoDir, "diff", "--stat", rangeSpec)
+	if err != nil {
+		return nil, err
+	}
+	res.Commits = commits
+	res.DiffStat = diffStat
+
+	if dryRun {
+		return res, nil
+	}
+	if _, err := runGit(repoDir, "merge", "--ff-only", targetRef); err != nil {
+		return nil, err
+	}
+	res.Updated = true
+	return res, nil
+}
+
 // SwitchBranch switches a local repository to branch safely.
 func SwitchBranch(repoDir, branch string) error {
 	if strings.TrimSpace(branch) == "" {
@@ -127,12 +194,6 @@ func SwitchBranch(repoDir, branch string) error {
 		return fmt.Errorf("invalid branch name %q", branch)
 	}
 	_, err := runGit(repoDir, "switch", branch)
-	return err
-}
-
-// Pull fast-forward pulls the repository at repoDir without recursing into submodules.
-func Pull(repoDir string) error {
-	_, err := runGit(repoDir, "pull", "--ff-only", "--no-recurse-submodules")
 	return err
 }
 
@@ -148,7 +209,14 @@ func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
 	if _, err := runGit(repoDir, "add", "--", cleanRel); err != nil {
 		return false, err
 	}
-	checkCmd := exec.Command("git", "-c", "core.hooksPath=", "-C", repoDir, "diff", "--cached", "--quiet", "--", cleanRel)
+	checkCmd := exec.Command(
+		"git",
+		"-c", "core.hooksPath=",
+		"-c", "protocol.ext.allow=never",
+		"-c", "protocol.fd.allow=never",
+		"-C", repoDir,
+		"diff", "--cached", "--quiet", "--", cleanRel,
+	)
 	checkCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if err := checkCmd.Run(); err == nil {
 		return false, nil
@@ -163,4 +231,11 @@ func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
 func Push(repoDir string) error {
 	_, err := runGit(repoDir, "push")
 	return err
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
 }
