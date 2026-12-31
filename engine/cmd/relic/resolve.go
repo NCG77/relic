@@ -15,7 +15,28 @@ import (
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
-func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
+func reportProgress(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	fmt.Fprintf(w, format+"\n", args...)
+}
+
+func reportCloneOrPullProgress(w io.Writer, source, localPath string, forceRefresh bool) {
+	if w == nil {
+		return
+	}
+	gitDir := filepath.Join(localPath, ".git")
+	if info, statErr := os.Stat(gitDir); statErr == nil && info.IsDir() {
+		if forceRefresh {
+			reportProgress(w, "Fetching updates for %s...", source)
+		}
+		return
+	}
+	reportProgress(w, "Cloning %s...", source)
+}
+
+func useSource(raw, branchOverride string, forceRefresh bool, stderr io.Writer) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
 	parsed, err := config.ParseSource(raw, branchOverride)
 	if err != nil {
 		return nil, nil, false, false, err
@@ -33,6 +54,7 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 
 	var cloned, pulled bool
 	if parsed.IsRemote {
+		reportCloneOrPullProgress(stderr, parsed.Source, parsed.LocalPath, forceRefresh)
 		cloned, pulled, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 		if err != nil {
 			return nil, nil, false, false, err
@@ -78,6 +100,7 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 
 type resolveOptions struct {
 	ReadOnly bool
+	Stderr   io.Writer
 }
 
 func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
@@ -113,6 +136,7 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 					return nil, nil, fmt.Errorf("remote source %q is not cached locally and cannot be cloned in read-only mode; restart with `relic mcp --allow-writes` or run `relic use %s`", parsed.Source, parsed.Source)
 				}
 			} else {
+				reportCloneOrPullProgress(opts.Stderr, parsed.Source, parsed.LocalPath, forceRefresh)
 				cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 				if cloneErr != nil {
 					return nil, nil, cloneErr
@@ -173,6 +197,7 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 		return nil, nil, err
 	}
 	if entry.IsRemote && forceRefresh {
+		reportCloneOrPullProgress(opts.Stderr, entry.Source, entry.LocalPath, true)
 		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, true)
 		if cloneErr != nil {
 			return nil, nil, cloneErr

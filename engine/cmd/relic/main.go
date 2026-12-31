@@ -124,7 +124,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	var created []string
 	var err error
 	if fromSource != "" {
-		_, brain, resolveErr := resolveBrain(fromSource, branch, false)
+		_, brain, resolveErr := resolveBrainWithOptions(fromSource, branch, false, resolveOptions{Stderr: stderr})
 		if resolveErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
 			return 1
@@ -187,7 +187,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, cloned, pulled, err := useSource(positional[0], branch, forceRefresh)
+	entry, brain, cloned, pulled, err := useSource(positional[0], branch, forceRefresh, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -265,7 +265,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain(sourceOverride, branch, forceRefresh)
+	entry, brain, err := resolveBrainWithOptions(sourceOverride, branch, forceRefresh, resolveOptions{Stderr: stderr})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -520,11 +520,11 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	commitStyleChange(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section), stdout, stderr)
+	code := commitStyleChange(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section), stdout, stderr)
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
-	return 0
+	return code
 }
 
 func runForget(args []string, stdout, stderr io.Writer) int {
@@ -550,8 +550,7 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), stdout, stderr)
-	return 0
+	return commitStyleChange(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), stdout, stderr)
 }
 
 func runReplace(args []string, stdout, stderr io.Writer) int {
@@ -598,20 +597,20 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], brain.StylePath), stdout, stderr)
+	code := commitStyleChange(entry, brain, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], brain.StylePath), stdout, stderr)
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
-	return 0
+	return code
 }
 
-func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) {
+func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) int {
 	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
 
 	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
 	if commitErr != nil {
-		fmt.Fprintf(stderr, "warning: %s, but git commit failed: %v\n", summary, commitErr)
-		return
+		fmt.Fprintf(stderr, "error: %s, but git commit failed: %v\n", summary, commitErr)
+		return 1
 	}
 
 	if committed {
@@ -624,6 +623,7 @@ func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, 
 	} else if gitops.IsGitRepo(entry.LocalPath) {
 		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
 	}
+	return 0
 }
 
 func printBudgetWarnings(w io.Writer, styleMD string) {
@@ -658,6 +658,11 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if dryRun {
+		reportProgress(stderr, "Fetching updates for %q (dry-run)...", entry.Name)
+	} else {
+		reportProgress(stderr, "Fetching updates for %q...", entry.Name)
+	}
 	res, err := gitops.PullWithSummary(entry.LocalPath, dryRun)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -681,7 +686,12 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, res.DiffStat)
 	}
 	if dryRun {
-		fmt.Fprintln(stdout, "Run `relic pull` to apply these updates.")
+		if res.CanFastForward {
+			fmt.Fprintln(stdout, "Run `relic pull` to apply these updates.")
+		} else {
+			fmt.Fprintf(stderr, "warning: local branch in %s has diverged from origin and cannot be fast-forwarded.\n", entry.LocalPath)
+			fmt.Fprintf(stderr, "Inspect or rebase in your local clone (e.g., `git -C %s status` and `git -C %s pull --rebase`).\n", entry.LocalPath, entry.LocalPath)
+		}
 		return 0
 	}
 
@@ -728,10 +738,15 @@ func runPush(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	if entry.IsRemote {
+		fmt.Fprintf(stderr, "error: %q is a cached remote clone of %s and cannot be pushed; switch to your own local clone via `relic use <local-path>`\n", entry.Name, entry.Source)
+		return 1
+	}
 	if !gitops.IsGitRepo(entry.LocalPath) {
 		fmt.Fprintf(stderr, "error: %s is not a git repository\n", entry.LocalPath)
 		return 1
 	}
+	reportProgress(stderr, "Pushing %q to remote...", entry.Name)
 	if err := gitops.Push(entry.LocalPath); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

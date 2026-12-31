@@ -348,8 +348,8 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 	if doSync {
 		_, brain, err := resolveBrain("", "", false)
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: memory saved, but sync skipped: %v\n", err)
-			return 0
+			fmt.Fprintf(stderr, "error: memory saved, but sync failed: %v\n", err)
+			return 1
 		}
 		res, err := syncer.Sync(brain, syncer.Options{
 			Scope:     syncer.ScopeProject,
@@ -357,8 +357,8 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 			Agents:    syncer.DefaultAgents,
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: memory saved, but sync failed: %v\n", err)
-			return 0
+			fmt.Fprintf(stderr, "error: memory saved, but sync failed: %v\n", err)
+			return 1
 		}
 		fmt.Fprintf(stdout, "Synced project memory into %d agent instruction file(s).\n", len(res.InstructionFiles))
 	}

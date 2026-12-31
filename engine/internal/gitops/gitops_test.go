@@ -315,6 +315,236 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 	})
 }
 
+func TestGitOps_PullWithSummaryDryRunDiverged(t *testing.T) {
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "initial")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	cloneDir := filepath.Join(t.TempDir(), "clone")
+	if _, _, err := CloneOrPull(remoteDir, cloneDir, "", false); err != nil {
+		t.Fatalf("CloneOrPull() error: %v", err)
+	}
+	runTestGit(t, cloneDir, "config", "user.email", "test@example.com")
+	runTestGit(t, cloneDir, "config", "user.name", "Test User")
+
+	// Fast-forwardable dry-run sets CanFastForward=true and leaves HEAD unchanged.
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n- Remote rule.\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "remote ff commit")
+	runTestGit(t, seedDir, "push")
+
+	beforeSHA := HeadCommit(cloneDir)
+	ffRes, err := PullWithSummary(cloneDir, true)
+	if err != nil {
+		t.Fatalf("PullWithSummary(dryRun, ff) error: %v", err)
+	}
+	if !ffRes.CanFastForward || ffRes.Updated || !strings.Contains(ffRes.Commits, "remote ff commit") {
+		t.Fatalf("unexpected fast-forward dry-run result: %+v", ffRes)
+	}
+	if got := HeadCommit(cloneDir); got != beforeSHA {
+		t.Fatalf("dry-run mutated HEAD: got %s, want %s", got, beforeSHA)
+	}
+
+	// Create a local commit so HEAD diverges from FETCH_HEAD.
+	writeFile(t, filepath.Join(cloneDir, "STYLE.md"), "# Style\n\n- Local rule.\n")
+	if _, err := CommitFile(cloneDir, "STYLE.md", "local diverge commit"); err != nil {
+		t.Fatalf("CommitFile() error: %v", err)
+	}
+	divergedLocalSHA := HeadCommit(cloneDir)
+
+	divRes, err := PullWithSummary(cloneDir, true)
+	if err != nil {
+		t.Fatalf("PullWithSummary(dryRun, diverged) error: %v", err)
+	}
+	if divRes.CanFastForward {
+		t.Fatalf("expected CanFastForward=false on diverged branch, got %+v", divRes)
+	}
+	if divRes.Updated || !strings.Contains(divRes.Commits, "remote ff commit") {
+		t.Fatalf("unexpected diverged dry-run result: %+v", divRes)
+	}
+	if got := HeadCommit(cloneDir); got != divergedLocalSHA {
+		t.Fatalf("diverged dry-run mutated HEAD: got %s, want %s", got, divergedLocalSHA)
+	}
+
+	// Applying pull on diverged branch must fail with a non-fast-forward recovery hint.
+	_, err = PullWithSummary(cloneDir, false)
+	if err == nil {
+		t.Fatal("expected PullWithSummary(apply) to fail on diverged branch")
+	}
+	if !strings.Contains(err.Error(), "git pull --rebase") {
+		t.Fatalf("expected recovery hint in diverged pull error, got: %v", err)
+	}
+}
+
+func TestGitOps_ClassifyGitError(t *testing.T) {
+	cases := []struct {
+		name     string
+		errOut   string
+		wantHint string
+	}{
+		{
+			name:     "non_interactive_auth_prompt_disabled",
+			errOut:   "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+			wantHint: "authentication failed in non-interactive mode",
+		},
+		{
+			name:     "auth_failed_https",
+			errOut:   "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/org/repo.git/'",
+			wantHint: "authentication failed in non-interactive mode",
+		},
+		{
+			name:     "ssh_publickey_denied",
+			errOut:   "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+			wantHint: "authentication failed in non-interactive mode",
+		},
+		{
+			name:     "missing_remote_with_read_error",
+			errOut:   "fatal: 'origin' does not appear to be a git repository\nfatal: Could not read from remote repository.",
+			wantHint: "no remote or upstream branch is configured",
+		},
+		{
+			name:     "missing_push_destination",
+			errOut:   "fatal: No configured push destination.",
+			wantHint: "no remote or upstream branch is configured",
+		},
+		{
+			name:     "missing_upstream_branch",
+			errOut:   "fatal: The current branch main has no upstream branch.",
+			wantHint: "no remote or upstream branch is configured",
+		},
+		{
+			name:     "non_fast_forward_pull",
+			errOut:   "fatal: Not possible to fast-forward, aborting.",
+			wantHint: "local branch has diverged from remote",
+		},
+		{
+			name:     "non_fast_forward_push",
+			errOut:   " ! [rejected] main -> main (non-fast-forward)\nerror: failed to push some refs",
+			wantHint: "remote has newer commits (non-fast-forward)",
+		},
+		{
+			name:     "missing_identity",
+			errOut:   "Author identity unknown\n*** Please tell me who you are.\nfatal: unable to auto-detect email address",
+			wantHint: "git author identity is not configured",
+		},
+		{
+			name:     "unclassified",
+			errOut:   "fatal: ambiguous argument 'nope': unknown revision",
+			wantHint: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyGitError(tc.errOut)
+			if tc.wantHint == "" {
+				if got != "" {
+					t.Fatalf("classifyGitError(%q) = %q, want empty", tc.errOut, got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.wantHint) {
+				t.Fatalf("classifyGitError(%q) = %q, want substring %q", tc.errOut, got, tc.wantHint)
+			}
+		})
+	}
+}
+
+func TestGitOps_EndToEndClassifiedErrors(t *testing.T) {
+	// 1. Missing Git identity on CommitFile.
+	t.Run("missing_identity", func(t *testing.T) {
+		emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+		writeFile(t, emptyCfg, "")
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_AUTHOR_NAME", "")
+		t.Setenv("GIT_AUTHOR_EMAIL", "")
+		t.Setenv("GIT_COMMITTER_NAME", "")
+		t.Setenv("GIT_COMMITTER_EMAIL", "")
+
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n")
+
+		_, err := CommitFile(repo, "STYLE.md", "style: test")
+		if err == nil {
+			t.Fatal("expected CommitFile to fail without git identity")
+		}
+		if !strings.Contains(err.Error(), "git author identity is not configured") {
+			t.Fatalf("expected missing-identity hint, got: %v", err)
+		}
+	})
+
+	// 2. Missing remote on Push.
+	t.Run("missing_remote", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		runTestGit(t, repo, "config", "user.email", "test@example.com")
+		runTestGit(t, repo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n")
+		runTestGit(t, repo, "add", "STYLE.md")
+		runTestGit(t, repo, "commit", "-m", "init")
+
+		err := Push(repo)
+		if err == nil {
+			t.Fatal("expected Push to fail with no remote")
+		}
+		if !strings.Contains(err.Error(), "no remote or upstream branch is configured") {
+			t.Fatalf("expected missing-remote hint, got: %v", err)
+		}
+	})
+
+	// 3. Non-fast-forward rejection on Push.
+	t.Run("non_fast_forward_push", func(t *testing.T) {
+		remoteDir := filepath.Join(t.TempDir(), "remote.git")
+		if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+		}
+		seedDir := filepath.Join(t.TempDir(), "seed")
+		runTestGit(t, "", "clone", remoteDir, seedDir)
+		runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+		runTestGit(t, seedDir, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n")
+		runTestGit(t, seedDir, "add", "STYLE.md")
+		runTestGit(t, seedDir, "commit", "-m", "init")
+		runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+		cloneDir := filepath.Join(t.TempDir(), "clone")
+		runTestGit(t, "", "clone", remoteDir, cloneDir)
+		runTestGit(t, cloneDir, "config", "user.email", "test@example.com")
+		runTestGit(t, cloneDir, "config", "user.name", "Test User")
+
+		// Advance remote via seedDir.
+		writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n- Remote.\n")
+		runTestGit(t, seedDir, "add", "STYLE.md")
+		runTestGit(t, seedDir, "commit", "-m", "remote ahead")
+		runTestGit(t, seedDir, "push")
+
+		// Make conflicting local commit and try to push.
+		writeFile(t, filepath.Join(cloneDir, "STYLE.md"), "# Style\n\n- Local.\n")
+		if _, err := CommitFile(cloneDir, "STYLE.md", "local ahead"); err != nil {
+			t.Fatal(err)
+		}
+		err := Push(cloneDir)
+		if err == nil {
+			t.Fatal("expected Push to fail with non-fast-forward rejection")
+		}
+		if !strings.Contains(err.Error(), "remote has newer commits (non-fast-forward)") {
+			t.Fatalf("expected non-fast-forward push hint, got: %v", err)
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

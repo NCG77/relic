@@ -172,8 +172,7 @@ func runProjectInit(args []string, stdout, stderr io.Writer) int {
 	for _, p := range created {
 		fmt.Fprintf(stdout, "  + %s\n", filepath.Base(p))
 	}
-	commitProjectChanges(entry, created, "project("+slug+"): init memory", fmt.Sprintf("Project %q initialized", slug), push, stdout, stderr)
-	return 0
+	return commitProjectChanges(entry, created, "project("+slug+"): init memory", fmt.Sprintf("Project %q initialized", slug), push, stdout, stderr)
 }
 
 func runProjectShow(args []string, stdout, stderr io.Writer) int {
@@ -410,8 +409,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): update status", fmt.Sprintf("Saved status to %s", savedPath), push, stdout, stderr)
-	return 0
+	return commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): update status", fmt.Sprintf("Saved status to %s", savedPath), push, stdout, stderr)
 }
 
 func runProjectNote(args []string, stdout, stderr io.Writer) int {
@@ -486,8 +484,7 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): note "+text, fmt.Sprintf("Added note to %s", savedPath), push, stdout, stderr)
-	return 0
+	return commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): note "+text, fmt.Sprintf("Added note to %s", savedPath), push, stdout, stderr)
 }
 
 func runProjectDecide(args []string, stdout, stderr io.Writer) int {
@@ -556,8 +553,7 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Decision already recorded in %s\n", savedPath)
 		return 0
 	}
-	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): decision "+text, fmt.Sprintf("Recorded decision in %s", savedPath), push, stdout, stderr)
-	return 0
+	return commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): decision "+text, fmt.Sprintf("Recorded decision in %s", savedPath), push, stdout, stderr)
 }
 
 func runProjectPlan(args []string, stdout, stderr io.Writer) int {
@@ -650,8 +646,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		verb = "Appended to"
 		msg = "project(" + slug + "): append plan"
 	}
-	commitProjectChanges(brainEntry, []string{savedPath}, msg, fmt.Sprintf("%s %s", verb, savedPath), push, stdout, stderr)
-	return 0
+	return commitProjectChanges(brainEntry, []string{savedPath}, msg, fmt.Sprintf("%s %s", verb, savedPath), push, stdout, stderr)
 }
 
 func runProjectStyle(args []string, stdout, stderr io.Writer) int {
@@ -748,11 +743,11 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Rule already present in %s\n", stylePath)
 			return 0
 		}
-		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): style "+rule, fmt.Sprintf("Saved rule to %s under %q", stylePath, section), push, stdout, stderr)
+		code := commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): style "+rule, fmt.Sprintf("Saved rule to %s under %q", stylePath, section), push, stdout, stderr)
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			printBudgetWarnings(stderr, string(updated))
 		}
-		return 0
+		return code
 	case "replace":
 		if len(positional) != 2 {
 			fmt.Fprintln(stderr, `Usage: relic project style replace [--project <name>] [--section <name>] "<old-match>" "<new-rule>"`)
@@ -767,11 +762,11 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", repErr)
 			return 1
 		}
-		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): update style "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], stylePath), push, stdout, stderr)
+		code := commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): update style "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], stylePath), push, stdout, stderr)
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			printBudgetWarnings(stderr, string(updated))
 		}
-		return 0
+		return code
 	case "forget", "remove":
 		query := strings.TrimSpace(strings.Join(positional, " "))
 		if query == "" {
@@ -783,8 +778,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", rmErr)
 			return 1
 		}
-		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): remove style "+removed, fmt.Sprintf("Removed rule %q from %s", removed, stylePath), push, stdout, stderr)
-		return 0
+		return commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): remove style "+removed, fmt.Sprintf("Removed rule %q from %s", removed, stylePath), push, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "error: unknown style subcommand %q (expected list, add, replace, or forget)\n", sub)
 		return 2
@@ -923,12 +917,12 @@ func relativePaths(repoRoot string, absPaths []string) []string {
 	return rels
 }
 
-func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg, summary string, push bool, stdout, stderr io.Writer) {
+func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg, summary string, push bool, stdout, stderr io.Writer) int {
 	rels := relativePaths(entry.LocalPath, absPaths)
 	committed, commitErr := gitops.CommitFiles(entry.LocalPath, rels, commitMsg)
 	if commitErr != nil {
-		fmt.Fprintf(stderr, "warning: %s, but git commit failed: %v\n", summary, commitErr)
-		return
+		fmt.Fprintf(stderr, "error: %s, but git commit failed: %v\n", summary, commitErr)
+		return 1
 	}
 	if committed {
 		fmt.Fprintf(stdout, "%s and committed locally.\n", summary)
@@ -938,19 +932,20 @@ func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg
 
 	if push {
 		if entry.IsRemote {
-			fmt.Fprintf(stderr, "warning: %q is a cached clone of %s; skipping push (use a local clone via `relic use <local-path>` to push).\n", entry.Name, entry.Source)
-			return
+			fmt.Fprintf(stderr, "error: %q is a cached remote clone of %s and cannot be pushed; switch to your own local clone via `relic use <local-path>`\n", entry.Name, entry.Source)
+			return 1
 		}
 		if !gitops.IsGitRepo(entry.LocalPath) {
-			fmt.Fprintf(stderr, "warning: %s is not a git repository; skipping push.\n", entry.LocalPath)
-			return
+			fmt.Fprintf(stderr, "error: %s is not a git repository; cannot push\n", entry.LocalPath)
+			return 1
 		}
+		reportProgress(stderr, "Pushing %q to remote...", entry.Name)
 		if err := gitops.Push(entry.LocalPath); err != nil {
-			fmt.Fprintf(stderr, "warning: committed locally, but git push failed: %v\n", err)
-			return
+			fmt.Fprintf(stderr, "error: committed locally, but git push failed: %v\n", err)
+			return 1
 		}
 		fmt.Fprintf(stdout, "Pushed %q to remote.\n", entry.Name)
-		return
+		return 0
 	}
 
 	if entry.IsRemote {
@@ -958,6 +953,7 @@ func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg
 	} else if gitops.IsGitRepo(entry.LocalPath) {
 		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
 	}
+	return 0
 }
 
 func hasSectionFlag(args []string) bool {

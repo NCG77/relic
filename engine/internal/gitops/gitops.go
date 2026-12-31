@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -104,26 +105,85 @@ func runGit(dir string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		errOut := strings.TrimSpace(stderr.String())
-		if errOut == "" {
-			errOut = strings.TrimSpace(stdout.String())
-		}
-		if errOut != "" {
-			return "", fmt.Errorf("git %s: %s (%w)", strings.Join(args, " "), errOut, err)
-		}
-		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return "", formatGitError(args, stdout.String(), stderr.String(), err)
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+func formatGitError(args []string, stdout, stderr string, err error) error {
+	errOut := strings.TrimSpace(stderr)
+	if errOut == "" {
+		errOut = strings.TrimSpace(stdout)
+	}
+	hint := classifyGitError(errOut)
+	if errOut != "" {
+		if hint != "" {
+			return fmt.Errorf("git %s: %s (%w)\n%s", strings.Join(args, " "), errOut, err, hint)
+		}
+		return fmt.Errorf("git %s: %s (%w)", strings.Join(args, " "), errOut, err)
+	}
+	if hint != "" {
+		return fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, hint)
+	}
+	return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+}
+
+// classifyGitError inspects Git error output and returns a concise, actionable
+// recovery hint for common failure modes, or an empty string if unclassified.
+func classifyGitError(errOut string) string {
+	lower := strings.ToLower(strings.TrimSpace(errOut))
+	if lower == "" {
+		return ""
+	}
+
+	switch {
+	case strings.Contains(lower, "could not read username") ||
+		strings.Contains(lower, "could not read password") ||
+		strings.Contains(lower, "terminal prompts disabled") ||
+		strings.Contains(lower, "authentication failed") ||
+		strings.Contains(lower, "permission denied (publickey)") ||
+		strings.Contains(lower, "invalid username or token") ||
+		strings.Contains(lower, "invalid username or password") ||
+		strings.Contains(lower, "http basic: access denied"):
+		return "hint: git authentication failed in non-interactive mode; configure SSH keys or a git credential helper (e.g., `gh auth setup-git`) and retry"
+
+	case strings.Contains(lower, "no configured push destination") ||
+		strings.Contains(lower, "has no upstream branch") ||
+		strings.Contains(lower, "does not appear to be a git repository") ||
+		strings.Contains(lower, "no such remote") ||
+		strings.Contains(lower, "no tracking information for the current branch"):
+		return "hint: no remote or upstream branch is configured; run `git remote add origin <url>` or `git push -u origin <branch>` in your local clone"
+
+	case strings.Contains(lower, "could not read from remote repository"):
+		return "hint: git authentication or remote access failed in non-interactive mode; check your remote URL, SSH keys, or credential helper and retry"
+
+	case strings.Contains(lower, "not possible to fast-forward"):
+		return "hint: local branch has diverged from remote and cannot fast-forward; inspect or rebase manually in your local clone (e.g., `git pull --rebase`)"
+
+	case strings.Contains(lower, "non-fast-forward") ||
+		strings.Contains(lower, "fetch first") ||
+		strings.Contains(lower, "updates were rejected"):
+		return "hint: remote has newer commits (non-fast-forward); run `relic pull` or rebase manually in your local clone (`git pull --rebase`) before pushing"
+
+	case strings.Contains(lower, "author identity unknown") ||
+		strings.Contains(lower, "unable to auto-detect email address") ||
+		strings.Contains(lower, "please tell me who you are") ||
+		strings.Contains(lower, "empty ident name"):
+		return "hint: git author identity is not configured; run `git config --global user.name \"Your Name\"` and `git config --global user.email \"you@example.com\"`"
+	}
+
+	return ""
+}
+
 // PullResult describes the outcome of fetching and optionally fast-forwarding a repository.
 type PullResult struct {
-	BeforeSHA string
-	AfterSHA  string
-	Updated   bool
-	DryRun    bool
-	Commits   string
-	DiffStat  string
+	BeforeSHA      string
+	AfterSHA       string
+	Updated        bool
+	DryRun         bool
+	CanFastForward bool
+	Commits        string
+	DiffStat       string
 }
 
 // IsGitRepo reports whether dir is inside a Git working tree.
@@ -231,13 +291,20 @@ func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
 	}
 
 	res := &PullResult{
-		BeforeSHA: shortSHA(before),
-		AfterSHA:  shortSHA(after),
-		DryRun:    dryRun,
+		BeforeSHA:      shortSHA(before),
+		AfterSHA:       shortSHA(after),
+		DryRun:         dryRun,
+		CanFastForward: true,
 	}
 	if before == after {
 		return res, nil
 	}
+
+	canFF, err := isAncestor(repoDir, "HEAD", targetRef)
+	if err != nil {
+		return nil, err
+	}
+	res.CanFastForward = canFF
 
 	rangeSpec := before + ".." + after
 	commits, err := runGit(repoDir, "log", "--oneline", rangeSpec)
@@ -315,6 +382,25 @@ func CommitFiles(repoDir string, relPaths []string, message string) (committed b
 func Push(repoDir string) error {
 	_, err := runGit(repoDir, "push")
 	return err
+}
+
+func isAncestor(repoDir, ancestor, descendant string) (bool, error) {
+	if err := validateRepoLocalConfig(repoDir); err != nil {
+		return false, err
+	}
+	args := []string{"merge-base", "--is-ancestor", ancestor, descendant}
+	cmd := newGitCmd(repoDir, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, formatGitError(args, stdout.String(), stderr.String(), err)
+	}
+	return true, nil
 }
 
 func shortSHA(sha string) string {

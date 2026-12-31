@@ -1071,3 +1071,332 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_PullDryRunDivergedAndProgress(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", seedDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "seed brain")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	localClone := filepath.Join(t.TempDir(), "local-brain")
+	runTestGit(t, "", "clone", remoteDir, localClone)
+	runTestGit(t, localClone, "config", "user.email", "test@example.com")
+	runTestGit(t, localClone, "config", "user.name", "Test User")
+	if code := run([]string{"use", localClone}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// Remote advances so branch is fast-forwardable.
+	writeCLIFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n- Remote rule.\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "remote update")
+	runTestGit(t, seedDir, "push")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"pull", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("fast-forward pull --dry-run failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Fetching updates") {
+		t.Fatalf("expected progress message on stderr, got: %q", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Run `relic pull` to apply these updates.") {
+		t.Fatalf("expected fast-forward dry-run hint on stdout, got:\n%s", stdout.String())
+	}
+
+	// Make a diverging local commit.
+	writeCLIFile(t, filepath.Join(localClone, "STYLE.md"), "# Style\n\n- Local rule.\n")
+	runTestGit(t, localClone, "add", "STYLE.md")
+	runTestGit(t, localClone, "commit", "-m", "local diverge")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"pull", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("diverged pull --dry-run failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Run `relic pull`") {
+		t.Fatalf("diverged dry-run must not advise running `relic pull`, stdout:\n%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "diverged") || !strings.Contains(stderr.String(), "pull --rebase") {
+		t.Fatalf("expected divergence warning and rebase guidance on stderr, got:\n%s", stderr.String())
+	}
+
+	// Applying pull on diverged branch must exit 1 with classified hint.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"pull"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 on diverged pull, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "hint:") {
+		t.Fatalf("expected classified hint on stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestCLI_PushGuardsRemoteAndReportsProgress(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", seedDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "seed brain")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	// Register a cached remote entry in config.json.
+	cachedDir := filepath.Join(t.TempDir(), "cached-remote")
+	runTestGit(t, "", "clone", remoteDir, cachedDir)
+	cfg := &config.Config{
+		ActiveBrain: "example/brain",
+		Brains: map[string]config.BrainEntry{
+			"example/brain": {
+				Name:      "example/brain",
+				Source:    "example/brain",
+				CloneURL:  "https://github.com/example/brain.git",
+				LocalPath: cachedDir,
+				BrainDir:  cachedDir,
+				IsRemote:  true,
+			},
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save error: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"push"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 when pushing cached remote brain, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "relic use <local-path>") {
+		t.Fatalf("expected `relic use <local-path>` hint on stderr, got:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "Pushing ") {
+		t.Fatalf("expected remote push guard to block before invoking git push, stderr:\n%s", stderr.String())
+	}
+
+	// Switch to a local clone and verify push reports progress on stderr and succeeds.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", seedDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use local failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"push"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("push local failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Pushing ") {
+		t.Fatalf("expected push progress on stderr, got: %q", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Pushed ") || strings.Contains(stdout.String(), "Pushing ") {
+		t.Fatalf("expected clean stdout with push confirmation, got: %q", stdout.String())
+	}
+}
+
+func TestCLI_RemoteUseReportsProgress(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", seedDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "seed brain")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	// Redirect https://github.com/example/brain.git to the local bare repo via global git config.
+	globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+	writeCLIFile(t, globalCfg, fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/example/brain.git\n", filepath.ToSlash(remoteDir)))
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "example/brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("remote use failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Cloning https://github.com/example/brain...") {
+		t.Fatalf("expected clone progress on stderr, got: %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Cloning ") {
+		t.Fatalf("progress message leaked to stdout: %q", stdout.String())
+	}
+
+	// Second use without --refresh uses cache and should not emit network progress.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "example/brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cached use failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "Cloning ") || strings.Contains(stderr.String(), "Fetching updates") {
+		t.Fatalf("unexpected network progress on cached use: %q", stderr.String())
+	}
+
+	// Use with --refresh emits fetch progress on stderr.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "example/brain", "--refresh"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("refresh use failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Fetching updates for https://github.com/example/brain...") {
+		t.Fatalf("expected refresh progress on stderr, got: %q", stderr.String())
+	}
+}
+
+func TestCLI_NonZeroExitOnFailedPushCommitAndSync(t *testing.T) {
+	// 1. Project command with --push when no remote is configured must exit 1.
+	t.Run("project_push_missing_remote", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "brain")
+		projDir := filepath.Join(t.TempDir(), "my-app")
+		var stdout, stderr bytes.Buffer
+
+		if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+		initGitRepo(t, brainDir)
+		if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("use failed: %s", stderr.String())
+		}
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, projDir, "init")
+
+		stdout.Reset()
+		stderr.Reset()
+		code := run([]string{"project", "note", "--dir", projDir, "--push", "Ship v1"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on failed --push, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "Pushing ") || !strings.Contains(stderr.String(), "no remote or upstream branch") {
+			t.Fatalf("expected push progress and classified missing-remote error on stderr, got:\n%s", stderr.String())
+		}
+	})
+
+	// 2. Project command with --push on a cached remote brain must exit 1.
+	t.Run("project_push_cached_remote", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "cached-brain")
+		projDir := filepath.Join(t.TempDir(), "my-app")
+		var stdout, stderr bytes.Buffer
+
+		if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+		initGitRepo(t, brainDir)
+		cfg := &config.Config{
+			ActiveBrain: "example/brain",
+			Brains: map[string]config.BrainEntry{
+				"example/brain": {
+					Name:      "example/brain",
+					Source:    "example/brain",
+					CloneURL:  "https://github.com/example/brain.git",
+					LocalPath: brainDir,
+					BrainDir:  brainDir,
+					IsRemote:  true,
+				},
+			},
+		}
+		if err := config.Save(cfg); err != nil {
+			t.Fatalf("config.Save error: %v", err)
+		}
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, projDir, "init")
+
+		stdout.Reset()
+		stderr.Reset()
+		code := run([]string{"project", "note", "--dir", projDir, "--push", "Ship v2"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on cached remote --push, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "relic use <local-path>") {
+			t.Fatalf("expected `relic use <local-path>` hint on stderr, got:\n%s", stderr.String())
+		}
+	})
+
+	// 3. Style mutation (`relic learn`) whose auto-commit fails (missing git identity) must exit 1.
+	t.Run("style_learn_auto_commit_failure", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+		writeCLIFile(t, emptyCfg, "")
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_AUTHOR_NAME", "")
+		t.Setenv("GIT_AUTHOR_EMAIL", "")
+		t.Setenv("GIT_COMMITTER_NAME", "")
+		t.Setenv("GIT_COMMITTER_EMAIL", "")
+
+		brainDir := filepath.Join(t.TempDir(), "brain")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+		runTestGit(t, brainDir, "init")
+		if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("use failed: %s", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code := run([]string{"learn", "Always check error returns."}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on failed auto-commit, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "git author identity is not configured") {
+			t.Fatalf("expected missing-identity hint on stderr, got:\n%s", stderr.String())
+		}
+	})
+
+	// 4. `relic handoff save --sync` when sync fails (no active brain) must exit 1.
+	t.Run("handoff_sync_failure", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		projDir := filepath.Join(t.TempDir(), "proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, projDir, "init")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "Test sync failure", "--sync"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("expected exit 1 on failed handoff --sync, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "sync failed") {
+			t.Fatalf("expected sync failure message on stderr, got:\n%s", stderr.String())
+		}
+	})
+}
