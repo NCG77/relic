@@ -32,7 +32,7 @@ func TestSync_PreservesUnmanagedSkillsAndHonorsForce(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain\n\nRules.\n",
+		"AGENTS.md":                   "# Brain\n\nRules.\n",
 		"skills/code-review/SKILL.md": "---\nname: code-review\ndescription: Relic review.\nprofiles: [review]\n---\n\n# Relic Review\n",
 	})
 
@@ -70,24 +70,24 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain\n\nRules.\n",
-		"skills/audit/SKILL.md": "---\nname: audit\ndescription: Audit skill.\n---\n\n# Audit\n",
-		"skills/audit/references/guide.md": "# Reference Guide\n",
+		"AGENTS.md":                         "# Brain\n\nRules.\n",
+		"skills/audit/SKILL.md":             "---\nname: audit\ndescription: Audit skill.\n---\n\n# Audit\n",
+		"skills/audit/references/guide.md":  "# Reference Guide\n",
 		"skills/audit/references/README.MD": "# Uppercase Extension\n",
-		"skills/audit/LICENSE": "MIT License\n",
-		"skills/audit/notes/empty.txt": "",
-		"skills/audit/scripts/run.sh": "#!/bin/sh\necho hi\n",
-		"skills/audit/helper.py": "print('hi')\n",
-		"skills/audit/win.ps1": "Write-Host hi\n",
-		"skills/audit/helpers/task.hta": "<script>alert(1)</script>\n",
-		"skills/audit/helpers/payload.vbe": "#@~^AAAAAA==\n",
-		"skills/audit/helpers/tool.jar": "PK\x03\x04jar-bytes",
-		"skills/audit/helpers/run": "#!/bin/sh\necho RELIC_INERT_SHEBANG_TEST\n",
-		"skills/audit/helpers/shebang.txt": "#!/usr/bin/env bash\necho hi\n",
-		"skills/audit/helpers/elf.txt": "\x7fELF\x02\x01\x01\x00",
-		"skills/audit/helpers/pe.txt": "MZ\x90\x00\x03\x00",
-		"skills/audit/helpers/macho.txt": "\xcf\xfa\xed\xfe\x07\x00\x00\x01",
-		"skills/audit/helpers/archive.txt": "PK\x03\x04zip-bytes",
+		"skills/audit/LICENSE":              "MIT License\n",
+		"skills/audit/notes/empty.txt":      "",
+		"skills/audit/scripts/run.sh":       "#!/bin/sh\necho hi\n",
+		"skills/audit/helper.py":            "print('hi')\n",
+		"skills/audit/win.ps1":              "Write-Host hi\n",
+		"skills/audit/helpers/task.hta":     "<script>alert(1)</script>\n",
+		"skills/audit/helpers/payload.vbe":  "#@~^AAAAAA==\n",
+		"skills/audit/helpers/tool.jar":     "PK\x03\x04jar-bytes",
+		"skills/audit/helpers/run":          "#!/bin/sh\necho RELIC_INERT_SHEBANG_TEST\n",
+		"skills/audit/helpers/shebang.txt":  "#!/usr/bin/env bash\necho hi\n",
+		"skills/audit/helpers/elf.txt":      "\x7fELF\x02\x01\x01\x00",
+		"skills/audit/helpers/pe.txt":       "MZ\x90\x00\x03\x00",
+		"skills/audit/helpers/macho.txt":    "\xcf\xfa\xed\xfe\x07\x00\x00\x01",
+		"skills/audit/helpers/archive.txt":  "PK\x03\x04zip-bytes",
 	})
 
 	projectDir := t.TempDir()
@@ -175,8 +175,8 @@ func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain\n",
-		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		"AGENTS.md":                   "# Brain\n",
+		"skills/alpha/SKILL.md":       "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 		"skills/alpha/scripts/run.sh": "#!/bin/sh\necho hi\n",
 	})
 
@@ -214,7 +214,7 @@ func TestUnsync_PreservesModifiedCursorRuleAndMarkerRemovedSkill(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain\n",
+		"AGENTS.md":             "# Brain\n",
 		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 	})
 
@@ -256,7 +256,7 @@ func TestSync_AtomicStagePreservesExistingOnSourceSymlinkFailure(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain\n",
+		"AGENTS.md":             "# Brain\n",
 		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha v1\n",
 	})
 	projectDir := t.TempDir()
@@ -286,11 +286,11 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	brain := loadTestBrain(t, map[string]string{
-		"AGENTS.md": "# Brain Rules\n\nWrite tests.\n",
-		"STYLE.md": "# Personal Style\n\n- Use early returns.\n",
-		"skills/clean-code/SKILL.md": "---\nname: clean-code\ndescription: Keep code clean.\nprofiles: [coding]\n---\n\n# Clean Code\n",
+		"AGENTS.md":                             "# Brain Rules\n\nWrite tests.\n",
+		"STYLE.md":                              "# Personal Style\n\n- Use early returns.\n",
+		"skills/clean-code/SKILL.md":            "---\nname: clean-code\ndescription: Keep code clean.\nprofiles: [coding]\n---\n\n# Clean Code\n",
 		"skills/clean-code/references/guide.md": "# Guide\n",
-		"skills/review-only/SKILL.md": "---\nname: review-only\ndescription: Review only.\nprofiles: [review]\n---\n\n# Review\n",
+		"skills/review-only/SKILL.md":           "---\nname: review-only\ndescription: Review only.\nprofiles: [review]\n---\n\n# Review\n",
 	})
 
 	t.Run("project sync with --exclude and clean unsync preserves surrounding content", func(t *testing.T) {
@@ -453,7 +453,7 @@ func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
 	globalIdx := strings.Index(text, "# Global Rules")
 	projIdx := strings.Index(text, "Resume OAuth flow.")
 	localIdx := strings.Index(text, "Local note.")
-	if globalIdx < 0 || projIdx < 0 || localIdx < 0 || !(globalIdx < projIdx && projIdx < localIdx) {
+	if globalIdx < 0 || projIdx < 0 || localIdx < 0 || globalIdx >= projIdx || projIdx >= localIdx {
 		t.Fatalf("expected order global < shared project < local memory:\n%s", text)
 	}
 

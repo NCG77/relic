@@ -48,7 +48,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open output directory %q: %w", outDir, err)
 	}
-	defer outRoot.Close()
+	defer func() { _ = outRoot.Close() }()
 
 	activeSkills := filterActiveSkills(brain.Skills)
 	profileMap := groupByProfile(activeSkills)

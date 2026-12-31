@@ -27,8 +27,25 @@ jobs:
           check-latest: true
           cache-dependency-path: engine/go.sum
 
+      - name: Check formatting (gofmt)
+        if: runner.os == 'Linux'
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Vet
         run: go vet ./...
+
+      - name: Lint (golangci-lint)
+        if: runner.os == 'Linux'
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
+          working-directory: engine
 
       - name: Test (Unix with -race)
         if: runner.os != 'Windows'

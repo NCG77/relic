@@ -31,7 +31,9 @@ go build -o relic ./cmd/relic
 Run these from `engine/` before opening a pull request:
 
 ```bash
+gofmt -l . # must output nothing (run `gofmt -w .` to format)
 go vet ./...
+golangci-lint run ./...
 go test -v -count=1 ./...
 go run ./cmd/relic validate ../starter-brain
 ```

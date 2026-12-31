@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -209,7 +210,7 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.Connect error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	listTools, err := session.ListTools(ctx, nil)
 	if err != nil {
@@ -245,7 +246,9 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 	}
 
 	cancel()
-	<-serverErr
+	if err := <-serverErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("server.Run error: %v", err)
+	}
 }
 
 func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
@@ -339,7 +342,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.Connect error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	tools := []struct {
 		name     string
@@ -456,7 +459,9 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	}
 
 	cancel()
-	<-serverErr
+	if err := <-serverErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("server.Run error: %v", err)
+	}
 
 	// 4. Verify --allow-writes remains backward-compatible for local branch switching.
 	rwCtx, rwCancel := context.WithCancel(context.Background())
@@ -472,7 +477,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rwClient.Connect error: %v", err)
 	}
-	defer rwSession.Close()
+	defer func() { _ = rwSession.Close() }()
 
 	rwRes, err := rwSession.CallTool(rwCtx, &mcp.CallToolParams{
 		Name: "get_style",
@@ -492,7 +497,9 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	}
 
 	rwCancel()
-	<-rwServerErr
+	if err := <-rwServerErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("rwServer.Run error: %v", err)
+	}
 }
 
 func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
@@ -521,7 +528,7 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.Connect error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	styleRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style"})
 	if err != nil || !strings.Contains(styleRes.Content[0].(*mcp.TextContent).Text, "Personal Coding Style") {
@@ -621,7 +628,9 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 	}
 
 	cancel()
-	<-serverErr
+	if err := <-serverErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("server.Run error: %v", err)
+	}
 }
 
 func TestCLI_VersionListStatusValidateCompileInitFromAndErrors(t *testing.T) {
@@ -998,7 +1007,7 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.Connect error: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	projDir := t.TempDir()
 	runTestGit(t, projDir, "init")
@@ -1069,5 +1078,7 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	}
 
 	cancel()
-	<-serverErr
+	if err := <-serverErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("server.Run error: %v", err)
+	}
 }
