@@ -11,7 +11,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--check] [--diff] [--json] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all`; `--check` exits 1 on drift |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
@@ -20,7 +20,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
-| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
+| `status` | `relic status [--json]` | Shows active brain, branch, origin, pinned SHA, style budget, skills, projects, and optional JSON drift summary |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
 | `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
@@ -96,6 +96,7 @@ relic use NCG77/relic@personal --refresh
 
 ```bash
 relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills, projects
+relic status --json    # Output active brain metadata, budget warnings, and optional project drift summary as JSON
 relic list             # List all registered brains (* marks active; alias: ls)
 relic version          # Print Relic CLI version (-v, --version)
 relic pull --dry-run   # Fetch & print incoming commits + diff stat without applying
@@ -133,6 +134,11 @@ relic sync --project --exclude --profile review
 
 # Preview exact sync writes, skips, and exclude entries without modifying disk
 relic sync --project --exclude --dry-run
+
+# CI drift check (read-only; exits 0 when in sync, 1 on drift)
+relic sync --project --check
+relic sync --project --check --diff
+relic sync --project --check --json
 
 # Explicitly overwrite existing unmanaged skill dirs with the same name
 relic sync --project --force

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -254,10 +255,31 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type syncCLIOptions struct {
+	syncOpts       syncer.Options
+	sourceOverride string
+	branch         string
+	forceRefresh   bool
+	jsonOutput     bool
+	helpRequested  bool
+}
+
+type syncJSONOutput struct {
+	Brain          string               `json:"brain"`
+	Scope          syncer.Scope         `json:"scope"`
+	Mode           string               `json:"mode"`
+	InSync         bool                 `json:"in_sync"`
+	SkillsSynced   int                  `json:"skills_synced"`
+	Targets        []syncer.TargetState `json:"targets"`
+	SkippedScripts []string             `json:"skipped_scripts,omitempty"`
+	Exclude        *syncer.ExcludeState `json:"exclude,omitempty"`
+	BudgetWarnings []string             `json:"budget_warnings,omitempty"`
+}
+
 func runSync(args []string, stdout, stderr io.Writer) int {
-	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
-	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	parsed, err := parseSyncArgs(args)
+	if parsed.helpRequested {
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--check] [--diff] [--json] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -265,7 +287,8 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain(sourceOverride, branch, forceRefresh)
+	opts := parsed.syncOpts
+	entry, brain, err := resolveBrain(parsed.sourceOverride, parsed.branch, parsed.forceRefresh)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -275,6 +298,64 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+
+	if parsed.jsonOutput {
+		mode := "sync"
+		if opts.Check {
+			mode = "check"
+		} else if opts.DryRun {
+			mode = "dry_run"
+		}
+		payload := syncJSONOutput{
+			Brain:          entry.Name,
+			Scope:          opts.Scope,
+			Mode:           mode,
+			InSync:         res.InSync,
+			SkillsSynced:   res.SkillsSynced,
+			Targets:        res.Targets,
+			SkippedScripts: res.SkippedScripts,
+			Exclude:        res.Exclude,
+			BudgetWarnings: style.CheckBudget(brain.StyleMD),
+		}
+		if err := writeJSON(stdout, payload); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		if opts.Check && !res.InSync {
+			return 1
+		}
+		return 0
+	}
+
+	if opts.Check {
+		if res.InSync {
+			fmt.Fprintf(stdout, "In sync for brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
+		} else {
+			fmt.Fprintf(stdout, "Drift detected for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+		}
+		for _, t := range res.Targets {
+			if res.InSync || t.Status != syncer.StatusUpToDate {
+				fmt.Fprintf(stdout, "  - [%s] %s%s\n", t.Status, t.Path, formatTargetDetail(t))
+			}
+		}
+		if res.Exclude != nil && (res.InSync || res.Exclude.Status != syncer.StatusUpToDate) {
+			fmt.Fprintf(stdout, "  - [%s] %s (%d exclude path(s))\n", res.Exclude.Status, res.Exclude.Path, len(res.Exclude.Entries))
+		}
+		if opts.Diff {
+			printSyncDiffs(stdout, res)
+		}
+		if len(res.SkippedScripts) > 0 {
+			fmt.Fprintln(stderr, "warning: skipped script/executable file(s) (pass --allow-scripts to copy):")
+			for _, s := range res.SkippedScripts {
+				fmt.Fprintf(stderr, "  - %s\n", s)
+			}
+		}
+		printBudgetWarnings(stderr, brain.StyleMD)
+		if !res.InSync {
+			return 1
+		}
+		return 0
 	}
 
 	if res.DryRun {
@@ -307,8 +388,54 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Excluded %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
 		}
 	}
+	if opts.Diff && res.DryRun {
+		printSyncDiffs(stdout, res)
+	}
 	printBudgetWarnings(stderr, brain.StyleMD)
 	return 0
+}
+
+func formatTargetDetail(t syncer.TargetState) string {
+	var parts []string
+	if t.Reason != "" {
+		parts = append(parts, t.Reason)
+	}
+	if len(t.MissingFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("missing: %s", strings.Join(t.MissingFiles, ", ")))
+	}
+	if len(t.ModifiedFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("modified: %s", strings.Join(t.ModifiedFiles, ", ")))
+	}
+	if len(t.ExtraFiles) > 0 {
+		parts = append(parts, fmt.Sprintf("extra: %s", strings.Join(t.ExtraFiles, ", ")))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(parts, "; ") + ")"
+}
+
+func printSyncDiffs(w io.Writer, res *syncer.Result) {
+	for _, t := range res.Targets {
+		if t.Diff != "" {
+			fmt.Fprint(w, "\n"+t.Diff)
+		}
+		for _, fd := range t.FileDiffs {
+			if fd.Diff != "" {
+				fmt.Fprint(w, "\n"+fd.Diff)
+			}
+		}
+	}
+	if res.Exclude != nil && res.Exclude.Diff != "" {
+		fmt.Fprint(w, "\n"+res.Exclude.Diff)
+	}
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(v)
 }
 
 func runUnsync(args []string, stdout, stderr io.Writer) int {
@@ -394,81 +521,88 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
-	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+func parseSyncArgs(args []string) (syncCLIOptions, error) {
+	parsed := syncCLIOptions{
+		syncOpts: syncer.Options{
+			Scope:  syncer.ScopeProject,
+			Agents: syncer.DefaultAgents,
+		},
 	}
-	var sourceOverride, branch string
-	var forceRefresh bool
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			return opts, "", "", false, true, nil
+			parsed.helpRequested = true
+			return parsed, nil
 		case arg == "--project":
-			opts.Scope = syncer.ScopeProject
+			parsed.syncOpts.Scope = syncer.ScopeProject
 		case arg == "--global" || arg == "-g":
-			opts.Scope = syncer.ScopeGlobal
+			parsed.syncOpts.Scope = syncer.ScopeGlobal
 		case arg == "--exclude":
-			opts.Exclude = true
+			parsed.syncOpts.Exclude = true
 		case arg == "--force":
-			opts.Force = true
+			parsed.syncOpts.Force = true
 		case arg == "--allow-scripts":
-			opts.AllowScripts = true
+			parsed.syncOpts.AllowScripts = true
 		case arg == "--dry-run":
-			opts.DryRun = true
+			parsed.syncOpts.DryRun = true
+		case arg == "--check":
+			parsed.syncOpts.Check = true
+		case arg == "--diff":
+			parsed.syncOpts.Diff = true
+		case arg == "--json":
+			parsed.jsonOutput = true
 		case arg == "--no-project-memory":
-			opts.NoProjectMemory = true
+			parsed.syncOpts.NoProjectMemory = true
 		case arg == "--refresh":
-			forceRefresh = true
+			parsed.forceRefresh = true
 		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
 			val, nextIdx, err := readFlagValue(args, i, "--project-name")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
 			i = nextIdx
-			opts.ProjectName = val
+			parsed.syncOpts.ProjectName = val
 		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
 			val, nextIdx, err := readFlagValue(args, i, "--agents")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
 			i = nextIdx
-			parsed, err := syncer.ParseAgents(val)
+			agents, err := syncer.ParseAgents(val)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
-			opts.Agents = parsed
+			parsed.syncOpts.Agents = agents
 		case arg == "--profile" || strings.HasPrefix(arg, "--profile="):
 			val, nextIdx, err := readFlagValue(args, i, "--profile")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
 			i = nextIdx
-			opts.Profile = val
+			parsed.syncOpts.Profile = val
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
 			i = nextIdx
-			sourceOverride = val
+			parsed.sourceOverride = val
 		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
 			name := flagBaseName(arg, "--branch", "-b")
 			val, nextIdx, err := readFlagValue(args, i, name)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return parsed, err
 			}
 			i = nextIdx
-			branch = val
+			parsed.branch = val
 		default:
-			return opts, "", "", false, false, fmt.Errorf("unexpected argument %q", arg)
+			return parsed, fmt.Errorf("unexpected argument %q", arg)
 		}
 	}
 
-	return opts, sourceOverride, branch, forceRefresh, false, nil
+	return parsed, nil
 }
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
@@ -740,14 +874,53 @@ func runPush(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+type statusSkillJSON struct {
+	Name     string   `json:"name"`
+	Profiles []string `json:"profiles,omitempty"`
+}
+
+type statusDriftSummary struct {
+	TargetDir string               `json:"target_dir"`
+	InSync    bool                 `json:"in_sync"`
+	UpToDate  int                  `json:"up_to_date"`
+	Missing   int                  `json:"missing"`
+	Modified  int                  `json:"modified"`
+	Skipped   int                  `json:"skipped"`
+	Targets   []syncer.TargetState `json:"targets"`
+	Exclude   *syncer.ExcludeState `json:"exclude,omitempty"`
+}
+
+type statusJSONOutput struct {
+	Brain          string              `json:"brain"`
+	Source         string              `json:"source"`
+	LocalPath      string              `json:"local_path"`
+	BrainDir       string              `json:"brain_dir"`
+	Branch         string              `json:"branch,omitempty"`
+	GitOrigin      string              `json:"git_origin,omitempty"`
+	CommitSHA      string              `json:"commit_sha,omitempty"`
+	IsRemote       bool                `json:"is_remote"`
+	LastPulledAt   string              `json:"last_pulled_at,omitempty"`
+	StylePath      string              `json:"style_path"`
+	StyleRules     int                 `json:"style_rules"`
+	BudgetWarnings []string            `json:"budget_warnings,omitempty"`
+	Skills         []statusSkillJSON   `json:"skills"`
+	Projects       []string            `json:"projects"`
+	ProjectDrift   *statusDriftSummary `json:"project_drift,omitempty"`
+}
+
 func runStatus(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic status")
-		return 0
-	}
-	if len(args) > 0 {
-		fmt.Fprintln(stderr, "Usage: relic status")
-		return 2
+	jsonOutput := false
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic status [--json]")
+			return 0
+		case arg == "--json":
+			jsonOutput = true
+		default:
+			fmt.Fprintln(stderr, "Usage: relic status [--json]")
+			return 2
+		}
 	}
 
 	entry, brain, err := resolveBrain("", "", false)
@@ -756,21 +929,64 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	branch := entry.Branch
+	if branch == "" {
+		branch = gitops.CurrentBranch(entry.LocalPath)
+	}
+	origin := gitops.OriginURL(entry.LocalPath)
+	head := gitops.HeadCommit(entry.LocalPath)
+
+	if jsonOutput {
+		skills := make([]statusSkillJSON, 0, len(brain.Skills))
+		for _, s := range brain.Skills {
+			skills = append(skills, statusSkillJSON{
+				Name:     s.Name,
+				Profiles: s.Profiles,
+			})
+		}
+		projects := brain.ProjectNames
+		if projects == nil {
+			projects = []string{}
+		}
+		payload := statusJSONOutput{
+			Brain:          entry.Name,
+			Source:         entry.Source,
+			LocalPath:      entry.LocalPath,
+			BrainDir:       entry.EffectiveBrainDir(),
+			Branch:         branch,
+			GitOrigin:      origin,
+			CommitSHA:      head,
+			IsRemote:       entry.IsRemote,
+			StylePath:      brain.StylePath,
+			StyleRules:     style.CountRules(brain.StyleMD),
+			BudgetWarnings: style.CheckBudget(brain.StyleMD),
+			Skills:         skills,
+			Projects:       projects,
+			ProjectDrift:   buildProjectDriftSummary(brain),
+		}
+		if entry.IsRemote && !entry.LastPulledAt.IsZero() {
+			payload.LastPulledAt = entry.LastPulledAt.Format(time.RFC3339)
+		}
+		if err := writeJSON(stdout, payload); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	fmt.Fprintf(stdout, "Active brain: %s\n", entry.Name)
 	fmt.Fprintf(stdout, "Source:       %s\n", entry.Source)
 	fmt.Fprintf(stdout, "Local path:   %s\n", entry.LocalPath)
 	if entry.EffectiveBrainDir() != entry.LocalPath {
 		fmt.Fprintf(stdout, "Brain dir:    %s\n", entry.EffectiveBrainDir())
 	}
-	if branch := entry.Branch; branch != "" {
+	if branch != "" {
 		fmt.Fprintf(stdout, "Branch:       %s\n", branch)
-	} else if cur := gitops.CurrentBranch(entry.LocalPath); cur != "" {
-		fmt.Fprintf(stdout, "Branch:       %s\n", cur)
 	}
-	if origin := gitops.OriginURL(entry.LocalPath); origin != "" {
+	if origin != "" {
 		fmt.Fprintf(stdout, "Git origin:   %s\n", origin)
 	}
-	if head := gitops.HeadCommit(entry.LocalPath); head != "" {
+	if head != "" {
 		fmt.Fprintf(stdout, "Pinned at:    %s\n", head)
 	}
 	if entry.IsRemote && !entry.LastPulledAt.IsZero() {
@@ -793,6 +1009,98 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func buildProjectDriftSummary(brain *skill.Brain) *statusDriftSummary {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil
+	}
+	absDir, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil
+	}
+	targetDir := filepath.Clean(absDir)
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		return nil
+	}
+	record, ok := syncState.Targets["project:"+targetDir]
+	if !ok {
+		return nil
+	}
+
+	agents := inferProjectAgents(record)
+	res, err := syncer.Sync(brain, syncer.Options{
+		Scope:     syncer.ScopeProject,
+		TargetDir: targetDir,
+		Agents:    agents,
+		Exclude:   record.Excluded,
+		Check:     true,
+	})
+	if err != nil {
+		return nil
+	}
+
+	summary := &statusDriftSummary{
+		TargetDir: targetDir,
+		InSync:    res.InSync,
+		Targets:   res.Targets,
+		Exclude:   res.Exclude,
+	}
+	for _, t := range res.Targets {
+		switch t.Status {
+		case syncer.StatusUpToDate:
+			summary.UpToDate++
+		case syncer.StatusMissing:
+			summary.Missing++
+		case syncer.StatusModified:
+			summary.Modified++
+		case syncer.StatusSkipped:
+			summary.Skipped++
+		}
+	}
+	return summary
+}
+
+func inferProjectAgents(record config.SyncRecord) []syncer.Agent {
+	var hasClaude, hasCursor, hasCodex bool
+	for _, f := range record.InstructionFiles {
+		slash := filepath.ToSlash(f)
+		switch {
+		case strings.HasSuffix(slash, "/CLAUDE.md") || slash == "CLAUDE.md":
+			hasClaude = true
+		case strings.HasSuffix(slash, "/.cursor/rules/relic.mdc") || slash == ".cursor/rules/relic.mdc":
+			hasCursor = true
+		case strings.HasSuffix(slash, "/AGENTS.md") || slash == "AGENTS.md":
+			hasCodex = true
+		}
+	}
+	for _, d := range record.SkillDirs {
+		slash := filepath.ToSlash(d)
+		switch {
+		case strings.Contains(slash, "/.claude/skills/") || strings.HasPrefix(slash, ".claude/skills/"):
+			hasClaude = true
+		case strings.Contains(slash, "/.cursor/skills/") || strings.HasPrefix(slash, ".cursor/skills/"):
+			hasCursor = true
+		case strings.Contains(slash, "/.agents/skills/") || strings.HasPrefix(slash, ".agents/skills/"):
+			hasCodex = true
+		}
+	}
+	var agents []syncer.Agent
+	if hasClaude {
+		agents = append(agents, syncer.AgentClaude)
+	}
+	if hasCursor {
+		agents = append(agents, syncer.AgentCursor)
+	}
+	if hasCodex {
+		agents = append(agents, syncer.AgentCodex)
+	}
+	if len(agents) == 0 {
+		return syncer.DefaultAgents
+	}
+	return agents
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
@@ -971,14 +1279,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--check] [--diff] [--json] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
-	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
+	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status [--json]")
 	fmt.Fprintln(w, "  relic validate [dir]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
 	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")

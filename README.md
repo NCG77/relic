@@ -102,6 +102,11 @@ relic sync --project --force
 # Include scripts/ and executable files from skills (skipped by default)
 relic sync --project --allow-scripts
 
+# Verify synced files in CI (read-only; exits 1 on drift, --diff prints unified diffs, --json outputs JSON)
+relic sync --project --check
+relic sync --project --check --diff
+relic sync --project --check --json
+
 # Remove Relic-managed blocks, synced skill folders, and .git/info/exclude entries
 relic unsync --project
 ```
@@ -218,14 +223,14 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
 | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
 | `relic list` | List registered brains (`*` marks active; alias: `ls`) |
-| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
+| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--check] [--diff] [--json] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`; `--check` exits 1 on drift) |
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
 | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
 | `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |
 | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | Replace a matching rule in `STYLE.md` and commit locally (`-s` moves to section) |
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |
-| `relic pull [--dry-run]` / `relic push` / `relic status` | Preview/apply remote diffs, push local commits, or inspect pinned commit & budget |
+| `relic pull [--dry-run]` / `relic push` / `relic status [--json]` | Preview/apply remote diffs, push local commits, or inspect pinned commit, budget & drift |
 | `relic validate [dir]` | Validate `AGENTS.md`, optional `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/*/` |
 | `relic compile [dir] [--out <dir>]` | Compile `brain-full.md`, `llms.txt`, `profiles/*.md`, and `projects/*.md` (`-o`, default `dist`) |
 | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | Run the local stdio MCP server (read-only by default; `-b`) |

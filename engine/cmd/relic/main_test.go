@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1070,4 +1071,221 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 
 	cancel()
 	<-serverErr
+}
+
+func TestCLI_SyncCheckDiffAndJSON(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "ci-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	// Add >40 style rules to verify budget warnings stay out of JSON stdout prose and appear in JSON field.
+	var styleBuf strings.Builder
+	styleBuf.WriteString("# Personal Coding Style\n\n## General\n")
+	for i := 1; i <= 42; i++ {
+		fmt.Fprintf(&styleBuf, "- Follow engineering rule number %02d.\n", i)
+	}
+	writeCLIFile(t, filepath.Join(brainDir, "STYLE.md"), styleBuf.String())
+
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init project failed: %v\n%s", err, string(out))
+	}
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Before sync: relic sync --check fails with exit code 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--check"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 before sync, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Drift detected") || !strings.Contains(stdout.String(), "CLAUDE.md") {
+		t.Fatalf("expected drift listing in stdout:\n%s", stdout.String())
+	}
+
+	// 2. Fresh sync with --json returns exit 0 and valid JSON.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var syncRes syncJSONOutput
+	if err := json.Unmarshal(stdout.Bytes(), &syncRes); err != nil {
+		t.Fatalf("sync --json produced invalid JSON: %v\n%s", err, stdout.String())
+	}
+	if !syncRes.InSync || syncRes.Mode != "sync" || len(syncRes.BudgetWarnings) == 0 {
+		t.Fatalf("unexpected sync --json payload: %+v", syncRes)
+	}
+
+	// 3. Immediately running relic sync --check returns exit 0.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--check"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 after fresh sync, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "In sync") {
+		t.Fatalf("expected 'In sync' output, got:\n%s", stdout.String())
+	}
+
+	// 4. Edit CLAUDE.md and a synced skill file; verify --check --diff and --dry-run --diff and --check --json.
+	claudePath := filepath.Join(projectDir, "CLAUDE.md")
+	writeCLIFile(t, claudePath, "<!-- relic:start -->\n# Drifted CLAUDE\n<!-- relic:end -->\n")
+	skillFile := filepath.Join(projectDir, ".claude", "skills", "no-comments", "SKILL.md")
+	origSkill, err := os.ReadFile(skillFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCLIFile(t, skillFile, string(origSkill)+"\nExtra drifted line.\n")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--check", "--diff"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 on drift with --diff, got %d", code)
+	}
+	if !strings.Contains(stdout.String(), "--- a/") || !strings.Contains(stdout.String(), "-# Drifted CLAUDE") || !strings.Contains(stdout.String(), "-Extra drifted line.") {
+		t.Fatalf("expected unified diffs in stdout:\n%s", stdout.String())
+	}
+
+	// --dry-run --diff must still exit 0 while printing diffs.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--dry-run", "--diff"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected exit 0 for --dry-run --diff, got %d (stderr=%s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Dry-run sync plan") || !strings.Contains(stdout.String(), "-# Drifted CLAUDE") {
+		t.Fatalf("expected dry-run plan and diff, got:\n%s", stdout.String())
+	}
+
+	// --check --json exits 1 and outputs pure valid JSON on stdout.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--check", "--json"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for --check --json on drift, got %d", code)
+	}
+	var checkJSON syncJSONOutput
+	if err := json.Unmarshal(stdout.Bytes(), &checkJSON); err != nil {
+		t.Fatalf("sync --check --json produced invalid JSON: %v\n%s", err, stdout.String())
+	}
+	if checkJSON.InSync || checkJSON.Mode != "check" || checkJSON.Scope != "project" {
+		t.Fatalf("unexpected --check --json payload: %+v", checkJSON)
+	}
+	if len(checkJSON.BudgetWarnings) == 0 {
+		t.Fatalf("expected budget warnings inside JSON payload, got %+v", checkJSON)
+	}
+
+	// 5. Updating the active brain also causes --check to exit 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("re-sync failed: %s", stderr.String())
+	}
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Updated Brain Rules\n\nNew rule.\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude,cursor", "--exclude", "--check"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 after updating brain, got %d", code)
+	}
+
+	// Invalid flag returns exit code 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--definitely-invalid"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for invalid sync flag, got %d", code)
+	}
+}
+
+func TestCLI_StatusJSON(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "status-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "demo", "STATUS.md"), "# Status\n\n- Goal: Ship v1\n")
+	initGitRepo(t, brainDir)
+	runTestGit(t, brainDir, "remote", "add", "origin", "https://github.com/example/status-brain.git")
+
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Before syncing this project: project_drift is omitted, metadata is populated.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var preStatus statusJSONOutput
+	if err := json.Unmarshal(stdout.Bytes(), &preStatus); err != nil {
+		t.Fatalf("status --json produced invalid JSON: %v\n%s", err, stdout.String())
+	}
+	if preStatus.Brain == "" || preStatus.CommitSHA == "" || preStatus.GitOrigin != "https://github.com/example/status-brain.git" {
+		t.Fatalf("missing expected brain metadata: %+v", preStatus)
+	}
+	if len(preStatus.Skills) != 3 || !slices.Contains(preStatus.Projects, "demo") {
+		t.Fatalf("unexpected skills/projects in status --json: %+v", preStatus)
+	}
+	if preStatus.ProjectDrift != nil {
+		t.Fatalf("expected nil project_drift before sync, got %+v", preStatus.ProjectDrift)
+	}
+
+	// 2. Sync only claude, then status --json should report project_drift.in_sync == true.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status --json after sync failed: %s", stderr.String())
+	}
+	var syncedStatus statusJSONOutput
+	if err := json.Unmarshal(stdout.Bytes(), &syncedStatus); err != nil {
+		t.Fatalf("invalid status --json: %v\n%s", err, stdout.String())
+	}
+	if syncedStatus.ProjectDrift == nil || !syncedStatus.ProjectDrift.InSync || syncedStatus.ProjectDrift.Modified != 0 || syncedStatus.ProjectDrift.Missing != 0 {
+		t.Fatalf("expected clean project_drift, got %+v", syncedStatus.ProjectDrift)
+	}
+
+	// 3. Modify CLAUDE.md, then status --json should report project_drift.in_sync == false and modified == 1.
+	writeCLIFile(t, filepath.Join(projectDir, "CLAUDE.md"), "# Manually changed\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status", "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status --json after drift failed: %s", stderr.String())
+	}
+	var driftedStatus statusJSONOutput
+	if err := json.Unmarshal(stdout.Bytes(), &driftedStatus); err != nil {
+		t.Fatalf("invalid status --json: %v\n%s", err, stdout.String())
+	}
+	if driftedStatus.ProjectDrift == nil || driftedStatus.ProjectDrift.InSync || driftedStatus.ProjectDrift.Modified != 1 {
+		t.Fatalf("expected drifted project_drift with modified=1, got %+v", driftedStatus.ProjectDrift)
+	}
+
+	// 4. Invalid flag on relic status returns exit code 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status", "--bad-flag"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for invalid status flag, got %d", code)
+	}
 }

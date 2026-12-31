@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -692,6 +694,249 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
+	}
+}
+
+func TestSync_CheckModeDetectsDriftAndNeverMutatesDisk(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":                           "# Brain\n\nRule one.\n",
+		"STYLE.md":                            "# Style\n\n- Keep functions small.\n",
+		"skills/alpha/SKILL.md":               "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n\nLine 1\nLine 2\n",
+		"skills/alpha/references/guide.md":    "# Guide\n\nOriginal guide.\n",
+		"skills/alpha/assets/icon.png":        "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+		"skills/alpha/scripts/ignored.sh":     "#!/bin/sh\necho hi\n",
+	})
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	// 1. Before any sync: all targets and exclude are missing; check must not create files or sync-state.json.
+	preCheck, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+		Check:     true,
+		Diff:      true,
+	})
+	if err != nil {
+		t.Fatalf("pre-sync Check error: %v", err)
+	}
+	if !preCheck.Check || preCheck.InSync {
+		t.Fatalf("expected Check=true and InSync=false before sync, got %+v", preCheck)
+	}
+	for _, target := range preCheck.Targets {
+		if target.Status != StatusMissing {
+			t.Errorf("expected missing status for %s, got %s", target.Path, target.Status)
+		}
+	}
+	if preCheck.Exclude == nil || preCheck.Exclude.Status == StatusUpToDate {
+		t.Fatalf("expected drifted exclude before sync, got %+v", preCheck.Exclude)
+	}
+	statePath, err := config.SyncStatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatal("check mode must not create sync-state.json")
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("check mode must not create CLAUDE.md")
+	}
+
+	// 2. Real sync with --exclude, then check should report InSync=true.
+	if _, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+	}); err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+
+	cleanCheck, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+		Check:     true,
+		Diff:      true,
+	})
+	if err != nil {
+		t.Fatalf("clean Check error: %v", err)
+	}
+	if !cleanCheck.InSync {
+		t.Fatalf("expected InSync=true after fresh sync, got targets=%+v exclude=%+v", cleanCheck.Targets, cleanCheck.Exclude)
+	}
+	for _, target := range cleanCheck.Targets {
+		if target.Status != StatusUpToDate || target.Diff != "" || len(target.FileDiffs) != 0 {
+			t.Errorf("expected up_to_date with empty diff for %s, got %+v", target.Path, target)
+		}
+	}
+	if cleanCheck.Exclude == nil || cleanCheck.Exclude.Status != StatusUpToDate || cleanCheck.Exclude.Diff != "" {
+		t.Fatalf("expected exclude up_to_date, got %+v", cleanCheck.Exclude)
+	}
+
+	// 3. Introduce drift across instruction files, skill files (UTF-8 + binary + extra + deleted), and .git/info/exclude.
+	claudePath := filepath.Join(projectDir, "CLAUDE.md")
+	mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+	skillGuide := filepath.Join(projectDir, ".claude", "skills", "alpha", "references", "guide.md")
+	skillIcon := filepath.Join(projectDir, ".claude", "skills", "alpha", "assets", "icon.png")
+	skillExtra := filepath.Join(projectDir, ".claude", "skills", "alpha", "stray.txt")
+	cursorSkillMD := filepath.Join(projectDir, ".cursor", "skills", "alpha", "SKILL.md")
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+
+	writeTestFile(t, claudePath, "<!-- relic:start -->\n# Edited Locally\n<!-- relic:end -->\n")
+	writeTestFile(t, mdcPath, "# Edited Cursor Rule\n")
+	writeTestFile(t, skillGuide, "# Guide\n\nEdited locally.\n")
+	writeTestFile(t, skillIcon, "\x89PNG\r\n\x1a\n\x00\x00\x00\rMODIFIED")
+	writeTestFile(t, skillExtra, "extra file\n")
+	if err := os.Remove(cursorSkillMD); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, excludePath, "# custom exclude only\n")
+
+	// Snapshot exact bytes before running check mode.
+	snapshot := map[string][]byte{}
+	for _, p := range []string{claudePath, mdcPath, skillGuide, skillIcon, skillExtra, excludePath, statePath} {
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			t.Fatalf("snapshot read %s: %v", p, readErr)
+		}
+		snapshot[p] = data
+	}
+
+	drifted, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+		Check:     true,
+		Diff:      true,
+	})
+	if err != nil {
+		t.Fatalf("drifted Check error: %v", err)
+	}
+	if drifted.InSync {
+		t.Fatal("expected InSync=false when files have drifted")
+	}
+
+	byPath := make(map[string]TargetState, len(drifted.Targets))
+	for _, target := range drifted.Targets {
+		byPath[target.Path] = target
+	}
+
+	claudeState := byPath[claudePath]
+	if claudeState.Status != StatusModified || !strings.Contains(claudeState.Diff, "-# Edited Locally") || !strings.Contains(claudeState.Diff, "+# Brain") {
+		t.Fatalf("unexpected CLAUDE.md drift state: %+v", claudeState)
+	}
+	mdcState := byPath[mdcPath]
+	if mdcState.Status != StatusModified || !strings.Contains(mdcState.Diff, "-# Edited Cursor Rule") {
+		t.Fatalf("unexpected relic.mdc drift state: %+v", mdcState)
+	}
+
+	claudeSkillState := byPath[filepath.Join(projectDir, ".claude", "skills", "alpha")]
+	if claudeSkillState.Status != StatusModified {
+		t.Fatalf("expected modified status for claude skill dir, got %+v", claudeSkillState)
+	}
+	if !slices.Contains(claudeSkillState.ModifiedFiles, "references/guide.md") || !slices.Contains(claudeSkillState.ModifiedFiles, "assets/icon.png") {
+		t.Fatalf("expected modified guide.md and icon.png, got %+v", claudeSkillState.ModifiedFiles)
+	}
+	if !slices.Contains(claudeSkillState.ExtraFiles, "stray.txt") {
+		t.Fatalf("expected extra stray.txt, got %+v", claudeSkillState.ExtraFiles)
+	}
+	if len(claudeSkillState.FileDiffs) != 1 || !strings.HasSuffix(filepath.ToSlash(claudeSkillState.FileDiffs[0].Path), "references/guide.md") {
+		t.Fatalf("expected unified diff only for UTF-8 guide.md (not binary icon.png), got %+v", claudeSkillState.FileDiffs)
+	}
+	if !strings.Contains(claudeSkillState.FileDiffs[0].Diff, "-Edited locally.") || !strings.Contains(claudeSkillState.FileDiffs[0].Diff, "+Original guide.") {
+		t.Fatalf("unexpected guide.md diff:\n%s", claudeSkillState.FileDiffs[0].Diff)
+	}
+
+	cursorSkillState := byPath[filepath.Join(projectDir, ".cursor", "skills", "alpha")]
+	if cursorSkillState.Status != StatusModified || !slices.Contains(cursorSkillState.MissingFiles, "SKILL.md") {
+		t.Fatalf("expected missing SKILL.md in cursor skill dir, got %+v", cursorSkillState)
+	}
+
+	if drifted.Exclude == nil || drifted.Exclude.Status != StatusModified || !strings.Contains(drifted.Exclude.Diff, "+# relic:start") {
+		t.Fatalf("expected modified exclude with diff, got %+v", drifted.Exclude)
+	}
+
+	// Verify byte-for-byte read-only guarantee and no leftover staging dirs.
+	for p, want := range snapshot {
+		got, readErr := os.ReadFile(p)
+		if readErr != nil {
+			t.Fatalf("re-read %s: %v", p, readErr)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("check mode mutated %s", p)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(projectDir, ".claude", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".relic-stage-") {
+			t.Fatalf("check mode created staging directory %q", e.Name())
+		}
+	}
+}
+
+func TestSync_CheckDetectsUnmanagedSkillDirectory(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	projectDir := t.TempDir()
+	// Sync once so CLAUDE.md is up to date, then replace skill dir with an unmanaged one.
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(projectDir, ".claude", "skills", "alpha")
+	if err := os.Remove(filepath.Join(skillDir, ManagedMarkerFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Check: true})
+	if err != nil {
+		t.Fatalf("Check error: %v", err)
+	}
+	if res.InSync {
+		t.Fatal("expected InSync=false when skill directory is unmanaged")
+	}
+	foundSkipped := false
+	for _, target := range res.Targets {
+		if target.Path == skillDir && target.Status == StatusSkipped && strings.Contains(target.Reason, "not managed by Relic") {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped {
+		t.Fatalf("expected skipped unmanaged skill target, got %+v", res.Targets)
+	}
+
+	// With Force=true, check mode inspects inside and detects missing .relic-managed marker.
+	forceRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Force: true, Check: true})
+	if err != nil {
+		t.Fatalf("Check(Force) error: %v", err)
+	}
+	if forceRes.InSync {
+		t.Fatal("expected InSync=false when .relic-managed is missing even with Force=true")
+	}
+	foundModified := false
+	for _, target := range forceRes.Targets {
+		if target.Path == skillDir && target.Status == StatusModified && slices.Contains(target.MissingFiles, ManagedMarkerFile) {
+			foundModified = true
+		}
+	}
+	if !foundModified {
+		t.Fatalf("expected modified skill target missing .relic-managed, got %+v", forceRes.Targets)
 	}
 }
 
