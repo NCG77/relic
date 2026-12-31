@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,7 +76,19 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 	return &entry, brain, cloned, pulled, nil
 }
 
+type resolveOptions struct {
+	ReadOnly bool
+}
+
 func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	return resolveBrainWithOptions(sourceOverride, branchOverride, forceRefresh, resolveOptions{})
+}
+
+func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh bool, opts resolveOptions) (*config.BrainEntry, *skill.Brain, error) {
+	if opts.ReadOnly && forceRefresh {
+		return nil, nil, errors.New("refresh=true is not permitted in read-only mode; restart with `relic mcp --allow-writes` or run `relic pull`")
+	}
+
 	trimmed := strings.TrimSpace(sourceOverride)
 	cfg, err := config.Load()
 	if err != nil {
@@ -94,31 +107,41 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 		}
 
 		if parsed.IsRemote {
-			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
-			if cloneErr != nil {
-				return nil, nil, cloneErr
-			}
-			if cloned || pulled {
-				lastPulled = time.Now().UTC()
-				entry := config.BrainEntry{
-					Name:         parsed.Name,
-					Source:       parsed.Source,
-					CloneURL:     parsed.CloneURL,
-					LocalPath:    parsed.LocalPath,
-					Branch:       parsed.Branch,
-					Subpath:      parsed.Subpath,
-					IsRemote:     true,
-					LastPulledAt: lastPulled,
+			if opts.ReadOnly {
+				info, statErr := os.Stat(parsed.LocalPath)
+				if statErr != nil || !info.IsDir() {
+					return nil, nil, fmt.Errorf("remote source %q is not cached locally and cannot be cloned in read-only mode; restart with `relic mcp --allow-writes` or run `relic use %s`", parsed.Source, parsed.Source)
 				}
-				if brainDir, subErr := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath); subErr == nil {
-					entry.BrainDir = brainDir
+			} else {
+				cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
+				if cloneErr != nil {
+					return nil, nil, cloneErr
 				}
-				cfg.Brains[entry.Name] = entry
-				if saveErr := config.Save(cfg); saveErr != nil {
-					return nil, nil, fmt.Errorf("save config: %w", saveErr)
+				if cloned || pulled {
+					lastPulled = time.Now().UTC()
+					entry := config.BrainEntry{
+						Name:         parsed.Name,
+						Source:       parsed.Source,
+						CloneURL:     parsed.CloneURL,
+						LocalPath:    parsed.LocalPath,
+						Branch:       parsed.Branch,
+						Subpath:      parsed.Subpath,
+						IsRemote:     true,
+						LastPulledAt: lastPulled,
+					}
+					if brainDir, subErr := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath); subErr == nil {
+						entry.BrainDir = brainDir
+					}
+					cfg.Brains[entry.Name] = entry
+					if saveErr := config.Save(cfg); saveErr != nil {
+						return nil, nil, fmt.Errorf("save config: %w", saveErr)
+					}
 				}
 			}
 		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
+			if opts.ReadOnly {
+				return nil, nil, fmt.Errorf("branch override %q on local Git repository %q is not permitted in read-only mode; restart with `relic mcp --allow-writes`", parsed.Branch, parsed.LocalPath)
+			}
 			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
 				return nil, nil, err
 			}
