@@ -208,7 +208,7 @@ relic sync --project --agents claude,cursor --profile coding
 | **Codex / Universal** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
 | **Antigravity** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
-Relic wraps injected instructions in `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` so existing rules stay untouched (Cursor's `.cursor/rules/relic.mdc` is a dedicated Relic-managed file).
+Relic wraps injected instructions in `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` so existing rules stay untouched (Cursor's `.cursor/rules/relic.mdc` is a dedicated Relic-managed file). You can also register custom AI coding tools declaratively via `$RELIC_HOME/targets.yaml` (see [docs/commands.md](./commands.md#custom-declarative-targets-relic_hometargetsyaml)).
 
 To cleanly preview or remove Relic-managed files, blocks, unmodified `relic.mdc`, synced `.relic-managed` skill folders, and `.git/info/exclude` entries:
 ```bash

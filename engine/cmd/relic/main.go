@@ -313,8 +313,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 
 func runUnsync(args []string, stdout, stderr io.Writer) int {
 	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+		Scope: syncer.ScopeProject,
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -396,8 +395,7 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 
 func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
 	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+		Scope: syncer.ScopeProject,
 	}
 	var sourceOverride, branch string
 	var forceRefresh bool

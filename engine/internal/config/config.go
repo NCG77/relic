@@ -101,6 +101,15 @@ func SyncStatePath() (string, error) {
 	return filepath.Join(home, "sync-state.json"), nil
 }
 
+// TargetsPath returns the path to the optional targets.yaml config inside RelicHome.
+func TargetsPath() (string, error) {
+	home, err := RelicHome()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "targets.yaml"), nil
+}
+
 // Load reads config.json, returning an initialized empty Config if it does not exist yet.
 func Load() (*Config, error) {
 	path, err := ConfigPath()

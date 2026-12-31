@@ -354,7 +354,6 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 		res, err := syncer.Sync(brain, syncer.Options{
 			Scope:     syncer.ScopeProject,
 			TargetDir: dir,
-			Agents:    syncer.DefaultAgents,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: memory saved, but sync failed: %v\n", err)

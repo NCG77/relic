@@ -17,6 +17,7 @@ import (
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
+	"github.com/NCG77/relic/engine/internal/targets"
 )
 
 // Scope controls whether sync targets a project directory or user home directory.
@@ -51,7 +52,6 @@ const (
 	relicEndMarker     = "<!-- relic:end -->"
 	excludeStartMarker = "# relic:start"
 	excludeEndMarker   = "# relic:end"
-	cursorRuleHeader   = "---\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
 
 	// ManagedMarkerFile identifies skill directories created and owned by Relic.
 	ManagedMarkerFile    = ".relic-managed"
@@ -99,6 +99,7 @@ type Options struct {
 	TargetDir       string
 	HomeDir         string
 	Agents          []Agent
+	Registry        *targets.Registry
 	Profile         string
 	ProjectName     string
 	NoProjectMemory bool
@@ -132,42 +133,34 @@ type UnsyncResult struct {
 	DryRun         bool
 }
 
-// ParseAgents parses a comma-separated agent list into validated Agent values.
-// It accepts "all" (or empty input) for DefaultAgents, and "gemini" as an alias for AgentAntigravity.
+// ParseAgents parses a comma-separated agent list into validated Agent values using the default
+// target registry (built-in targets plus optional $RELIC_HOME/targets.yaml).
+// It accepts "all" (or empty input) for default targets, and aliases such as "gemini" for AgentAntigravity.
 func ParseAgents(raw string) ([]Agent, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "all") {
-		return slices.Clone(DefaultAgents), nil
+	reg, err := targets.LoadDefault()
+	if err != nil {
+		return nil, err
 	}
+	return ParseAgentsWithRegistry(raw, reg)
+}
 
-	seen := make(map[Agent]bool)
-	var out []Agent
-	for _, part := range strings.Split(trimmed, ",") {
-		name := Agent(strings.ToLower(strings.TrimSpace(part)))
-		switch name {
-		case AgentClaude, AgentCursor, AgentCodex, AgentAntigravity:
-			if !seen[name] {
-				seen[name] = true
-				out = append(out, name)
-			}
-		case "gemini":
-			if !seen[AgentAntigravity] {
-				seen[AgentAntigravity] = true
-				out = append(out, AgentAntigravity)
-			}
-		default:
-			return nil, fmt.Errorf("unknown agent %q (supported: claude, cursor, codex, antigravity)", part)
-		}
+// ParseAgentsWithRegistry parses a comma-separated agent list against the provided registry.
+func ParseAgentsWithRegistry(raw string, reg *targets.Registry) ([]Agent, error) {
+	if reg == nil {
+		reg = targets.Builtin()
+	}
+	names, err := reg.ParseAgents(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Agent, len(names))
+	for i, name := range names {
+		out[i] = Agent(name)
 	}
 	return out, nil
 }
 
-type instructionTarget struct {
-	path   string
-	format string
-}
-
-func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []instructionTarget, skillRoots []string, err error) {
+func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []targets.ResolvedInstruction, skillRoots []string, err error) {
 	scope = opts.Scope
 	if scope == "" {
 		scope = ScopeProject
@@ -176,13 +169,17 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		return "", "", nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
 	}
 
-	agents := opts.Agents
-	if len(agents) == 0 {
-		agents = DefaultAgents
+	reg := opts.Registry
+	if reg == nil {
+		reg, err = targets.LoadDefault()
+		if err != nil {
+			return "", "", nil, nil, err
+		}
 	}
 
-	targetDir := opts.TargetDir
+	var baseDir string
 	if scope == ScopeProject {
+		targetDir := opts.TargetDir
 		if strings.TrimSpace(targetDir) == "" {
 			cwd, wdErr := os.Getwd()
 			if wdErr != nil {
@@ -194,12 +191,10 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		if absErr != nil {
 			return "", "", nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
 		}
-		targetDir = filepath.Clean(abs)
-		stateKey = "project:" + targetDir
-	}
-
-	homeDir := opts.HomeDir
-	if scope == ScopeGlobal {
+		baseDir = filepath.Clean(abs)
+		stateKey = "project:" + baseDir
+	} else {
+		homeDir := opts.HomeDir
 		if strings.TrimSpace(homeDir) == "" {
 			h, hErr := os.UserHomeDir()
 			if hErr != nil {
@@ -211,60 +206,18 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		if absErr != nil {
 			return "", "", nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
 		}
-		homeDir = filepath.Clean(abs)
-		stateKey = "global:" + homeDir
+		baseDir = filepath.Clean(abs)
+		stateKey = "global:" + baseDir
 	}
 
-	seenInstr := make(map[string]bool)
-	seenSkillRoot := make(map[string]bool)
-
-	addInstr := func(path, format string) {
-		clean := filepath.Clean(path)
-		if skipPath != "" && clean == filepath.Clean(skipPath) {
-			return
-		}
-		if !seenInstr[clean] {
-			seenInstr[clean] = true
-			instrTargets = append(instrTargets, instructionTarget{path: clean, format: format})
-		}
-	}
-	addSkillRoot := func(dir string) {
-		clean := filepath.Clean(dir)
-		if !seenSkillRoot[clean] {
-			seenSkillRoot[clean] = true
-			skillRoots = append(skillRoots, clean)
-		}
+	agentNames := make([]string, len(opts.Agents))
+	for i, a := range opts.Agents {
+		agentNames[i] = string(a)
 	}
 
-	for _, agent := range agents {
-		switch scope {
-		case ScopeProject:
-			switch agent {
-			case AgentCodex, AgentAntigravity:
-				addInstr(filepath.Join(targetDir, "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".agents", "skills"))
-			case AgentClaude:
-				addInstr(filepath.Join(targetDir, "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".claude", "skills"))
-			case AgentCursor:
-				addInstr(filepath.Join(targetDir, ".cursor", "rules", "relic.mdc"), "cursor-mdc")
-				addSkillRoot(filepath.Join(targetDir, ".cursor", "skills"))
-			}
-		case ScopeGlobal:
-			switch agent {
-			case AgentCodex:
-				addInstr(filepath.Join(homeDir, ".codex", "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".agents", "skills"))
-			case AgentClaude:
-				addInstr(filepath.Join(homeDir, ".claude", "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".claude", "skills"))
-			case AgentCursor:
-				addSkillRoot(filepath.Join(homeDir, ".cursor", "skills"))
-			case AgentAntigravity:
-				addInstr(filepath.Join(homeDir, ".gemini", "GEMINI.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".gemini", "config", "skills"))
-			}
-		}
+	instrTargets, skillRoots, err = reg.Resolve(targets.Scope(scope), baseDir, agentNames, skipPath)
+	if err != nil {
+		return "", "", nil, nil, err
 	}
 
 	return scope, stateKey, instrTargets, skillRoots, nil
@@ -339,20 +292,20 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	for _, target := range instrTargets {
 		if opts.DryRun {
-			if info, statErr := os.Lstat(target.path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("refusing to write through symlink %q", target.path)
+			if info, statErr := os.Lstat(target.Path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing to write through symlink %q", target.Path)
 			}
-			res.InstructionFiles = append(res.InstructionFiles, target.path)
+			res.InstructionFiles = append(res.InstructionFiles, target.Path)
 			continue
 		}
-		writtenHash, writeErr := writeInstructionFile(target.path, combined, target.format)
+		writtenHash, writeErr := writeInstructionTarget(target.Path, combined, target.Format, target.Frontmatter)
 		if writeErr != nil {
 			return nil, writeErr
 		}
-		if target.format == "cursor-mdc" {
-			newFileHashes[filepath.Clean(target.path)] = writtenHash
+		if target.Format == targets.FormatFrontmatter || target.Format == targets.FormatCursorMDC {
+			newFileHashes[filepath.Clean(target.Path)] = writtenHash
 		}
-		res.InstructionFiles = append(res.InstructionFiles, target.path)
+		res.InstructionFiles = append(res.InstructionFiles, target.Path)
 	}
 
 	for _, root := range skillRoots {
@@ -471,9 +424,17 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 	record := syncState.Targets[stateKey]
 
+	hashTrackedPaths := make(map[string]bool, len(record.FileHashes))
+	for p := range record.FileHashes {
+		hashTrackedPaths[filepath.Clean(p)] = true
+	}
+
 	candidateFiles := make([]string, 0, len(instrTargets)+len(record.InstructionFiles))
 	for _, t := range instrTargets {
-		candidateFiles = append(candidateFiles, t.path)
+		candidateFiles = append(candidateFiles, t.Path)
+		if t.Format == targets.FormatFrontmatter || t.Format == targets.FormatCursorMDC {
+			hashTrackedPaths[filepath.Clean(t.Path)] = true
+		}
 	}
 	candidateFiles = append(candidateFiles, record.InstructionFiles...)
 	candidateFiles = dedupeStrings(candidateFiles)
@@ -488,8 +449,9 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			return nil, fmt.Errorf("read %q: %w", filePath, readErr)
 		}
 
-		if strings.HasSuffix(filepath.ToSlash(filePath), ".cursor/rules/relic.mdc") {
-			expectedHash := record.FileHashes[filepath.Clean(filePath)]
+		cleanPath := filepath.Clean(filePath)
+		if hashTrackedPaths[cleanPath] || strings.HasSuffix(filepath.ToSlash(filePath), ".cursor/rules/relic.mdc") {
+			expectedHash := record.FileHashes[cleanPath]
 			actualHash := sha256Hex(rawBytes)
 			if expectedHash == "" || actualHash != expectedHash {
 				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (modified or missing hash record)", filePath))
@@ -746,6 +708,10 @@ func validateInstructionContent(content string) error {
 }
 
 func writeInstructionFile(path, combined, format string) (string, error) {
+	return writeInstructionTarget(path, combined, targets.InstructionFormat(format), "")
+}
+
+func writeInstructionTarget(path, combined string, format targets.InstructionFormat, frontmatter string) (string, error) {
 	if err := validateInstructionContent(combined); err != nil {
 		return "", err
 	}
@@ -756,8 +722,12 @@ func writeInstructionFile(path, combined, format string) (string, error) {
 		return "", fmt.Errorf("create directory for %q: %w", path, err)
 	}
 
-	if format == "cursor-mdc" {
-		content := []byte(cursorRuleHeader + "\n\n" + strings.TrimSpace(combined) + "\n")
+	if format == targets.FormatFrontmatter || format == targets.FormatCursorMDC {
+		header := targets.FormatFrontmatterBlock(frontmatter)
+		if header == "" {
+			header = targets.CursorRuleHeader
+		}
+		content := []byte(header + "\n\n" + strings.TrimSpace(combined) + "\n")
 		if err := os.WriteFile(path, content, 0o644); err != nil {
 			return "", fmt.Errorf("write %q: %w", path, err)
 		}

@@ -20,6 +20,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
     ├── internal/style    ──► AppendRule, ForgetRule, ReplaceRule, CheckBudget (atomic writes)
     ├── internal/memory   ──► Local cross-agent handoff state (.relic/memory.md, 0600, git exclude)
     ├── internal/project  ──► Brain-backed shared project memory (projects/<slug>/, slug detect, export)
+    ├── internal/targets  ──► Declarative agent target registry (built-ins + optional $RELIC_HOME/targets.yaml)
     ├── internal/syncer   ──► Safe Sync (.relic-managed, no scripts default, --exclude, memory inject) & Unsync
     ├── internal/compiler ──► Compile dist/{brain-full.md, llms.txt, profiles/*.md, projects/*.md}
     └── mcp.go            ──► Local stdio MCP server (7 read-only tools; 12 with --allow-writes)
@@ -61,17 +62,19 @@ Wraps the local `git` CLI with:
 - Provides `AppendRule`, `ForgetRule`, `ReplaceRule`, `ListRules`, `CountRules`, and `CheckBudget` (`MaxRecommendedRules = 40`, `MaxRecommendedLines = 100`).
 - Ambiguous substring matches in `ForgetRule` and `ReplaceRule` return an error listing candidates rather than modifying unintended rules.
 
-### 5. Multi-Agent Syncer (`engine/internal/syncer`)
+### 5. Declarative Target Registry (`engine/internal/targets`) & Multi-Agent Syncer (`engine/internal/syncer`)
 
-- `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths.
-- In `ScopeProject`, `Sync` reads `<brain>/projects/<slug>/` (unless `NoProjectMemory` / `--no-project-memory` is set; slug overridable via `ProjectName` / `--project-name`) and then local `<project>/.relic/memory.md` (when present and non-empty), appending them in that order (separated by `---`) inside the synced instruction block (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/relic.mdc`). Projects with neither are unchanged.
+- `engine/internal/targets` holds declarative `Target` definitions (`Name`, `Aliases`, `Default`, `Project`/`Global` `ScopeSpec` with `Instruction` path/format/frontmatter and `SkillsDir`) for built-in agents (**Claude Code**, **Cursor**, **Codex**, and **Antigravity** with alias `gemini`) and optionally merges `$RELIC_HOME/targets.yaml` (`LoadDefault` / `LoadFile`, symlink/regular-file/`1 MiB` guards, `KnownFields(true)` YAML decoding).
+- Strict path-confinement validation rejects invalid agent names, reserved `"all"`, alias collisions, unknown formats, absolute paths, Windows drive prefixes, `~`, backslashes, `..` traversal, `.git` segments, and reserved Relic markers in custom frontmatter.
+- `Sync(brain, opts)` resolves target instruction files and skill directories through the registry (`Options.Registry` or `targets.LoadDefault()`), distributing `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across `--project` / `--global`, rejecting symlinks inside source skills and destination instruction paths.
+- In `ScopeProject`, `Sync` reads `<brain>/projects/<slug>/` (unless `NoProjectMemory` / `--no-project-memory` is set; slug overridable via `ProjectName` / `--project-name`) and then local `<project>/.relic/memory.md` (when present and non-empty), appending them in that order (separated by `---`) inside the synced instruction block (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/relic.mdc`, and any custom target instruction files). Projects with neither are unchanged.
 - Skill folders are staged into a sibling temp directory and atomically swapped into place (`swapDir`), so mid-copy failures or source symlinks never wipe an existing destination directory.
 - Every Relic-created skill directory receives a `.relic-managed` marker (`managed-by: relic`). Existing directories lacking that marker are preserved and reported in `SkippedSkills` unless `Force` (`--force`) is true; symlinked destination dirs are always refused.
 - `scripts/` subdirectories and non-allowlisted, executable-mode, or executable-header (shebang/ELF/PE/Mach-O/JAR) files are skipped (deduplicated) and reported in `SkippedScripts` unless `AllowScripts` (`--allow-scripts`) is true.
 - `DryRun` (`--dry-run`) on both `Sync` and `Unsync` computes and reports exact planned changes without touching files, `.git/info/exclude`, or `sync-state.json`.
-- Uses `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`; writes `.cursor/rules/relic.mdc` with `alwaysApply: true` frontmatter and records its SHA-256 hash in `sync-state.json`.
+- Supports `markdown` targets (using `<!-- relic:start -->` / `<!-- relic:end -->` markers in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and custom markdown targets) and `frontmatter` / `cursor-mdc` targets (writing standalone files with YAML frontmatter such as `.cursor/rules/relic.mdc` and recording their SHA-256 hash in `sync-state.json`).
 - `--exclude` writes a `# relic:start` / `# relic:end` block into `.git/info/exclude` (merging with previously synced paths from `sync-state.json`).
-- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes `.cursor/rules/relic.mdc` only if its SHA-256 still matches `FileHashes` (otherwise preserves and reports in `SkippedFiles`), deletes only skill directories recorded in `sync-state.json` that still carry `.relic-managed`, and removes the Relic block from `.git/info/exclude`.
+- `Unsync(opts)` removes Relic-managed instruction blocks (deleting files only if emptied), deletes frontmatter-format files (including `.cursor/rules/relic.mdc` and custom frontmatter targets) only if their SHA-256 still matches `FileHashes` (otherwise preserves and reports in `SkippedFiles`), deletes only skill directories recorded in `sync-state.json` that still carry `.relic-managed`, and removes the Relic block from `.git/info/exclude`.
 - Errors from `LoadSyncState`, `SaveSyncState`, and `config.Save` are propagated explicitly instead of being ignored.
 
 ### 6. Cross-Agent Project Memory (`engine/internal/memory`)
@@ -117,6 +120,7 @@ Wraps the local `git` CLI with:
 - [Style Store](../engine/internal/style/style.go)
 - [Project Memory](../engine/internal/memory/memory.go)
 - [Shared Project Memory](../engine/internal/project/project.go)
+- [Target Registry](../engine/internal/targets/targets.go)
 - [Agent Syncer](../engine/internal/syncer/syncer.go)
 - [Embedded Starter](../engine/internal/starter/starter.go)
 - [Skill Validator](../engine/internal/skill/validator.go)

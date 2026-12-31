@@ -695,6 +695,152 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 }
 
+func TestSyncAndUnsync_CustomDeclarativeTargets(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	targetsYAML := `targets:
+  - name: windsurf
+    aliases: [codeium]
+    project:
+      instruction:
+        path: .windsurfrules
+        format: markdown
+      skills_dir: .windsurf/skills
+    global:
+      instruction:
+        path: .codeium/windsurf/memories/global_rules.md
+      skills_dir: .codeium/windsurf/skills
+  - name: custom-fm
+    default: false
+    project:
+      instruction:
+        path: .custom/rules/relic.mdc
+        format: frontmatter
+        frontmatter: |
+          description: Custom tool rules
+          alwaysApply: true
+      skills_dir: .custom/skills
+`
+	writeTestFile(t, filepath.Join(relicHome, "targets.yaml"), targetsYAML)
+
+	// Verify ParseAgents picks up custom targets and aliases from $RELIC_HOME/targets.yaml.
+	parsed, err := ParseAgents("codeium, custom-fm")
+	if err != nil {
+		t.Fatalf("ParseAgents() error: %v", err)
+	}
+	wantParsed := []Agent{"windsurf", "custom-fm"}
+	if !slices.Equal(parsed, wantParsed) {
+		t.Fatalf("ParseAgents() = %v, want %v", parsed, wantParsed)
+	}
+
+	allAgents, err := ParseAgents("all")
+	if err != nil {
+		t.Fatalf("ParseAgents(all) error: %v", err)
+	}
+	if !slices.Contains(allAgents, Agent("windsurf")) || slices.Contains(allAgents, Agent("custom-fm")) {
+		t.Fatalf("ParseAgents(all) = %v, expected windsurf included and custom-fm excluded", allAgents)
+	}
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain Rules\n\nWrite clean code.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	writeTestFile(t, filepath.Join(projectDir, ".windsurfrules"), "# User Windsurf Rules\n")
+
+	res, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    parsed,
+		Exclude:   true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if res.SkillsSynced != 1 {
+		t.Fatalf("SkillsSynced = %d, want 1", res.SkillsSynced)
+	}
+
+	wsRules, err := os.ReadFile(filepath.Join(projectDir, ".windsurfrules"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wsRules), "# User Windsurf Rules") || !strings.Contains(string(wsRules), "# Brain Rules") {
+		t.Fatalf("unexpected .windsurfrules content:\n%s", string(wsRules))
+	}
+
+	fmPath := filepath.Join(projectDir, ".custom", "rules", "relic.mdc")
+	fmData, err := os.ReadFile(fmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHeader := "---\ndescription: Custom tool rules\nalwaysApply: true\n---"
+	if !strings.HasPrefix(string(fmData), wantHeader+"\n\n") {
+		t.Fatalf("custom frontmatter file missing expected header:\n%s", string(fmData))
+	}
+
+	if !hasManagedMarker(filepath.Join(projectDir, ".windsurf", "skills", "alpha")) {
+		t.Fatal("expected .relic-managed marker in custom windsurf skill dir")
+	}
+
+	// Modify custom frontmatter file and verify Unsync preserves it while cleaning windsurf.
+	writeTestFile(t, fmPath, "# User Modified Custom Rule\n")
+	unsyncRes, err := Unsync(Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    parsed,
+	})
+	if err != nil {
+		t.Fatalf("Unsync() error: %v", err)
+	}
+	if len(unsyncRes.SkippedFiles) != 1 || !strings.Contains(unsyncRes.SkippedFiles[0], "relic.mdc") {
+		t.Fatalf("expected modified custom frontmatter file to be skipped, got: %+v", unsyncRes)
+	}
+	if !unsyncRes.ExcludeCleaned {
+		t.Fatal("expected ExcludeCleaned=true")
+	}
+	wsAfter, err := os.ReadFile(filepath.Join(projectDir, ".windsurfrules"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(wsAfter) != "# User Windsurf Rules\n" {
+		t.Fatalf("expected .windsurfrules to preserve only user rules, got: %q", string(wsAfter))
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "skills", "alpha")); !os.IsNotExist(err) {
+		t.Fatal("expected windsurf synced skill dir to be removed on unsync")
+	}
+
+	// Re-sync unmodified custom-fm and verify Unsync removes it cleanly.
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{"custom-fm"}}); err != nil {
+		t.Fatalf("re-Sync(custom-fm) error: %v", err)
+	}
+	if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{"custom-fm"}}); err != nil {
+		t.Fatalf("Unsync(custom-fm) error: %v", err)
+	}
+	if _, err := os.Stat(fmPath); !os.IsNotExist(err) {
+		t.Fatal("expected unmodified custom frontmatter file to be removed on unsync")
+	}
+
+	// Global scope sync for custom target
+	homeDir := t.TempDir()
+	if _, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir, Agents: []Agent{"windsurf"}}); err != nil {
+		t.Fatalf("global Sync(windsurf) error: %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(homeDir, ".codeium", "windsurf", "memories", "global_rules.md"),
+		filepath.Join(homeDir, ".codeium", "windsurf", "skills", "alpha", "SKILL.md"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("expected custom global synced file %q: %v", p, err)
+		}
+	}
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

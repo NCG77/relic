@@ -1071,3 +1071,67 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_SyncAndUnsyncCustomTargetFromTargetsYAML(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	brainDir := filepath.Join(t.TempDir(), "custom-target-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Custom Target Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	writeCLIFile(t, filepath.Join(relicHome, "targets.yaml"), `targets:
+  - name: windsurf
+    aliases: [codeium]
+    project:
+      instruction:
+        path: .windsurfrules
+      skills_dir: .windsurf/skills
+`)
+
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codeium"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --agents codeium failed (code=%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurfrules")); err != nil {
+		t.Fatalf("expected .windsurfrules to be created: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "skills", "alpha", "SKILL.md")); err != nil {
+		t.Fatalf("expected .windsurf/skills/alpha/SKILL.md to be created: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unsync", "--project", "--agents", "windsurf"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unsync --agents windsurf failed (code=%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurfrules")); !os.IsNotExist(err) {
+		t.Fatalf("expected .windsurfrules to be removed on unsync")
+	}
+
+	// Verify path traversal in targets.yaml causes sync to fail with an error.
+	writeCLIFile(t, filepath.Join(relicHome, "targets.yaml"), `targets:
+  - name: evil
+    project:
+      instruction:
+        path: ../escape.md
+`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected sync to reject targets.yaml with path traversal, stdout=%s", stdout.String())
+	}
+}

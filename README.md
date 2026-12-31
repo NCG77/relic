@@ -117,6 +117,28 @@ By default, `relic sync` writes a `.relic-managed` marker into every skill folde
 
 Relic wraps injected rules in `<!-- relic:start -->` / `<!-- relic:end -->` markers so existing instructions in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are preserved.
 
+#### Custom Declarative Targets (`$RELIC_HOME/targets.yaml`)
+
+You can register additional AI coding tools (or override built-in target paths) without modifying Relic by creating `$RELIC_HOME/targets.yaml` (default `~/.relic/targets.yaml`):
+
+```yaml
+targets:
+  - name: windsurf
+    aliases: [codeium]
+    default: true # optional (default: true); set false to require explicit --agents windsurf
+    project:
+      instruction:
+        path: .windsurfrules
+        format: markdown # "markdown" (default, marked block), "frontmatter", or "cursor-mdc"
+      skills_dir: .windsurf/skills
+    global:
+      instruction:
+        path: .codeium/windsurf/memories/global_rules.md
+      skills_dir: .codeium/windsurf/skills
+```
+
+All custom target paths are strictly validated as clean relative POSIX paths confined inside the project directory (`--project`) or home directory (`--global`) — absolute paths, `..` traversal, `~`, backslashes, `.git` paths, and symlinks on `targets.yaml` are rejected. See [docs/commands.md](./docs/commands.md#custom-declarative-targets-relic_hometargetsyaml) for full schema details.
+
 ### 4. Manage Your Coding Style (`STYLE.md`)
 
 Every change writes atomically to `STYLE.md` and creates a local `git commit` (when inside a Git repository):

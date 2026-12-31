@@ -155,6 +155,43 @@ relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 | `codex` | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
 | `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
+#### Custom Declarative Targets (`$RELIC_HOME/targets.yaml`)
+
+Add new AI coding tools or override built-in target paths by placing a `targets.yaml` file in `$RELIC_HOME` (default `~/.relic/targets.yaml`):
+
+```yaml
+targets:
+  - name: windsurf
+    aliases: [codeium]
+    default: true # optional (defaults to true); set false for opt-in via --agents
+    project:
+      instruction:
+        path: .windsurfrules
+        format: markdown # "markdown" (default), "frontmatter", or "cursor-mdc"
+      skills_dir: .windsurf/skills
+    global:
+      instruction:
+        path: .codeium/windsurf/memories/global_rules.md
+      skills_dir: .codeium/windsurf/skills
+
+  - name: custom-rules
+    default: false
+    project:
+      instruction:
+        path: .custom/rules/relic.mdc
+        format: frontmatter
+        frontmatter: |
+          description: Relic engineering rules
+          alwaysApply: true
+      skills_dir: .custom/skills
+```
+
+- **Formats:**
+  - `markdown` (default): Upserts a `<!-- relic:start --> ... <!-- relic:end -->` block while preserving surrounding user content on both `sync` and `unsync`.
+  - `frontmatter`: Writes a standalone file prefixed by the configured YAML `frontmatter` block and records its SHA-256 in `sync-state.json` so `unsync` removes it only if unmodified.
+  - `cursor-mdc`: Preset alias for `frontmatter` using Cursor's built-in `alwaysApply: true` header when `frontmatter` is omitted.
+- **Validation & Security:** `targets.yaml` must be a regular file (symlinks rejected, max `1 MiB`, unknown YAML fields rejected). Target names and aliases must match `^[a-z0-9][a-z0-9_-]{0,63}$` (excluding reserved `all`). Every `instruction.path` and `skills_dir` must be a clean relative POSIX path confined inside the project or home root — absolute paths, Windows drive letters, `~`, backslashes, `..` traversal, `.` root, and `.git` segments are rejected.
+
 ### `relic unsync`
 Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (only if its SHA-256 hash matches `file_hashes` in `sync-state.json`), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
 
