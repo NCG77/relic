@@ -420,6 +420,64 @@ func BenchmarkAppendStyleRule_Sequential50(b *testing.B) {
 	}
 }
 
+func TestContext_FileContent(t *testing.T) {
+	var nilCtx *Context
+	if _, _, err := nilCtx.FileContent("status"); err == nil {
+		t.Fatal("expected error for nil Context")
+	}
+
+	ctx := &Context{
+		Slug:      "demo",
+		Status:    "# Status\n\nActive work\n",
+		Plan:      "# Plan\n\nPhase 1\n",
+		Decisions: "# Decisions\n\n- Use Go\n",
+		Style:     "# Style\n\n- Keep diffs small.\n",
+	}
+
+	validCases := []struct {
+		input    string
+		wantFile string
+		wantBody string
+	}{
+		{input: "status", wantFile: FileStatus, wantBody: ctx.Status},
+		{input: "STATUS.md", wantFile: FileStatus, wantBody: ctx.Status},
+		{input: "  status  ", wantFile: FileStatus, wantBody: ctx.Status},
+		{input: "plan", wantFile: FilePlan, wantBody: ctx.Plan},
+		{input: "plan.md", wantFile: FilePlan, wantBody: ctx.Plan},
+		{input: "decision", wantFile: FileDecisions, wantBody: ctx.Decisions},
+		{input: "decisions", wantFile: FileDecisions, wantBody: ctx.Decisions},
+		{input: "DECISIONS.md", wantFile: FileDecisions, wantBody: ctx.Decisions},
+		{input: "style", wantFile: FileStyle, wantBody: ctx.Style},
+		{input: "STYLE.md", wantFile: FileStyle, wantBody: ctx.Style},
+	}
+
+	for _, tc := range validCases {
+		gotFile, gotBody, err := ctx.FileContent(tc.input)
+		if err != nil {
+			t.Errorf("FileContent(%q) unexpected error: %v", tc.input, err)
+			continue
+		}
+		if gotFile != tc.wantFile {
+			t.Errorf("FileContent(%q) filename = %q, want %q", tc.input, gotFile, tc.wantFile)
+		}
+		if gotBody != tc.wantBody {
+			t.Errorf("FileContent(%q) content = %q, want %q", tc.input, gotBody, tc.wantBody)
+		}
+	}
+
+	emptyCtx := &Context{Slug: "empty"}
+	if gotFile, gotBody, err := emptyCtx.FileContent("plan"); err != nil || gotFile != FilePlan || gotBody != "" {
+		t.Fatalf("emptyCtx.FileContent(plan) = (%q, %q, %v), want (%q, \"\", nil)", gotFile, gotBody, err, FilePlan)
+	}
+
+	invalidInputs := []string{"", "   ", "readme", "NOTES.md", "../STATUS.md"}
+	for _, input := range invalidInputs {
+		if _, _, err := ctx.FileContent(input); err == nil {
+			t.Errorf("FileContent(%q) expected error, got nil", input)
+		}
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmdArgs := append([]string{"-C", dir}, args...)
