@@ -59,11 +59,11 @@ func printProjectUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
 	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
 	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
-	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
-	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]`)
-	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...`)
+	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push] [--sync]`)
+	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] [--sync] "<text>"`)
+	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] [--sync] "<text>"`)
+	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] [--sync] ["<text>"]`)
+	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] [--sync] ...`)
 	fmt.Fprintln(w, "  relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]")
 }
 
@@ -299,7 +299,7 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var projectArg, dirArg string
-	var push bool
+	var push, doSync bool
 	hasWrite := false
 
 	for i := 0; i < len(args); i++ {
@@ -310,6 +310,8 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -411,13 +413,14 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): update status", fmt.Sprintf("Saved status to %s", savedPath), push, stdout, stderr)
+	handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 	return 0
 }
 
 func runProjectNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var projectArg, dirArg, agent string
-	var push bool
+	var push, doSync bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -428,6 +431,8 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -487,12 +492,13 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): note "+text, fmt.Sprintf("Added note to %s", savedPath), push, stdout, stderr)
+	handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 	return 0
 }
 
 func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, agent string
-	var push bool
+	var push, doSync bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -503,6 +509,8 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -541,7 +549,7 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -557,12 +565,13 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): decision "+text, fmt.Sprintf("Recorded decision in %s", savedPath), push, stdout, stderr)
+	handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 	return 0
 }
 
 func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, fileArg string
-	var appendMode, push bool
+	var appendMode, push, doSync bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -575,6 +584,8 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 			appendMode = true
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -608,7 +619,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -651,6 +662,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		msg = "project(" + slug + "): append plan"
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, msg, fmt.Sprintf("%s %s", verb, savedPath), push, stdout, stderr)
+	handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 	return 0
 }
 
@@ -664,7 +676,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 
 	var projectArg, dirArg string
 	section := "General"
-	var push bool
+	var push, doSync bool
 	var positional []string
 
 	for i := 0; i < len(rest); i++ {
@@ -675,6 +687,8 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(rest, i, "--project")
 			if err != nil {
@@ -708,7 +722,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -736,7 +750,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 	case "add", "learn":
 		rule := strings.TrimSpace(strings.Join(positional, " "))
 		if rule == "" {
-			fmt.Fprintln(stderr, `Usage: relic project style add [--project <name>] [--section <name>] "<rule>"`)
+			fmt.Fprintln(stderr, `Usage: relic project style add [--project <name>] [--section <name>] [--sync] "<rule>"`)
 			return 2
 		}
 		_, added, addErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
@@ -752,10 +766,11 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			printBudgetWarnings(stderr, string(updated))
 		}
+		handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 		return 0
 	case "replace":
 		if len(positional) != 2 {
-			fmt.Fprintln(stderr, `Usage: relic project style replace [--project <name>] [--section <name>] "<old-match>" "<new-rule>"`)
+			fmt.Fprintln(stderr, `Usage: relic project style replace [--project <name>] [--section <name>] [--sync] "<old-match>" "<new-rule>"`)
 			return 2
 		}
 		sectionArg := section
@@ -771,11 +786,12 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			printBudgetWarnings(stderr, string(updated))
 		}
+		handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 		return 0
 	case "forget", "remove":
 		query := strings.TrimSpace(strings.Join(positional, " "))
 		if query == "" {
-			fmt.Fprintln(stderr, `Usage: relic project style forget [--project <name>] "<rule-or-match>"`)
+			fmt.Fprintln(stderr, `Usage: relic project style forget [--project <name>] [--sync] "<rule-or-match>"`)
 			return 2
 		}
 		removed, rmErr := style.ForgetRule(stylePath, query)
@@ -784,6 +800,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): remove style "+removed, fmt.Sprintf("Removed rule %q from %s", removed, stylePath), push, stdout, stderr)
+		handlePostEditSync(brain.Dir, dir, doSync, stdout, stderr)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "error: unknown style subcommand %q (expected list, add, replace, or forget)\n", sub)

@@ -276,3 +276,55 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		t.Fatal("expected error on corrupt sync-state.json")
 	}
 }
+
+func TestSyncRecord_PreferencesRoundTripAndLegacyCompat(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	// Legacy sync-state.json without the new preference fields loads cleanly.
+	legacyJSON := `{
+  "targets": {
+    "project:/legacy": {
+      "instruction_files": ["/legacy/CLAUDE.md"],
+      "skill_dirs": ["/legacy/.claude/skills/alpha"],
+      "file_hashes": {"/legacy/CLAUDE.md": "deadbeef"},
+      "excluded": true
+    }
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(relicHome, "sync-state.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyState, err := LoadSyncState()
+	if err != nil {
+		t.Fatalf("LoadSyncState() legacy error: %v", err)
+	}
+	legacyRec := legacyState.Targets["project:/legacy"]
+	if !legacyRec.Excluded || len(legacyRec.Agents) != 0 || legacyRec.Profile != "" || legacyRec.ProjectName != "" || legacyRec.NoProjectMemory || legacyRec.AllowScripts {
+		t.Fatalf("unexpected legacy SyncRecord: %+v", legacyRec)
+	}
+
+	// Extended SyncRecord round-trips all preference fields cleanly.
+	legacyState.Targets["project:/modern"] = SyncRecord{
+		InstructionFiles: []string{"/modern/CLAUDE.md"},
+		Excluded:         true,
+		Agents:           []string{"claude", "cursor"},
+		Profile:          "go",
+		ProjectName:      "my-api",
+		NoProjectMemory:  true,
+		AllowScripts:     true,
+	}
+	if err := SaveSyncState(legacyState); err != nil {
+		t.Fatalf("SaveSyncState() error: %v", err)
+	}
+	reloaded, err := LoadSyncState()
+	if err != nil {
+		t.Fatalf("LoadSyncState() reloaded error: %v", err)
+	}
+	got := reloaded.Targets["project:/modern"]
+	if !got.Excluded || len(got.Agents) != 2 || got.Agents[0] != "claude" || got.Agents[1] != "cursor" ||
+		got.Profile != "go" || got.ProjectName != "my-api" || !got.NoProjectMemory || !got.AllowScripts {
+		t.Fatalf("reloaded SyncRecord mismatch: %+v", got)
+	}
+}

@@ -41,12 +41,18 @@ type Config struct {
 	Brains      map[string]BrainEntry `json:"brains"`
 }
 
-// SyncRecord tracks Relic-managed files and skills written to a target directory.
+// SyncRecord tracks Relic-managed files and skills written to a target directory,
+// along with persisted per-target sync preferences.
 type SyncRecord struct {
 	InstructionFiles []string          `json:"instruction_files,omitempty"`
 	SkillDirs        []string          `json:"skill_dirs,omitempty"`
 	FileHashes       map[string]string `json:"file_hashes,omitempty"`
 	Excluded         bool              `json:"excluded,omitempty"`
+	Agents           []string          `json:"agents,omitempty"`
+	Profile          string            `json:"profile,omitempty"`
+	ProjectName      string            `json:"project_name,omitempty"`
+	NoProjectMemory  bool              `json:"no_project_memory,omitempty"`
+	AllowScripts     bool              `json:"allow_scripts,omitempty"`
 }
 
 // SyncState maps target directory keys to their SyncRecord.

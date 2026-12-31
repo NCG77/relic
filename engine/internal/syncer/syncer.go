@@ -103,9 +103,19 @@ type Options struct {
 	ProjectName     string
 	NoProjectMemory bool
 	Exclude         bool
+	NoExclude       bool
 	Force           bool
 	AllowScripts    bool
 	DryRun          bool
+
+	// Explicit flag presence markers allow callers (such as CLI flag parsers)
+	// to override persisted SyncRecord preferences even with zero values.
+	AgentsSet          bool
+	ProfileSet         bool
+	ProjectNameSet     bool
+	NoProjectMemorySet bool
+	ExcludeSet         bool
+	AllowScriptsSet    bool
 }
 
 // Result summarizes all instruction files, skill directories, and skipped entries from Sync.
@@ -117,6 +127,7 @@ type Result struct {
 	SkillsSynced     int
 	ExcludeFile      string
 	ExcludeEntries   []string
+	ExcludeCleaned   bool
 	DryRun           bool
 }
 
@@ -167,52 +178,80 @@ type instructionTarget struct {
 	format string
 }
 
-func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []instructionTarget, skillRoots []string, err error) {
+// ProjectStateKey returns the sync-state.json target key for a project directory.
+// When targetDir is empty, the current working directory is used.
+func ProjectStateKey(targetDir string) (string, error) {
+	dir := strings.TrimSpace(targetDir)
+	if dir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("get working directory: %w", err)
+		}
+		dir = cwd
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve target directory: %w", err)
+	}
+	return "project:" + filepath.Clean(abs), nil
+}
+
+func resolveScopeAndTarget(opts Options) (scope Scope, targetBase, stateKey string, err error) {
 	scope = opts.Scope
 	if scope == "" {
 		scope = ScopeProject
 	}
 	if scope != ScopeProject && scope != ScopeGlobal {
-		return "", "", nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
+		return "", "", "", fmt.Errorf("unsupported sync scope %q", scope)
 	}
 
-	agents := opts.Agents
-	if len(agents) == 0 {
-		agents = DefaultAgents
-	}
-
-	targetDir := opts.TargetDir
 	if scope == ScopeProject {
+		targetDir := opts.TargetDir
 		if strings.TrimSpace(targetDir) == "" {
 			cwd, wdErr := os.Getwd()
 			if wdErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get working directory: %w", wdErr)
+				return "", "", "", fmt.Errorf("get working directory: %w", wdErr)
 			}
 			targetDir = cwd
 		}
 		abs, absErr := filepath.Abs(targetDir)
 		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
+			return "", "", "", fmt.Errorf("resolve target directory: %w", absErr)
 		}
-		targetDir = filepath.Clean(abs)
-		stateKey = "project:" + targetDir
+		targetBase = filepath.Clean(abs)
+		stateKey = "project:" + targetBase
+		return scope, targetBase, stateKey, nil
 	}
 
 	homeDir := opts.HomeDir
-	if scope == ScopeGlobal {
-		if strings.TrimSpace(homeDir) == "" {
-			h, hErr := os.UserHomeDir()
-			if hErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get home directory: %w", hErr)
-			}
-			homeDir = h
+	if strings.TrimSpace(homeDir) == "" {
+		h, hErr := os.UserHomeDir()
+		if hErr != nil {
+			return "", "", "", fmt.Errorf("get home directory: %w", hErr)
 		}
-		abs, absErr := filepath.Abs(homeDir)
-		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
-		}
-		homeDir = filepath.Clean(abs)
-		stateKey = "global:" + homeDir
+		homeDir = h
+	}
+	abs, absErr := filepath.Abs(homeDir)
+	if absErr != nil {
+		return "", "", "", fmt.Errorf("resolve home directory: %w", absErr)
+	}
+	targetBase = filepath.Clean(abs)
+	stateKey = "global:" + targetBase
+	return scope, targetBase, stateKey, nil
+}
+
+func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []instructionTarget, skillRoots []string, err error) {
+	scope, targetBase, stateKey, err := resolveScopeAndTarget(opts)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	instrTargets, skillRoots = resolveTargetsForBase(scope, targetBase, opts.Agents, skipPath)
+	return scope, stateKey, instrTargets, skillRoots, nil
+}
+
+func resolveTargetsForBase(scope Scope, targetBase string, agents []Agent, skipPath string) (instrTargets []instructionTarget, skillRoots []string) {
+	if len(agents) == 0 {
+		agents = DefaultAgents
 	}
 
 	seenInstr := make(map[string]bool)
@@ -241,33 +280,98 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		case ScopeProject:
 			switch agent {
 			case AgentCodex, AgentAntigravity:
-				addInstr(filepath.Join(targetDir, "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".agents", "skills"))
+				addInstr(filepath.Join(targetBase, "AGENTS.md"), "markdown")
+				addSkillRoot(filepath.Join(targetBase, ".agents", "skills"))
 			case AgentClaude:
-				addInstr(filepath.Join(targetDir, "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".claude", "skills"))
+				addInstr(filepath.Join(targetBase, "CLAUDE.md"), "markdown")
+				addSkillRoot(filepath.Join(targetBase, ".claude", "skills"))
 			case AgentCursor:
-				addInstr(filepath.Join(targetDir, ".cursor", "rules", "relic.mdc"), "cursor-mdc")
-				addSkillRoot(filepath.Join(targetDir, ".cursor", "skills"))
+				addInstr(filepath.Join(targetBase, ".cursor", "rules", "relic.mdc"), "cursor-mdc")
+				addSkillRoot(filepath.Join(targetBase, ".cursor", "skills"))
 			}
 		case ScopeGlobal:
 			switch agent {
 			case AgentCodex:
-				addInstr(filepath.Join(homeDir, ".codex", "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".agents", "skills"))
+				addInstr(filepath.Join(targetBase, ".codex", "AGENTS.md"), "markdown")
+				addSkillRoot(filepath.Join(targetBase, ".agents", "skills"))
 			case AgentClaude:
-				addInstr(filepath.Join(homeDir, ".claude", "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".claude", "skills"))
+				addInstr(filepath.Join(targetBase, ".claude", "CLAUDE.md"), "markdown")
+				addSkillRoot(filepath.Join(targetBase, ".claude", "skills"))
 			case AgentCursor:
-				addSkillRoot(filepath.Join(homeDir, ".cursor", "skills"))
+				addSkillRoot(filepath.Join(targetBase, ".cursor", "skills"))
 			case AgentAntigravity:
-				addInstr(filepath.Join(homeDir, ".gemini", "GEMINI.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".gemini", "config", "skills"))
+				addInstr(filepath.Join(targetBase, ".gemini", "GEMINI.md"), "markdown")
+				addSkillRoot(filepath.Join(targetBase, ".gemini", "config", "skills"))
 			}
 		}
 	}
 
-	return scope, stateKey, instrTargets, skillRoots, nil
+	return instrTargets, skillRoots
+}
+
+func mergeOptionsWithRecord(opts Options, prev config.SyncRecord, hasPrev bool) (Options, error) {
+	effective := opts
+
+	if opts.AgentsSet || len(opts.Agents) > 0 {
+		if len(opts.Agents) > 0 {
+			effective.Agents = slices.Clone(opts.Agents)
+		} else {
+			effective.Agents = slices.Clone(DefaultAgents)
+		}
+	} else if hasPrev && len(prev.Agents) > 0 {
+		parsed, err := ParseAgents(strings.Join(prev.Agents, ","))
+		if err != nil {
+			return Options{}, fmt.Errorf("invalid saved agents in sync state: %w", err)
+		}
+		effective.Agents = parsed
+	} else {
+		effective.Agents = slices.Clone(DefaultAgents)
+	}
+
+	if opts.ProfileSet || strings.TrimSpace(opts.Profile) != "" {
+		effective.Profile = strings.TrimSpace(opts.Profile)
+	} else if hasPrev {
+		effective.Profile = strings.TrimSpace(prev.Profile)
+	}
+
+	if opts.ProjectNameSet || strings.TrimSpace(opts.ProjectName) != "" {
+		effective.ProjectName = strings.TrimSpace(opts.ProjectName)
+	} else if hasPrev {
+		effective.ProjectName = strings.TrimSpace(prev.ProjectName)
+	}
+
+	if opts.NoProjectMemorySet || opts.NoProjectMemory {
+		effective.NoProjectMemory = opts.NoProjectMemory
+	} else if hasPrev {
+		effective.NoProjectMemory = prev.NoProjectMemory
+	}
+
+	if opts.AllowScriptsSet || opts.AllowScripts {
+		effective.AllowScripts = opts.AllowScripts
+	} else if hasPrev {
+		effective.AllowScripts = prev.AllowScripts
+	}
+
+	if opts.NoExclude {
+		effective.Exclude = false
+	} else if opts.ExcludeSet || opts.Exclude {
+		effective.Exclude = opts.Exclude
+	} else if hasPrev {
+		effective.Exclude = prev.Excluded
+	}
+
+	return effective, nil
+}
+
+func agentStrings(agents []Agent) []string {
+	if len(agents) == 0 {
+		return nil
+	}
+	out := make([]string, len(agents))
+	for i, a := range agents {
+		out[i] = string(a)
+	}
+	return out
 }
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
@@ -278,26 +382,36 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
 	}
+	if opts.Exclude && opts.NoExclude {
+		return nil, fmt.Errorf("cannot specify both --exclude and --no-exclude")
+	}
 
-	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
+	scope, targetBase, stateKey, err := resolveScopeAndTarget(opts)
 	if err != nil {
 		return nil, err
 	}
 
-	skills := selectSkills(brain.Skills, opts.Profile)
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev, hasPrev := syncState.Targets[stateKey]
+
+	effective, err := mergeOptionsWithRecord(opts, prev, hasPrev)
+	if err != nil {
+		return nil, err
+	}
+
+	instrTargets, skillRoots := resolveTargetsForBase(scope, targetBase, effective.Agents, brain.AgentsPath)
+
+	skills := selectSkills(brain.Skills, effective.Profile)
 	combined := brain.CombinedInstructions()
 	if scope == ScopeProject {
-		projectDir := opts.TargetDir
-		if strings.TrimSpace(projectDir) == "" {
-			if cwd, wdErr := os.Getwd(); wdErr == nil {
-				projectDir = cwd
-			}
-		}
-		if strings.TrimSpace(projectDir) != "" {
-			if !opts.NoProjectMemory {
-				slug, slugErr := project.ResolveSlug(opts.ProjectName, projectDir)
+		if strings.TrimSpace(targetBase) != "" {
+			if !effective.NoProjectMemory {
+				slug, slugErr := project.ResolveSlug(effective.ProjectName, targetBase)
 				if slugErr != nil {
-					if strings.TrimSpace(opts.ProjectName) != "" {
+					if strings.TrimSpace(effective.ProjectName) != "" {
 						return nil, slugErr
 					}
 				} else {
@@ -316,7 +430,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				}
 			}
 
-			memText, hasMem, memErr := memory.Read(projectDir)
+			memText, hasMem, memErr := memory.Read(targetBase)
 			if memErr != nil {
 				return nil, memErr
 			}
@@ -369,7 +483,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				continue
 			}
 
-			canReplace, skipReason, checkErr := checkDestinationOwnership(dstDir, opts.Force)
+			canReplace, skipReason, checkErr := checkDestinationOwnership(dstDir, effective.Force)
 			if checkErr != nil {
 				return nil, fmt.Errorf("inspect skill target %q: %w", dstDir, checkErr)
 			}
@@ -381,9 +495,9 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 			var skipped []string
 			var syncErr error
 			if opts.DryRun {
-				skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
+				skipped, syncErr = inspectSkillDir(srcDir, s.Name, effective.AllowScripts)
 			} else {
-				skipped, syncErr = syncSkillDir(srcDir, dstDir, opts.AllowScripts)
+				skipped, syncErr = syncSkillDir(srcDir, dstDir, effective.AllowScripts)
 			}
 			if syncErr != nil {
 				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, syncErr)
@@ -401,28 +515,32 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	sort.Strings(res.SkippedSkills)
 	sort.Strings(res.SkippedScripts)
 
+	mergedInstr := dedupeStrings(append(slices.Clone(prev.InstructionFiles), res.InstructionFiles...))
+	mergedSkills := dedupeStrings(append(slices.Clone(prev.SkillDirs), res.SkillDirs...))
+
 	if opts.DryRun {
-		if opts.Exclude && scope == ScopeProject {
-			targetDir := strings.TrimPrefix(stateKey, "project:")
-			if gitops.IsGitRepo(targetDir) {
-				excludeFile, patterns, exErr := computeGitExclude(targetDir, res.InstructionFiles, res.SkillDirs)
+		if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
+			if effective.Exclude {
+				excludeFile, patterns, exErr := computeGitExclude(targetBase, mergedInstr, mergedSkills)
 				if exErr != nil {
 					return nil, exErr
 				}
 				res.ExcludeFile = excludeFile
 				res.ExcludeEntries = patterns
+			} else if opts.NoExclude {
+				excludeFile, cleaned, exErr := removeGitExclude(targetBase, true)
+				if exErr != nil {
+					return nil, exErr
+				}
+				if cleaned {
+					res.ExcludeFile = excludeFile
+					res.ExcludeCleaned = true
+				}
 			}
 		}
 		return res, nil
 	}
 
-	syncState, stateErr := config.LoadSyncState()
-	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
-	}
-	prev := syncState.Targets[stateKey]
-	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
-	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
 	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
 	for k, v := range prev.FileHashes {
 		mergedHashes[k] = v
@@ -434,21 +552,34 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		InstructionFiles: mergedInstr,
 		SkillDirs:        mergedSkills,
 		FileHashes:       mergedHashes,
-		Excluded:         prev.Excluded || opts.Exclude,
+		Excluded:         effective.Exclude,
+		Agents:           agentStrings(effective.Agents),
+		Profile:          effective.Profile,
+		ProjectName:      effective.ProjectName,
+		NoProjectMemory:  effective.NoProjectMemory,
+		AllowScripts:     effective.AllowScripts,
 	}
 	if err := config.SaveSyncState(syncState); err != nil {
 		return nil, fmt.Errorf("save sync state: %w", err)
 	}
 
-	if opts.Exclude && scope == ScopeProject {
-		targetDir := strings.TrimPrefix(stateKey, "project:")
-		if gitops.IsGitRepo(targetDir) {
-			excludeFile, patterns, exErr := applyGitExclude(targetDir, mergedInstr, mergedSkills)
+	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
+		if effective.Exclude {
+			excludeFile, patterns, exErr := applyGitExclude(targetBase, mergedInstr, mergedSkills)
 			if exErr != nil {
 				return nil, exErr
 			}
 			res.ExcludeFile = excludeFile
 			res.ExcludeEntries = patterns
+		} else if opts.NoExclude {
+			excludeFile, cleaned, exErr := removeGitExclude(targetBase, false)
+			if exErr != nil {
+				return nil, exErr
+			}
+			if cleaned {
+				res.ExcludeFile = excludeFile
+				res.ExcludeCleaned = true
+			}
 		}
 	}
 
@@ -549,25 +680,11 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
-		excludePath, exErr := gitops.ExcludeFile(targetBase)
+		_, cleaned, exErr := removeGitExclude(targetBase, opts.DryRun)
 		if exErr != nil {
 			return nil, exErr
 		}
-		data, readErr := os.ReadFile(excludePath)
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
-		}
-		if readErr == nil {
-			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
-			if changed {
-				if !opts.DryRun {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
-						return nil, fmt.Errorf("write %q: %w", excludePath, err)
-					}
-				}
-				res.ExcludeCleaned = true
-			}
-		}
+		res.ExcludeCleaned = cleaned
 	}
 
 	if !opts.DryRun {
@@ -714,6 +831,33 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 		return "", nil, fmt.Errorf("write %q: %w", excludeFile, err)
 	}
 	return excludeFile, patterns, nil
+}
+
+func removeGitExclude(targetDir string, dryRun bool) (string, bool, error) {
+	excludePath, err := gitops.ExcludeFile(targetDir)
+	if err != nil {
+		return "", false, err
+	}
+	data, readErr := os.ReadFile(excludePath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return excludePath, false, nil
+		}
+		return "", false, fmt.Errorf("read %q: %w", excludePath, readErr)
+	}
+	cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
+	if !changed {
+		return excludePath, false, nil
+	}
+	if !dryRun {
+		if info, statErr := os.Lstat(excludePath); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("refusing to write through symlink %q", excludePath)
+		}
+		if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
+			return "", false, fmt.Errorf("write %q: %w", excludePath, err)
+		}
+	}
+	return excludePath, true, nil
 }
 
 func validateSkillNameForPath(name string) error {

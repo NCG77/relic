@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -702,5 +703,210 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSync_PersistsPreferencesOverridesNoExcludeDryRunAndLegacy(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":                              "# Brain Rules\n",
+		"skills/go-skill/SKILL.md":               "---\nname: go-skill\ndescription: Go skill.\nprofiles: [go]\n---\n\n# Go\n",
+		"skills/go-skill/scripts/check.sh":       "#!/bin/sh\necho ok\n",
+		"skills/py-skill/SKILL.md":               "---\nname: py-skill\ndescription: Python skill.\nprofiles: [python]\n---\n\n# Py\n",
+		"projects/custom-proj/STATUS.md":         "# Project Status: custom-proj\n\nShip v1.\n",
+	})
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	// 1. Initial sync with explicit stealth + claude + go + project-name + allow-scripts.
+	res1, err := Sync(brain, Options{
+		Scope:           ScopeProject,
+		TargetDir:       projectDir,
+		Agents:          []Agent{AgentClaude},
+		AgentsSet:       true,
+		Profile:         "go",
+		ProfileSet:      true,
+		ProjectName:     "custom-proj",
+		ProjectNameSet:  true,
+		Exclude:         true,
+		ExcludeSet:      true,
+		AllowScripts:    true,
+		AllowScriptsSet: true,
+	})
+	if err != nil {
+		t.Fatalf("initial Sync() error: %v", err)
+	}
+	if len(res1.InstructionFiles) != 1 || filepath.Base(res1.InstructionFiles[0]) != "CLAUDE.md" {
+		t.Fatalf("expected only CLAUDE.md, got: %v", res1.InstructionFiles)
+	}
+	if res1.SkillsSynced != 1 || len(res1.SkippedScripts) != 0 {
+		t.Fatalf("expected 1 go skill with scripts allowed, got: %+v", res1)
+	}
+	if res1.ExcludeFile == "" || len(res1.ExcludeEntries) == 0 {
+		t.Fatalf("expected .git/info/exclude entries, got: %+v", res1)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("AGENTS.md must not be created when only claude is selected")
+	}
+
+	// 2. Dry-run with no flags previews merged preferences and exclude entries without mutating state.
+	dryRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run Sync() error: %v", err)
+	}
+	if len(dryRes.InstructionFiles) != 1 || filepath.Base(dryRes.InstructionFiles[0]) != "CLAUDE.md" {
+		t.Fatalf("dry-run expected only CLAUDE.md, got: %v", dryRes.InstructionFiles)
+	}
+	if dryRes.SkillsSynced != 1 || len(dryRes.SkippedScripts) != 0 || len(dryRes.ExcludeEntries) == 0 {
+		t.Fatalf("dry-run did not preserve merged preferences: %+v", dryRes)
+	}
+
+	// 3. Re-sync with no flags preserves Excluded, Agents, Profile, ProjectName, AllowScripts.
+	res2, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+	})
+	if err != nil {
+		t.Fatalf("re-Sync() error: %v", err)
+	}
+	if len(res2.InstructionFiles) != 1 || filepath.Base(res2.InstructionFiles[0]) != "CLAUDE.md" {
+		t.Fatalf("re-sync wrote unexpected instruction files: %v", res2.InstructionFiles)
+	}
+	if res2.SkillsSynced != 1 || len(res2.SkippedScripts) != 0 || len(res2.ExcludeEntries) == 0 {
+		t.Fatalf("re-sync dropped persisted preferences: %+v", res2)
+	}
+	claudeMD, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil || !strings.Contains(string(claudeMD), "Ship v1.") {
+		t.Fatalf("expected persisted ProjectName custom-proj in CLAUDE.md: err=%v content=%s", err, string(claudeMD))
+	}
+	for _, unexpected := range []string{"AGENTS.md", ".cursor"} {
+		if _, err := os.Stat(filepath.Join(projectDir, unexpected)); !os.IsNotExist(err) {
+			t.Fatalf("re-sync leaked untracked path %q", unexpected)
+		}
+	}
+
+	// 4. Explicit override: add cursor and turn on NoProjectMemory; verify persisted record updates.
+	res3, err := Sync(brain, Options{
+		Scope:              ScopeProject,
+		TargetDir:          projectDir,
+		Agents:             []Agent{AgentClaude, AgentCursor},
+		AgentsSet:          true,
+		NoProjectMemory:    true,
+		NoProjectMemorySet: true,
+	})
+	if err != nil {
+		t.Fatalf("override Sync() error: %v", err)
+	}
+	if len(res3.InstructionFiles) != 2 {
+		t.Fatalf("expected claude + cursor instruction files, got: %v", res3.InstructionFiles)
+	}
+	claudeAfterNoMem, _ := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if strings.Contains(string(claudeAfterNoMem), "Ship v1.") {
+		t.Fatalf("expected NoProjectMemory to omit project status:\n%s", string(claudeAfterNoMem))
+	}
+	// Cursor file should also be excluded because Excluded was inherited.
+	excludeBytes, err := os.ReadFile(res3.ExcludeFile)
+	if err != nil || !strings.Contains(string(excludeBytes), ".cursor/rules/relic.mdc") {
+		t.Fatalf("expected .cursor/rules/relic.mdc in .git/info/exclude:\n%s", string(excludeBytes))
+	}
+
+	// 5. Dry-run --no-exclude reports ExcludeCleaned without modifying .git/info/exclude or sync-state.json.
+	dryNoEx, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		NoExclude: true,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run NoExclude error: %v", err)
+	}
+	if !dryNoEx.ExcludeCleaned {
+		t.Fatalf("expected dry-run NoExclude to report ExcludeCleaned=true: %+v", dryNoEx)
+	}
+	excludeStillThere, _ := os.ReadFile(res3.ExcludeFile)
+	if !strings.Contains(string(excludeStillThere), excludeStartMarker) {
+		t.Fatal("dry-run NoExclude must not modify .git/info/exclude")
+	}
+
+	// 6. Real --no-exclude disables Excluded in sync-state.json and removes Relic exclude block.
+	noExRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		NoExclude: true,
+	})
+	if err != nil {
+		t.Fatalf("NoExclude Sync() error: %v", err)
+	}
+	if !noExRes.ExcludeCleaned {
+		t.Fatalf("expected ExcludeCleaned=true, got: %+v", noExRes)
+	}
+	excludeAfter, _ := os.ReadFile(res3.ExcludeFile)
+	if strings.Contains(string(excludeAfter), excludeStartMarker) {
+		t.Fatalf("expected Relic exclude block removed:\n%s", string(excludeAfter))
+	}
+	st, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ProjectStateKey(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Targets[key].Excluded {
+		t.Fatalf("expected Excluded=false in sync-state.json, got: %+v", st.Targets[key])
+	}
+
+	// Conflicting Exclude + NoExclude must error.
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Exclude: true, NoExclude: true}); err == nil {
+		t.Fatal("expected error when both Exclude and NoExclude are true")
+	}
+
+	// 7. Unsync clears the target SyncRecord so a subsequent Sync starts clean with DefaultAgents.
+	if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+		t.Fatalf("Unsync() error: %v", err)
+	}
+	stAfterUnsync, _ := config.LoadSyncState()
+	if _, exists := stAfterUnsync.Targets[key]; exists {
+		t.Fatal("expected Unsync to delete target SyncRecord")
+	}
+
+	// 8. Legacy sync-state.json without Agents/Profile falls back to DefaultAgents while preserving Excluded.
+	legacyDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", legacyDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init legacy failed: %v\n%s", err, string(out))
+	}
+	legacyKey, err := ProjectStateKey(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyState := &config.SyncState{
+		Targets: map[string]config.SyncRecord{
+			legacyKey: {
+				InstructionFiles: []string{filepath.Join(legacyDir, "CLAUDE.md")},
+				Excluded:         true,
+			},
+		},
+	}
+	if err := config.SaveSyncState(legacyState); err != nil {
+		t.Fatal(err)
+	}
+	legacyRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: legacyDir})
+	if err != nil {
+		t.Fatalf("legacy Sync() error: %v", err)
+	}
+	if len(legacyRes.InstructionFiles) != 3 {
+		t.Fatalf("expected legacy fallback to DefaultAgents (3 instruction files), got: %v", legacyRes.InstructionFiles)
+	}
+	if len(legacyRes.ExcludeEntries) == 0 {
+		t.Fatalf("expected legacy Excluded=true to update .git/info/exclude, got: %+v", legacyRes)
 	}
 }

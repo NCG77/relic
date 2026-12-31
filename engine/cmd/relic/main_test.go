@@ -1071,3 +1071,273 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_PersistSyncPreferencesHandoffAndPostEditSync(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	// Create a bare remote + local brain repo so pull --sync can also be tested end-to-end.
+	remoteDir := filepath.Join(t.TempDir(), "brain-remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+	seedDir := filepath.Join(t.TempDir(), "seed-brain")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+
+	writeCLIFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Brain Rules\n")
+	writeCLIFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n## General\n\n- Initial rule.\n")
+	writeCLIFile(t, filepath.Join(seedDir, "skills", "go-tools", "SKILL.md"), "---\nname: go-tools\ndescription: Go skill.\nprofiles: [go]\n---\n\n# Go Tools\n")
+	writeCLIFile(t, filepath.Join(seedDir, "skills", "py-tools", "SKILL.md"), "---\nname: py-tools\ndescription: Py skill.\nprofiles: [python]\n---\n\n# Py Tools\n")
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "initial brain")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	brainDir := filepath.Join(t.TempDir(), "local-brain")
+	runTestGit(t, "", "clone", remoteDir, brainDir)
+	runTestGit(t, brainDir, "config", "user.email", "test@example.com")
+	runTestGit(t, brainDir, "config", "user.name", "Test User")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// Unsynced directory: learn --sync must print hint and NOT write agent files.
+	unsyncedDir := filepath.Join(t.TempDir(), "unsynced-app")
+	if err := os.MkdirAll(unsyncedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(unsyncedDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Rule in unsynced dir", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn --sync in unsynced dir failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "run `relic sync` first") {
+		t.Fatalf("expected hint to run relic sync first, got:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(unsyncedDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("learn --sync must not create CLAUDE.md in an unsynced directory")
+	}
+
+	// Stealth project repository synced with --project --exclude --agents claude --profile go.
+	projectDir := filepath.Join(t.TempDir(), "stealth-app")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projectDir, "init")
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--exclude", "--agents", "claude", "--profile", "go"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial sync failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Excluded ") {
+		t.Fatalf("expected exclude output, got:\n%s", stdout.String())
+	}
+
+	assertOnlyClaude := func(context string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); err != nil {
+			t.Fatalf("%s: expected CLAUDE.md: %v", context, err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "go-tools", "SKILL.md")); err != nil {
+			t.Fatalf("%s: expected go-tools skill: %v", context, err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "py-tools")); !os.IsNotExist(err) {
+			t.Fatalf("%s: py-tools must not be synced under go profile", context)
+		}
+		for _, leaked := range []string{"AGENTS.md", ".agents", ".cursor"} {
+			if _, err := os.Stat(filepath.Join(projectDir, leaked)); !os.IsNotExist(err) {
+				t.Fatalf("%s: leaked untracked path %q", context, leaked)
+			}
+		}
+		exData, err := os.ReadFile(filepath.Join(projectDir, ".git", "info", "exclude"))
+		if err != nil || !strings.Contains(string(exData), "CLAUDE.md") {
+			t.Fatalf("%s: expected CLAUDE.md in .git/info/exclude, err=%v data=%q", context, err, string(exData))
+		}
+	}
+
+	// Re-running bare `relic sync` preserves claude, go profile, and .git/info/exclude.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("bare re-sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("bare re-sync")
+
+	// `relic handoff save --goal "Continue work" --sync` updates only CLAUDE.md and preserves stealth.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--goal", "Continue work", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save --sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("handoff save --sync")
+	claudeBytes, _ := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Continue work") {
+		t.Fatalf("expected handoff goal in CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	// `relic learn` without --sync prints one-line staleness reminder.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Prefer table-driven tests."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn without --sync failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "may be stale") {
+		t.Fatalf("expected staleness reminder after learn, got:\n%s", stdout.String())
+	}
+
+	// `relic learn --sync` updates CLAUDE.md using saved preferences.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Use Go 1.24", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn --sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("learn --sync")
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Use Go 1.24") {
+		t.Fatalf("expected learned rule in CLAUDE.md after learn --sync:\n%s", string(claudeBytes))
+	}
+
+	// `relic replace --sync` and `relic forget --sync` update CLAUDE.md cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replace", "Use Go 1.24", "Use Go 1.25", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("replace --sync failed: %s", stderr.String())
+	}
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Use Go 1.25") {
+		t.Fatalf("expected replaced rule in CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"forget", "Use Go 1.25", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("forget --sync failed: %s", stderr.String())
+	}
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if strings.Contains(string(claudeBytes), "Use Go 1.25") {
+		t.Fatalf("expected forgotten rule removed from CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	// `relic project status --done "Tests pass" --sync` and staleness reminder without --sync.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--done", "Tests pass", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status --sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("project status --sync")
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Tests pass") {
+		t.Fatalf("expected project status in CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "decide", "Use SQLite for local cache"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project decide without --sync failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "may be stale") {
+		t.Fatalf("expected staleness reminder after project decide, got:\n%s", stdout.String())
+	}
+
+	// `relic project note/plan/style --sync` also re-sync cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "note", "Verify rollout metrics", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project note --sync failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "Phase 1: ship API", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project plan --sync failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "add", "Keep handlers thin.", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style add --sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("project writes --sync")
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Keep handlers thin.") || !strings.Contains(string(claudeBytes), "Phase 1: ship API") {
+		t.Fatalf("expected project plan and style in CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	// Read-only `relic project status` must NOT print a staleness reminder.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status read failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "may be stale") {
+		t.Fatalf("read-only project status must not print staleness reminder:\n%s", stdout.String())
+	}
+
+	// `relic pull --sync` pulls remote change and re-syncs only Claude.
+	runTestGit(t, brainDir, "push")
+	runTestGit(t, seedDir, "pull", "--ff-only")
+	writeCLIFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Brain Rules\n\nRemote pulled rule.\n")
+	runTestGit(t, seedDir, "add", "AGENTS.md")
+	runTestGit(t, seedDir, "commit", "-m", "remote update")
+	runTestGit(t, seedDir, "push")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"pull", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pull --sync failed: %s", stderr.String())
+	}
+	assertOnlyClaude("pull --sync")
+	claudeBytes, _ = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if !strings.Contains(string(claudeBytes), "Remote pulled rule.") {
+		t.Fatalf("expected pulled rule in CLAUDE.md:\n%s", string(claudeBytes))
+	}
+
+	// `relic sync --no-exclude` turns off Excluded in sync-state.json and removes Relic exclude block.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--no-exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --no-exclude failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Removed Relic entries") {
+		t.Fatalf("expected exclude removal confirmation, got:\n%s", stdout.String())
+	}
+	exData, _ := os.ReadFile(filepath.Join(projectDir, ".git", "info", "exclude"))
+	if strings.Contains(string(exData), "# relic:start") {
+		t.Fatalf("expected Relic exclude block removed:\n%s", string(exData))
+	}
+
+	// Fresh never-synced repo: `relic handoff save --goal "Fresh" --sync --exclude` falls back to DefaultAgents and respects --exclude.
+	freshDir := filepath.Join(t.TempDir(), "fresh-app")
+	if err := os.MkdirAll(freshDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, freshDir, "init")
+	if err := os.Chdir(freshDir); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--goal", "Fresh", "--sync", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("fresh handoff save --sync --exclude failed: %s", stderr.String())
+	}
+	for _, expected := range []string{"CLAUDE.md", "AGENTS.md", filepath.Join(".cursor", "rules", "relic.mdc")} {
+		if _, err := os.Stat(filepath.Join(freshDir, expected)); err != nil {
+			t.Fatalf("fresh handoff --sync expected %q: %v", expected, err)
+		}
+	}
+	freshExclude, err := os.ReadFile(filepath.Join(freshDir, ".git", "info", "exclude"))
+	if err != nil || !strings.Contains(string(freshExclude), "CLAUDE.md") {
+		t.Fatalf("fresh handoff --sync --exclude did not exclude CLAUDE.md:\n%s", string(freshExclude))
+	}
+}

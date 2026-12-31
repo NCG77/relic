@@ -257,7 +257,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude | --no-exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -305,6 +305,12 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Would exclude %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
 		} else {
 			fmt.Fprintf(stdout, "Excluded %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
+		}
+	} else if res.ExcludeCleaned && res.ExcludeFile != "" {
+		if res.DryRun {
+			fmt.Fprintf(stdout, "Would remove Relic entries from %s\n", res.ExcludeFile)
+		} else {
+			fmt.Fprintf(stdout, "Removed Relic entries from %s\n", res.ExcludeFile)
 		}
 	}
 	printBudgetWarnings(stderr, brain.StyleMD)
@@ -396,8 +402,7 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 
 func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
 	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+		Scope: syncer.ScopeProject,
 	}
 	var sourceOverride, branch string
 	var forceRefresh bool
@@ -413,14 +418,19 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			opts.Scope = syncer.ScopeGlobal
 		case arg == "--exclude":
 			opts.Exclude = true
+			opts.ExcludeSet = true
+		case arg == "--no-exclude":
+			opts.NoExclude = true
 		case arg == "--force":
 			opts.Force = true
 		case arg == "--allow-scripts":
 			opts.AllowScripts = true
+			opts.AllowScriptsSet = true
 		case arg == "--dry-run":
 			opts.DryRun = true
 		case arg == "--no-project-memory":
 			opts.NoProjectMemory = true
+			opts.NoProjectMemorySet = true
 		case arg == "--refresh":
 			forceRefresh = true
 		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
@@ -430,6 +440,7 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			}
 			i = nextIdx
 			opts.ProjectName = val
+			opts.ProjectNameSet = true
 		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
 			val, nextIdx, err := readFlagValue(args, i, "--agents")
 			if err != nil {
@@ -441,6 +452,7 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 				return opts, "", "", false, false, err
 			}
 			opts.Agents = parsed
+			opts.AgentsSet = true
 		case arg == "--profile" || strings.HasPrefix(arg, "--profile="):
 			val, nextIdx, err := readFlagValue(args, i, "--profile")
 			if err != nil {
@@ -448,6 +460,7 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			}
 			i = nextIdx
 			opts.Profile = val
+			opts.ProfileSet = true
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
@@ -468,19 +481,26 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 		}
 	}
 
+	if opts.Exclude && opts.NoExclude {
+		return opts, "", "", false, false, fmt.Errorf("cannot combine --exclude and --no-exclude")
+	}
+
 	return opts, sourceOverride, branch, forceRefresh, false, nil
 }
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
 	section := "General"
+	doSync := false
 	var ruleParts []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] "<rule>"`)
+			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] [--sync] "<rule>"`)
 			return 0
+		case arg == "--sync":
+			doSync = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -500,7 +520,7 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 
 	rule := strings.TrimSpace(strings.Join(ruleParts, " "))
 	if rule == "" {
-		fmt.Fprintln(stderr, `Usage: relic learn [--section <name>] "<rule>"`)
+		fmt.Fprintln(stderr, `Usage: relic learn [--section <name>] [--sync] "<rule>"`)
 		return 2
 	}
 
@@ -524,17 +544,33 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
+	handlePostEditSync(brain.Dir, "", doSync, stdout, stderr)
 	return 0
 }
 
 func runForget(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, `Usage: relic forget "<rule-or-match>"`)
-		return 0
+	doSync := false
+	var queryParts []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, `Usage: relic forget [--sync] "<rule-or-match>"`)
+			return 0
+		case arg == "--sync":
+			doSync = true
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+			return 2
+		default:
+			queryParts = append(queryParts, arg)
+		}
 	}
-	query := strings.TrimSpace(strings.Join(args, " "))
+
+	query := strings.TrimSpace(strings.Join(queryParts, " "))
 	if query == "" {
-		fmt.Fprintln(stderr, `Usage: relic forget "<rule-or-match>"`)
+		fmt.Fprintln(stderr, `Usage: relic forget [--sync] "<rule-or-match>"`)
 		return 2
 	}
 
@@ -551,19 +587,23 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 	}
 
 	commitStyleChange(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), stdout, stderr)
+	handlePostEditSync(brain.Dir, "", doSync, stdout, stderr)
 	return 0
 }
 
 func runReplace(args []string, stdout, stderr io.Writer) int {
 	var section string
+	doSync := false
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] [--sync] "<old-match>" "<new-rule>"`)
 			return 0
+		case arg == "--sync":
+			doSync = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -582,7 +622,7 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(positional) != 2 {
-		fmt.Fprintln(stderr, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+		fmt.Fprintln(stderr, `Usage: relic replace [--section <name>] [--sync] "<old-match>" "<new-rule>"`)
 		return 2
 	}
 
@@ -602,6 +642,7 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
+	handlePostEditSync(brain.Dir, "", doSync, stdout, stderr)
 	return 0
 }
 
@@ -632,17 +673,71 @@ func printBudgetWarnings(w io.Writer, styleMD string) {
 	}
 }
 
+func handlePostEditSync(brainDir, targetDir string, doSync bool, stdout, stderr io.Writer) {
+	stateKey, err := syncer.ProjectStateKey(targetDir)
+	if err != nil {
+		if doSync {
+			fmt.Fprintf(stderr, "warning: changes saved, but sync skipped: %v\n", err)
+		}
+		return
+	}
+
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		if doSync {
+			fmt.Fprintf(stderr, "warning: changes saved, but failed to load sync state: %v\n", err)
+		}
+		return
+	}
+
+	_, hasRecord := syncState.Targets[stateKey]
+	if !doSync {
+		if hasRecord {
+			fmt.Fprintln(stdout, "Note: synced agent files in this directory may be stale; run `relic sync` to update.")
+		}
+		return
+	}
+
+	if !hasRecord {
+		fmt.Fprintln(stdout, "Note: no sync record found for this directory; run `relic sync` first to configure target agents and preferences.")
+		return
+	}
+
+	freshBrain, err := loadAndValidateBrain(brainDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: changes saved, but sync failed: %v\n", err)
+		return
+	}
+
+	resolvedTarget := strings.TrimPrefix(stateKey, "project:")
+	res, err := syncer.Sync(freshBrain, syncer.Options{
+		Scope:     syncer.ScopeProject,
+		TargetDir: resolvedTarget,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: changes saved, but sync failed: %v\n", err)
+		return
+	}
+	fmt.Fprintf(stdout, "Re-synced %d instruction file(s) and %d skill(s) for this directory.\n", len(res.InstructionFiles), res.SkillsSynced)
+	if res.ExcludeFile != "" && len(res.ExcludeEntries) > 0 {
+		fmt.Fprintf(stdout, "Excluded %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
+	}
+}
+
 func runPull(args []string, stdout, stderr io.Writer) int {
 	dryRun := false
+	doSync := false
 	for _, arg := range args {
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic pull [--dry-run]")
+			fmt.Fprintln(stdout, "Usage: relic pull [--dry-run] [--sync]")
 			return 0
 		case arg == "--dry-run":
 			dryRun = true
+		case arg == "--sync":
+			doSync = true
 		default:
-			fmt.Fprintln(stderr, "Usage: relic pull [--dry-run]")
+			fmt.Fprintln(stderr, "Usage: relic pull [--dry-run] [--sync]")
 			return 2
 		}
 	}
@@ -666,6 +761,14 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 
 	if res.BeforeSHA == res.AfterSHA {
 		fmt.Fprintf(stdout, "Already up to date at %s (%q).\n", res.BeforeSHA, entry.Name)
+		if doSync && !dryRun {
+			brainDir, subErr := config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
+			if subErr != nil {
+				fmt.Fprintf(stderr, "warning: sync skipped: %v\n", subErr)
+			} else {
+				handlePostEditSync(brainDir, "", true, stdout, stderr)
+			}
+		}
 		return 0
 	}
 
@@ -705,6 +808,7 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Active brain validated (%d skill(s), %d style rule(s))\n", len(brain.Skills), style.CountRules(brain.StyleMD))
 	printBudgetWarnings(stderr, brain.StyleMD)
+	handlePostEditSync(brainDir, "", doSync, stdout, stderr)
 	return 0
 }
 
@@ -971,14 +1075,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude | --no-exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
-	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
-	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
-	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
-	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
+	fmt.Fprintln(w, `  relic learn [--section <name>] [--sync] "<rule>"`)
+	fmt.Fprintln(w, `  relic forget [--sync] "<rule-or-match>"`)
+	fmt.Fprintln(w, `  relic replace [--section <name>] [--sync] "<old-match>" "<new-rule>"`)
+	fmt.Fprintln(w, "  relic pull [--dry-run] [--sync] | push | status")
 	fmt.Fprintln(w, "  relic validate [dir]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
 	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")

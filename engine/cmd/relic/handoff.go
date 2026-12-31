@@ -39,8 +39,8 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 func printHandoffUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, `  relic handoff [show] [--dir <path>]`)
-	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync]`)
-	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"`)
+	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync] [--exclude]`)
+	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] [--exclude] "<text>"`)
 	fmt.Fprintln(w, `  relic handoff clear [--dir <path>]`)
 	fmt.Fprintln(w, `  relic handoff path [--dir <path>]`)
 }
@@ -125,7 +125,7 @@ func runHandoffPath(args []string, stdout, stderr io.Writer) int {
 func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var dirArg string
-	var track, doSync bool
+	var track, doSync, exclude bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -138,6 +138,8 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 			track = true
 		case arg == "--sync":
 			doSync = true
+		case arg == "--exclude":
+			exclude = true
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")
 			if err != nil {
@@ -218,13 +220,13 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	return finishHandoffWrite(dir, savedPath, track, doSync, stdout, stderr)
+	return finishHandoffWrite(dir, savedPath, track, doSync, exclude, stdout, stderr)
 }
 
 func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var agent, dirArg string
-	var track, doSync bool
+	var track, doSync, exclude bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -237,6 +239,8 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 			track = true
 		case arg == "--sync":
 			doSync = true
+		case arg == "--exclude":
+			exclude = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -288,7 +292,7 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	return finishHandoffWrite(dir, savedPath, track, doSync, stdout, stderr)
+	return finishHandoffWrite(dir, savedPath, track, doSync, exclude, stdout, stderr)
 }
 
 func runHandoffClear(args []string, stdout, stderr io.Writer) int {
@@ -330,7 +334,7 @@ func runHandoffClear(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stderr io.Writer) int {
+func finishHandoffWrite(dir, savedPath string, track, doSync, exclude bool, stdout, stderr io.Writer) int {
 	if track {
 		_, _ = memory.RemoveGitExclude(dir)
 		fmt.Fprintf(stdout, "Saved project memory (tracked in git): %s\n", savedPath)
@@ -352,9 +356,10 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 			return 0
 		}
 		res, err := syncer.Sync(brain, syncer.Options{
-			Scope:     syncer.ScopeProject,
-			TargetDir: dir,
-			Agents:    syncer.DefaultAgents,
+			Scope:      syncer.ScopeProject,
+			TargetDir:  dir,
+			Exclude:    exclude,
+			ExcludeSet: exclude,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: memory saved, but sync failed: %v\n", err)
