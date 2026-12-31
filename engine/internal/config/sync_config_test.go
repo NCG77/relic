@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -271,8 +272,8 @@ func TestLoadSyncDefaultsFile_StrictDecodingAndValidation(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.wantSubstr) {
 				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantSubstr)
 			}
-			if !strings.Contains(err.Error(), path) {
-				t.Fatalf("error %q should include config file path %q", err.Error(), path)
+			if !strings.Contains(err.Error(), strconv.Quote(path)) {
+				t.Fatalf("error %q should include config file path %s", err.Error(), strconv.Quote(path))
 			}
 		})
 	}
