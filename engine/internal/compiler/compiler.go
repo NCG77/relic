@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,9 +41,14 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		return nil, fmt.Errorf("brain validation failed with %d error(s):\n  - %s", len(valErrs), strings.Join(msgs, "\n  - "))
 	}
 
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := ensureSafeOutDir(outDir); err != nil {
 		return nil, fmt.Errorf("create output directory %q: %w", outDir, err)
 	}
+	outRoot, err := os.OpenRoot(outDir)
+	if err != nil {
+		return nil, fmt.Errorf("open output directory %q: %w", outDir, err)
+	}
+	defer outRoot.Close()
 
 	activeSkills := filterActiveSkills(brain.Skills)
 	profileMap := groupByProfile(activeSkills)
@@ -55,20 +62,21 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	combinedInstructions := brain.CombinedInstructions()
 	brainFullContent := renderCompiledBundle(combinedInstructions, activeSkills)
 	brainFullPath := filepath.Join(outDir, "brain-full.md")
-	if err := os.WriteFile(brainFullPath, []byte(brainFullContent), 0o644); err != nil {
+	if err := writeOutputFile(outRoot, outDir, "brain-full.md", brainFullContent); err != nil {
 		return nil, fmt.Errorf("write %q: %w", brainFullPath, err)
 	}
 
 	profileFiles := make(map[string]string, len(profileNames))
 	if len(profileNames) > 0 {
 		profilesDir := filepath.Join(outDir, "profiles")
-		if err := os.MkdirAll(profilesDir, 0o755); err != nil {
+		if err := ensureSafeSubdir(outRoot, outDir, "profiles"); err != nil {
 			return nil, fmt.Errorf("create profiles directory %q: %w", profilesDir, err)
 		}
 		for _, profile := range profileNames {
 			content := renderCompiledBundle(combinedInstructions, profileMap[profile])
+			relPath := filepath.Join("profiles", profile+".md")
 			profilePath := filepath.Join(profilesDir, profile+".md")
-			if err := os.WriteFile(profilePath, []byte(content), 0o644); err != nil {
+			if err := writeOutputFile(outRoot, outDir, relPath, content); err != nil {
 				return nil, fmt.Errorf("write %q: %w", profilePath, err)
 			}
 			profileFiles[profile] = profilePath
@@ -83,6 +91,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	var compiledProjects []string
 	if len(projectSlugs) > 0 {
 		projectsOutDir := filepath.Join(outDir, "projects")
+		projectsDirReady := false
 		for _, slug := range projectSlugs {
 			projCtx, exists, readErr := project.Read(brain.Dir, slug)
 			if readErr != nil {
@@ -91,12 +100,16 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			if !exists || !projCtx.HasContent() {
 				continue
 			}
-			if err := os.MkdirAll(projectsOutDir, 0o755); err != nil {
-				return nil, fmt.Errorf("create projects output directory %q: %w", projectsOutDir, err)
+			if !projectsDirReady {
+				if err := ensureSafeSubdir(outRoot, outDir, "projects"); err != nil {
+					return nil, fmt.Errorf("create projects output directory %q: %w", projectsOutDir, err)
+				}
+				projectsDirReady = true
 			}
 			bundle := project.RenderBundle(combinedInstructions, projCtx, true)
+			relPath := filepath.Join("projects", slug+".md")
 			outPath := filepath.Join(projectsOutDir, slug+".md")
-			if err := os.WriteFile(outPath, []byte(bundle), 0o644); err != nil {
+			if err := writeOutputFile(outRoot, outDir, relPath, bundle); err != nil {
 				return nil, fmt.Errorf("write %q: %w", outPath, err)
 			}
 			projectFiles[slug] = outPath
@@ -107,7 +120,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 
 	llmsTxtContent := renderLLMsTxt(brain, profileNames, compiledProjects)
 	llmsTxtPath := filepath.Join(outDir, "llms.txt")
-	if err := os.WriteFile(llmsTxtPath, []byte(llmsTxtContent), 0o644); err != nil {
+	if err := writeOutputFile(outRoot, outDir, "llms.txt", llmsTxtContent); err != nil {
 		return nil, fmt.Errorf("write %q: %w", llmsTxtPath, err)
 	}
 
@@ -119,6 +132,151 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		ProfileFiles: profileFiles,
 		ProjectFiles: projectFiles,
 	}, nil
+}
+
+func ensureSafeOutDir(outDir string) error {
+	clean := filepath.Clean(outDir)
+	if !filepath.IsAbs(clean) {
+		return ensureSafeRelativeDir(clean)
+	}
+	return ensureSafeAbsoluteDir(clean)
+}
+
+func ensureSafeRelativeDir(clean string) error {
+	if clean == "." {
+		return nil
+	}
+	parts := strings.Split(clean, string(os.PathSeparator))
+	var cur string
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		if part == "." || part == ".." {
+			continue
+		}
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to use symlinked output directory %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("%q is not a directory", cur)
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("stat %q: %w", cur, err)
+		}
+		if err := os.Mkdir(cur, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureSafeAbsoluteDir(clean string) error {
+	var missing []string
+	cur := clean
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to use symlinked output directory %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("%q is not a directory", cur)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("stat %q: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("stat %q: %w", cur, err)
+		}
+		missing = append(missing, cur)
+		cur = parent
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureSafeSubdir(root *os.Root, outDir, relDir string) error {
+	fullPath := filepath.Join(outDir, relDir)
+	info, err := root.Lstat(relDir)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to use symlinked output directory %q", fullPath)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory", fullPath)
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("stat %q: %w", fullPath, err)
+	}
+	return root.Mkdir(relDir, 0o755)
+}
+
+func writeOutputFile(root *os.Root, outDir, relPath, content string) error {
+	fullPath := filepath.Join(outDir, relPath)
+	info, err := root.Lstat(relPath)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write through symlink %q", fullPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%q is a directory, not a file", fullPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to write to non-regular file %q", fullPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat %q: %w", fullPath, err)
+	}
+
+	var randBytes [8]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		return fmt.Errorf("generate temp filename: %w", err)
+	}
+	tmpName := ".relic-compile-" + hex.EncodeToString(randBytes[:]) + ".tmp"
+	tmpRel := filepath.Join(filepath.Dir(relPath), tmpName)
+
+	tmpFile, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+
+	if _, err := tmpFile.WriteString(content); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		return fmt.Errorf("replace %q: %w", fullPath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 func filterActiveSkills(skills []*skill.Skill) []*skill.Skill {

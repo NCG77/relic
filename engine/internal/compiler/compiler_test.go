@@ -187,6 +187,224 @@ func TestCompile_GeneratesProjectBundles(t *testing.T) {
 	}
 }
 
+func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
+	const canaryContent = "ORIGINAL_INERT_CANARY_MARKER\n"
+
+	newBrain := func(t *testing.T) string {
+		t.Helper()
+		brainDir := t.TempDir()
+		writeFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Acme Brain\n\nStandards.\n")
+		writeFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\n"+
+			"name: alpha\n"+
+			"description: Alpha skill.\n"+
+			"profiles: [core]\n"+
+			"---\n\n# Alpha\n")
+		writeFile(t, filepath.Join(brainDir, "projects", "demo-app", "STATUS.md"), "# Project Status: demo-app\n\nShip v1.\n")
+		return brainDir
+	}
+
+	symlinkOrSkip := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+	}
+
+	t.Run("symlinked dist directory", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outsideDir := t.TempDir()
+		canary := filepath.Join(outsideDir, "brain-full.md")
+		writeFile(t, canary, canaryContent)
+
+		workDir := t.TempDir()
+		distLink := filepath.Join(workDir, "dist")
+		symlinkOrSkip(t, outsideDir, distLink)
+
+		for _, outArg := range []string{distLink, distLink + string(os.PathSeparator)} {
+			if _, err := Compile(brainDir, outArg); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("Compile(%q) error = %v, want symlink error", outArg, err)
+			}
+		}
+		got, err := os.ReadFile(canary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != canaryContent {
+			t.Fatalf("canary modified: got %q, want %q", string(got), canaryContent)
+		}
+	})
+
+	t.Run("dangling symlink dist directory", func(t *testing.T) {
+		brainDir := newBrain(t)
+		workDir := t.TempDir()
+		danglingTarget := filepath.Join(t.TempDir(), "does-not-exist")
+		distLink := filepath.Join(workDir, "dist")
+		symlinkOrSkip(t, danglingTarget, distLink)
+
+		if _, err := Compile(brainDir, distLink); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Compile() error = %v, want symlink error", err)
+		}
+		if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
+			t.Fatalf("expected dangling target not to be created, stat err = %v", err)
+		}
+	})
+
+	t.Run("symlinked intermediate directory in relative nested outDir", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outsideDir := t.TempDir()
+		workDir := t.TempDir()
+		symlinkOrSkip(t, outsideDir, filepath.Join(workDir, "nested"))
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+		})
+
+		if _, err := Compile(brainDir, filepath.Join("nested", "sub", "dist")); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Compile() error = %v, want symlink error", err)
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "sub")); !os.IsNotExist(err) {
+			t.Fatalf("expected outsideDir/sub not to be created, stat err = %v", err)
+		}
+	})
+
+	t.Run("symlinked profiles directory", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outsideDir := t.TempDir()
+		canary := filepath.Join(outsideDir, "core.md")
+		writeFile(t, canary, canaryContent)
+
+		outDir := filepath.Join(t.TempDir(), "dist")
+		symlinkOrSkip(t, outsideDir, filepath.Join(outDir, "profiles"))
+
+		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Compile() error = %v, want symlink error", err)
+		}
+		got, err := os.ReadFile(canary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != canaryContent {
+			t.Fatalf("canary modified: got %q, want %q", string(got), canaryContent)
+		}
+	})
+
+	t.Run("symlinked projects directory", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outsideDir := t.TempDir()
+		canary := filepath.Join(outsideDir, "demo-app.md")
+		writeFile(t, canary, canaryContent)
+
+		outDir := filepath.Join(t.TempDir(), "dist")
+		symlinkOrSkip(t, outsideDir, filepath.Join(outDir, "projects"))
+
+		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Compile() error = %v, want symlink error", err)
+		}
+		got, err := os.ReadFile(canary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != canaryContent {
+			t.Fatalf("canary modified: got %q, want %q", string(got), canaryContent)
+		}
+	})
+
+	fileCases := []struct {
+		name    string
+		relPath string
+	}{
+		{name: "brain-full.md", relPath: "brain-full.md"},
+		{name: "llms.txt", relPath: "llms.txt"},
+		{name: "profiles/core.md", relPath: filepath.Join("profiles", "core.md")},
+		{name: "projects/demo-app.md", relPath: filepath.Join("projects", "demo-app.md")},
+	}
+
+	for _, tc := range fileCases {
+		t.Run("symlinked "+tc.name, func(t *testing.T) {
+			brainDir := newBrain(t)
+			outsideCanary := filepath.Join(t.TempDir(), "outside-canary.txt")
+			writeFile(t, outsideCanary, canaryContent)
+
+			outDir := filepath.Join(t.TempDir(), "dist")
+			symlinkOrSkip(t, outsideCanary, filepath.Join(outDir, tc.relPath))
+
+			if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("Compile() error = %v, want symlink error", err)
+			}
+			got, err := os.ReadFile(outsideCanary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != canaryContent {
+				t.Fatalf("canary %q modified: got %q, want %q", tc.name, string(got), canaryContent)
+			}
+		})
+	}
+
+	t.Run("dangling symlink output file", func(t *testing.T) {
+		brainDir := newBrain(t)
+		danglingTarget := filepath.Join(t.TempDir(), "should-not-exist.txt")
+		outDir := filepath.Join(t.TempDir(), "dist")
+		symlinkOrSkip(t, danglingTarget, filepath.Join(outDir, "brain-full.md"))
+
+		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Compile() error = %v, want symlink error", err)
+		}
+		if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
+			t.Fatalf("expected dangling target not to be created, stat err = %v", err)
+		}
+	})
+
+	t.Run("directory blocking output file", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outDir := filepath.Join(t.TempDir(), "dist")
+		if err := os.MkdirAll(filepath.Join(outDir, "brain-full.md"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "directory") {
+			t.Fatalf("Compile() error = %v, want directory error", err)
+		}
+	})
+
+	t.Run("regular file blocking output directory", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outDir := filepath.Join(t.TempDir(), "dist")
+		writeFile(t, outDir, "not a dir")
+		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Compile() error = %v, want not a directory error", err)
+		}
+	})
+
+	t.Run("recompiling overwrites existing regular files", func(t *testing.T) {
+		brainDir := newBrain(t)
+		outDir := filepath.Join(t.TempDir(), "dist")
+		if _, err := Compile(brainDir, outDir); err != nil {
+			t.Fatalf("first Compile() error: %v", err)
+		}
+		res, err := Compile(brainDir, outDir)
+		if err != nil {
+			t.Fatalf("second Compile() error: %v", err)
+		}
+		data, err := os.ReadFile(res.BrainFull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "# Acme Brain") {
+			t.Fatalf("unexpected brain-full.md content after recompile:\n%s", string(data))
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
