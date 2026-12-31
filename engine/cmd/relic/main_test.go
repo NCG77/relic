@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/NCG77/relic/engine/internal/config"
 )
 
 func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
@@ -243,6 +245,253 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 
 	cancel()
 	<-serverErr
+}
+
+func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	// 1. Set up a bare upstream repo and a cached pinned remote brain.
+	remoteDir := filepath.Join(t.TempDir(), "pinned-remote.git")
+	runTestGit(t, "", "init", "--bare", remoteDir)
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", seedDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init seed failed: %s", stderr.String())
+	}
+	writeCLIFile(t, filepath.Join(seedDir, "projects", "demo", "STATUS.md"), "# Status\n\n- Goal: Pinned remote goal\n")
+	runTestGit(t, seedDir, "add", ".")
+	runTestGit(t, seedDir, "commit", "-m", "initial remote brain")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	cachedBrain := filepath.Join(relicHome, "brains", "octocat", "pinned-remote")
+	runTestGit(t, "", "clone", remoteDir, cachedBrain)
+
+	cfg := &config.Config{
+		ActiveBrain: "octocat/pinned-remote",
+		Brains: map[string]config.BrainEntry{
+			"octocat/pinned-remote": {
+				Name:      "octocat/pinned-remote",
+				Source:    "https://github.com/octocat/pinned-remote",
+				CloneURL:  remoteDir,
+				LocalPath: cachedBrain,
+				BrainDir:  cachedBrain,
+				IsRemote:  true,
+			},
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save failed: %v", err)
+	}
+
+	// Push an unreviewed upstream commit after pinning.
+	writeCLIFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n- UPSTREAM_UNREVIEWED_CHANGE\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "unreviewed upstream change")
+	runTestGit(t, seedDir, "push")
+
+	beforeSHA := runTestGitOutput(t, cachedBrain, "rev-parse", "HEAD")
+	cfgPath, err := config.ConfigPath()
+	if err != nil {
+		t.Fatalf("config.ConfigPath failed: %v", err)
+	}
+	beforeCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json failed: %v", err)
+	}
+
+	// 2. Set up a local Git repo with two branches: main (active) and other-branch.
+	targetRepo := filepath.Join(t.TempDir(), "target-repo")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", targetRepo}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init targetRepo failed: %s", stderr.String())
+	}
+	writeCLIFile(t, filepath.Join(targetRepo, "projects", "demo", "STATUS.md"), "# Status\n\n- Goal: Main branch goal\n")
+	runTestGit(t, targetRepo, "init", "-b", "main")
+	runTestGit(t, targetRepo, "config", "user.email", "test@example.com")
+	runTestGit(t, targetRepo, "config", "user.name", "Test User")
+	runTestGit(t, targetRepo, "add", ".")
+	runTestGit(t, targetRepo, "commit", "-m", "main commit")
+
+	runTestGit(t, targetRepo, "switch", "-c", "other-branch")
+	writeCLIFile(t, filepath.Join(targetRepo, "STYLE.md"), "# Style\n\n- OTHER_BRANCH_MARKER\n")
+	runTestGit(t, targetRepo, "add", "STYLE.md")
+	runTestGit(t, targetRepo, "commit", "-m", "other-branch commit")
+	runTestGit(t, targetRepo, "switch", "main")
+
+	// 3. Start MCP server in default read-only mode (allowWrites=false).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	tools := []struct {
+		name     string
+		baseArgs map[string]any
+	}{
+		{name: "get_style", baseArgs: map[string]any{}},
+		{name: "list_skills", baseArgs: map[string]any{}},
+		{name: "load_skill", baseArgs: map[string]any{"skill_name": "no-comments"}},
+		{name: "load_profile", baseArgs: map[string]any{"profile": "coding"}},
+		{name: "list_projects", baseArgs: map[string]any{}},
+		{name: "get_project_context", baseArgs: map[string]any{"project": "demo"}},
+	}
+
+	mergeArgs := func(base, extra map[string]any) map[string]any {
+		out := make(map[string]any, len(base)+len(extra))
+		for k, v := range base {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	assertToolRejected := func(toolName string, args map[string]any, label string) {
+		t.Helper()
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      toolName,
+			Arguments: args,
+		})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Fatalf("%s (%s): expected error in read-only mode, got success: %q", toolName, label, firstMCPText(res))
+		}
+		errMsg := ""
+		if callErr != nil {
+			errMsg = callErr.Error()
+		} else {
+			errMsg = firstMCPText(res)
+		}
+		if !strings.Contains(errMsg, "--allow-writes") {
+			t.Fatalf("%s (%s): expected error mentioning --allow-writes, got: %q", toolName, label, errMsg)
+		}
+	}
+
+	uncachedDir := filepath.Join(relicHome, "brains", "octocat", "uncached-brain")
+
+	for _, tc := range tools {
+		// Read active pinned remote brain succeeds without pulling upstream.
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tc.name,
+			Arguments: mergeArgs(tc.baseArgs, nil),
+		})
+		if err != nil || (res != nil && res.IsError) {
+			t.Fatalf("%s (active brain): unexpected error: err=%v text=%q", tc.name, err, firstMCPText(res))
+		}
+		if strings.Contains(firstMCPText(res), "UPSTREAM_UNREVIEWED_CHANGE") {
+			t.Fatalf("%s (active brain): unexpectedly saw upstream commit content", tc.name)
+		}
+
+		// Read local brain directory without branch override succeeds.
+		res, err = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tc.name,
+			Arguments: mergeArgs(tc.baseArgs, map[string]any{"source": targetRepo}),
+		})
+		if err != nil || (res != nil && res.IsError) {
+			t.Fatalf("%s (local source): unexpected error: err=%v text=%q", tc.name, err, firstMCPText(res))
+		}
+		if strings.Contains(firstMCPText(res), "OTHER_BRANCH_MARKER") {
+			t.Fatalf("%s (local source): unexpectedly saw other-branch content", tc.name)
+		}
+
+		// Read already-cached remote brain without refresh succeeds.
+		res, err = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tc.name,
+			Arguments: mergeArgs(tc.baseArgs, map[string]any{"source": "octocat/pinned-remote"}),
+		})
+		if err != nil || (res != nil && res.IsError) {
+			t.Fatalf("%s (cached remote): unexpected error: err=%v text=%q", tc.name, err, firstMCPText(res))
+		}
+
+		// Reject local Git branch override.
+		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
+			"source": targetRepo,
+			"branch": "other-branch",
+		}), "local branch override")
+
+		// Reject refresh=true on active pinned remote brain.
+		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
+			"refresh": true,
+		}), "refresh=true")
+
+		// Reject uncached remote source.
+		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
+			"source": "octocat/uncached-brain",
+		}), "uncached remote")
+	}
+
+	// Verify zero mutations occurred.
+	if afterBranch := runTestGitOutput(t, targetRepo, "rev-parse", "--abbrev-ref", "HEAD"); afterBranch != "main" {
+		t.Fatalf("targetRepo branch mutated: got %q, want %q", afterBranch, "main")
+	}
+	if afterSHA := runTestGitOutput(t, cachedBrain, "rev-parse", "HEAD"); afterSHA != beforeSHA {
+		t.Fatalf("cachedBrain HEAD mutated: got %q, want %q", afterSHA, beforeSHA)
+	}
+	afterCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json after calls failed: %v", err)
+	}
+	if !bytes.Equal(beforeCfg, afterCfg) {
+		t.Fatalf("config.json mutated in read-only mode:\nbefore:\n%s\nafter:\n%s", string(beforeCfg), string(afterCfg))
+	}
+	if _, err := os.Stat(uncachedDir); !os.IsNotExist(err) {
+		t.Fatalf("uncached remote cache dir was created in read-only mode: %v", err)
+	}
+
+	cancel()
+	<-serverErr
+
+	// 4. Verify --allow-writes remains backward-compatible for local branch switching.
+	rwCtx, rwCancel := context.WithCancel(context.Background())
+	defer rwCancel()
+
+	rwServerTransport, rwClientTransport := mcp.NewInMemoryTransports()
+	rwServer := newMCPServer("", "", true)
+	rwServerErr := make(chan error, 1)
+	go func() { rwServerErr <- rwServer.Run(rwCtx, rwServerTransport) }()
+
+	rwClient := mcp.NewClient(&mcp.Implementation{Name: "test-rw-client", Version: "1.0.0"}, nil)
+	rwSession, err := rwClient.Connect(rwCtx, rwClientTransport, nil)
+	if err != nil {
+		t.Fatalf("rwClient.Connect error: %v", err)
+	}
+	defer rwSession.Close()
+
+	rwRes, err := rwSession.CallTool(rwCtx, &mcp.CallToolParams{
+		Name: "get_style",
+		Arguments: map[string]any{
+			"source": targetRepo,
+			"branch": "other-branch",
+		},
+	})
+	if err != nil || (rwRes != nil && rwRes.IsError) {
+		t.Fatalf("allowWrites=true get_style with branch failed: err=%v text=%q", err, firstMCPText(rwRes))
+	}
+	if !strings.Contains(firstMCPText(rwRes), "OTHER_BRANCH_MARKER") {
+		t.Fatalf("allowWrites=true expected OTHER_BRANCH_MARKER, got: %q", firstMCPText(rwRes))
+	}
+	if afterRWBranch := runTestGitOutput(t, targetRepo, "rev-parse", "--abbrev-ref", "HEAD"); afterRWBranch != "other-branch" {
+		t.Fatalf("allowWrites=true expected branch switch to other-branch, got %q", afterRWBranch)
+	}
+
+	rwCancel()
+	<-rwServerErr
 }
 
 func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
@@ -534,13 +783,20 @@ func writeCLIFile(t *testing.T, path, content string) {
 
 func runTestGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
+	_ = runTestGitOutput(t, dir, args...)
+}
+
+func runTestGitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
 	cmdArgs := args
 	if dir != "" {
 		cmdArgs = append([]string{"-C", dir}, args...)
 	}
-	if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+	out, err := exec.Command("git", cmdArgs...).CombinedOutput()
+	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
+	return strings.TrimSpace(string(out))
 }
 
 func initGitRepo(t *testing.T, dir string) {

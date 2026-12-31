@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,30 +77,83 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 		"AGENTS.md": "# Brain\n\nRules.\n",
 		"skills/audit/SKILL.md": "---\nname: audit\ndescription: Audit skill.\n---\n\n# Audit\n",
 		"skills/audit/references/guide.md": "# Reference Guide\n",
+		"skills/audit/references/README.MD": "# Uppercase Extension\n",
+		"skills/audit/LICENSE": "MIT License\n",
+		"skills/audit/notes/empty.txt": "",
 		"skills/audit/scripts/run.sh": "#!/bin/sh\necho hi\n",
 		"skills/audit/helper.py": "print('hi')\n",
 		"skills/audit/win.ps1": "Write-Host hi\n",
+		"skills/audit/helpers/task.hta": "<script>alert(1)</script>\n",
+		"skills/audit/helpers/payload.vbe": "#@~^AAAAAA==\n",
+		"skills/audit/helpers/tool.jar": "PK\x03\x04jar-bytes",
+		"skills/audit/helpers/run": "#!/bin/sh\necho RELIC_INERT_SHEBANG_TEST\n",
+		"skills/audit/helpers/shebang.txt": "#!/usr/bin/env bash\necho hi\n",
+		"skills/audit/helpers/elf.txt": "\x7fELF\x02\x01\x01\x00",
+		"skills/audit/helpers/pe.txt": "MZ\x90\x00\x03\x00",
+		"skills/audit/helpers/macho.txt": "\xcf\xfa\xed\xfe\x07\x00\x00\x01",
+		"skills/audit/helpers/archive.txt": "PK\x03\x04zip-bytes",
 	})
 
 	projectDir := t.TempDir()
+	dryRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCodex}, DryRun: true})
+	if err != nil {
+		t.Fatalf("Sync(DryRun) error: %v", err)
+	}
 	res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCodex}})
 	if err != nil {
 		t.Fatalf("Sync() error: %v", err)
 	}
-	if len(res.SkippedScripts) < 3 {
-		t.Fatalf("expected scripts/ and script files to be skipped, got: %v", res.SkippedScripts)
+	if !slices.Equal(dryRes.SkippedScripts, res.SkippedScripts) {
+		t.Fatalf("dry-run SkippedScripts %v != real sync SkippedScripts %v", dryRes.SkippedScripts, res.SkippedScripts)
 	}
+
+	expectedSkipped := []string{
+		"audit/helper.py",
+		"audit/helpers/archive.txt",
+		"audit/helpers/elf.txt",
+		"audit/helpers/macho.txt",
+		"audit/helpers/payload.vbe",
+		"audit/helpers/pe.txt",
+		"audit/helpers/run",
+		"audit/helpers/shebang.txt",
+		"audit/helpers/task.hta",
+		"audit/helpers/tool.jar",
+		"audit/scripts/",
+		"audit/win.ps1",
+	}
+	if !slices.Equal(res.SkippedScripts, expectedSkipped) {
+		t.Fatalf("SkippedScripts = %v, want %v", res.SkippedScripts, expectedSkipped)
+	}
+
 	skillDst := filepath.Join(projectDir, ".agents", "skills", "audit")
-	if _, err := os.Stat(filepath.Join(skillDst, "references", "guide.md")); err != nil {
-		t.Fatalf("expected Markdown reference to be copied: %v", err)
+	for _, allowed := range []string{
+		filepath.Join(skillDst, "references", "guide.md"),
+		filepath.Join(skillDst, "references", "README.MD"),
+		filepath.Join(skillDst, "LICENSE"),
+		filepath.Join(skillDst, "notes", "empty.txt"),
+	} {
+		if _, err := os.Stat(allowed); err != nil {
+			t.Fatalf("expected safe file %q to be copied: %v", allowed, err)
+		}
 	}
-	for _, blocked := range []string{
+
+	blockedPaths := []string{
 		filepath.Join(skillDst, "scripts", "run.sh"),
 		filepath.Join(skillDst, "helper.py"),
 		filepath.Join(skillDst, "win.ps1"),
-	} {
+		filepath.Join(skillDst, "helpers", "task.hta"),
+		filepath.Join(skillDst, "helpers", "payload.vbe"),
+		filepath.Join(skillDst, "helpers", "tool.jar"),
+		filepath.Join(skillDst, "helpers", "run"),
+		filepath.Join(skillDst, "helpers", "shebang.txt"),
+		filepath.Join(skillDst, "helpers", "elf.txt"),
+		filepath.Join(skillDst, "helpers", "pe.txt"),
+		filepath.Join(skillDst, "helpers", "macho.txt"),
+		filepath.Join(skillDst, "helpers", "archive.txt"),
+	}
+	for _, blocked := range blockedPaths {
 		if _, err := os.Stat(blocked); !os.IsNotExist(err) {
-			t.Errorf("script %q must not be copied without AllowScripts=true", blocked)
+			t.Errorf("script/executable %q must not be copied without AllowScripts=true", blocked)
 		}
 	}
 
@@ -107,8 +161,17 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 	if err != nil || len(optInRes.SkippedScripts) != 0 {
 		t.Fatalf("Sync(AllowScripts) failed: res=%+v err=%v", optInRes, err)
 	}
-	if _, err := os.Stat(filepath.Join(skillDst, "scripts", "run.sh")); err != nil {
-		t.Errorf("expected script to be copied with AllowScripts=true: %v", err)
+	for _, allowedWithOptIn := range blockedPaths {
+		if _, err := os.Stat(allowedWithOptIn); err != nil {
+			t.Errorf("expected file %q to be copied with AllowScripts=true: %v", allowedWithOptIn, err)
+		}
+	}
+}
+
+func TestIsBlockedScriptFile_ReturnsErrorOnReadFailure(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "missing.txt")
+	if _, err := isBlockedScriptFile(missingPath, 0o644); err == nil {
+		t.Fatal("expected error when allowlisted file cannot be opened")
 	}
 }
 
