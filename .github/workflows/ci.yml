@@ -43,15 +43,26 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            Write-Error "MinGW gcc is required on PATH for Go -race on Windows, but was not found."
+            foreach ($dir in @("C:\mingw64\bin", "C:\msys64\mingw64\bin", "C:\msys64\ucrt64\bin", "C:\Strawberry\c\bin")) {
+              if (Test-Path (Join-Path $dir "gcc.exe")) {
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            Write-Host "::error::MinGW gcc is required on PATH for Go -race on Windows, but was not found on PATH or in standard MinGW locations."
             exit 1
           }
           gcc --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::gcc --version exited with code $LASTEXITCODE."
+            exit $LASTEXITCODE
+          }
           $env:CGO_ENABLED = "1"
           $cgo = (go env CGO_ENABLED).Trim()
           if ($cgo -ne "1") {
-            Write-Error "Expected CGO_ENABLED=1 for Go -race on Windows, got '$cgo'."
+            Write-Host "::error::Expected CGO_ENABLED=1 for Go -race on Windows, got '$cgo'."
             exit 1
           }
           go test -v -race -covermode=atomic -coverprofile=coverage.out -count=1 ./...
