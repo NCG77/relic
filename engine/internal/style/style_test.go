@@ -1,6 +1,7 @@
 package style
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -249,13 +250,13 @@ func TestAppendRules_BatchBehaviorAndParity(t *testing.T) {
 		if _, _, err := AppendRules(stylePath, "General", []string{"Valid rule.", "Bad\nrule"}); err == nil {
 			t.Fatal("expected error for invalid rule in batch")
 		}
-		if _, err := os.Lstat(stylePath); !os.IsNotExist(err) {
+		if _, err := os.Lstat(stylePath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected STYLE.md not to be created on invalid batch, stat err=%v", err)
 		}
 		if added, content, err := AppendRules(stylePath, "General", nil); err != nil || added != 0 || content != "" {
 			t.Fatalf("empty rules batch: added=%d content=%q err=%v", added, content, err)
 		}
-		if _, err := os.Lstat(stylePath); !os.IsNotExist(err) {
+		if _, err := os.Lstat(stylePath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected STYLE.md not to be created on empty batch, stat err=%v", err)
 		}
 	})

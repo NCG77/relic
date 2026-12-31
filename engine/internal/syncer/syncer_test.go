@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,7 +149,7 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 		filepath.Join(skillDst, "helpers", "archive.txt"),
 	}
 	for _, blocked := range blockedPaths {
-		if _, err := os.Stat(blocked); !os.IsNotExist(err) {
+		if _, err := os.Stat(blocked); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("script/executable %q must not be copied without AllowScripts=true", blocked)
 		}
 	}
@@ -188,10 +189,10 @@ func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
 	if !drySync.DryRun || drySync.SkillsSynced != 1 || len(drySync.SkippedScripts) != 1 {
 		t.Fatalf("unexpected dry-run sync result: %+v", drySync)
 	}
-	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dry-run sync must not write AGENTS.md")
 	}
-	if _, err := os.Stat(filepath.Join(projectDir, ".agents")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(projectDir, ".agents")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("dry-run sync must not create .agents/")
 	}
 
@@ -332,13 +333,13 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 		if !strings.Contains(string(agentsAfter), "# Project Custom Rules") || strings.Contains(string(agentsAfter), relicStartMarker) {
 			t.Fatalf("AGENTS.md not cleaned properly:\n%s", string(agentsAfter))
 		}
-		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
 			t.Error("expected Relic-only CLAUDE.md to be removed on unsync")
 		}
-		if _, err := os.Stat(filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")); !errors.Is(err, os.ErrNotExist) {
 			t.Error("expected unmodified .cursor/rules/relic.mdc to be removed on unsync")
 		}
-		if _, err := os.Stat(filepath.Join(projectDir, ".agents", "skills", "clean-code")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(projectDir, ".agents", "skills", "clean-code")); !errors.Is(err, os.ErrNotExist) {
 			t.Error("expected synced clean-code skill to be removed on unsync")
 		}
 		if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "my-custom", "SKILL.md")); err != nil {
@@ -525,7 +526,7 @@ func TestSync_RejectsEmbeddedRelicMarkers(t *testing.T) {
 			if string(gotClaude) != existingClaude {
 				t.Fatalf("CLAUDE.md was modified on rejected sync:\n%s", string(gotClaude))
 			}
-			if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("AGENTS.md must not be created on rejected sync")
 			}
 		}
@@ -556,7 +557,7 @@ func TestSync_RejectsEmbeddedRelicMarkers(t *testing.T) {
 			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err == nil {
 				t.Fatalf("expected Sync() to reject marker %q in .relic/memory.md", marker)
 			}
-			if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("CLAUDE.md must not be created when .relic/memory.md contains %q", marker)
 			}
 		}
@@ -620,7 +621,7 @@ func TestUnsyncAndBrainSwitch_CleansPreCorruptedMarkedBlocks(t *testing.T) {
 			t.Fatalf("CLAUDE.md lost user content:\n%s", string(gotClaude))
 		}
 
-		if _, err := os.Stat(agentsPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(agentsPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected Relic-only corrupted AGENTS.md to be removed on unsync")
 		}
 	})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -554,7 +555,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			return nil, exErr
 		}
 		data, readErr := os.ReadFile(excludePath)
-		if readErr != nil && !os.IsNotExist(readErr) {
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
 		}
 		if readErr == nil {
@@ -588,7 +589,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 func checkDestinationOwnership(dstDir string, force bool) (canReplace bool, skipReason string, err error) {
 	info, statErr := os.Lstat(dstDir)
 	if statErr != nil {
-		if os.IsNotExist(statErr) {
+		if errors.Is(statErr, os.ErrNotExist) {
 			return true, "", nil
 		}
 		return false, "", statErr
@@ -705,7 +706,7 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 	existing := ""
 	if data, readErr := os.ReadFile(excludeFile); readErr == nil {
 		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	} else if !os.IsNotExist(readErr) {
+	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return "", nil, fmt.Errorf("read %q: %w", excludeFile, readErr)
 	}
 
@@ -767,7 +768,7 @@ func writeInstructionFile(path, combined, format string) (string, error) {
 	managedBlock := relicStartMarker + "\n" + strings.TrimSpace(combined) + "\n" + relicEndMarker
 	existingBytes, err := os.ReadFile(path)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("read %q: %w", path, err)
 		}
 		content := []byte(managedBlock + "\n")
@@ -976,7 +977,7 @@ func swapDir(stageDir, dstDir string) error {
 	parentDir := filepath.Dir(dstDir)
 	_, statErr := os.Lstat(dstDir)
 	if statErr != nil {
-		if !os.IsNotExist(statErr) {
+		if !errors.Is(statErr, os.ErrNotExist) {
 			return statErr
 		}
 		return os.Rename(stageDir, dstDir)

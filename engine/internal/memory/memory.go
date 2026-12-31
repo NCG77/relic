@@ -67,7 +67,7 @@ func Read(projectDir string) (string, bool, error) {
 	p := Path(projectDir)
 	info, err := os.Lstat(p)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("stat project memory: %w", err)
@@ -168,7 +168,7 @@ func Clear(projectDir string) (bool, error) {
 			return false, fmt.Errorf("remove %q: %w", p, rmErr)
 		}
 		removed = true
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("stat %q: %w", p, err)
 	}
 
@@ -229,7 +229,7 @@ func EnsureGitExclude(projectDir string) (bool, error) {
 	existing := ""
 	if data, readErr := os.ReadFile(excludeFile); readErr == nil {
 		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	} else if !os.IsNotExist(readErr) {
+	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return false, fmt.Errorf("read %q: %w", excludeFile, readErr)
 	}
 
@@ -255,7 +255,7 @@ func RemoveGitExclude(projectDir string) (bool, error) {
 	}
 	info, statErr := os.Lstat(excludeFile)
 	if statErr != nil {
-		if os.IsNotExist(statErr) {
+		if errors.Is(statErr, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, statErr
@@ -287,7 +287,7 @@ func checkNoSymlinks(projectDir string) error {
 		if !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", dir)
 		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %q: %w", dir, err)
 	}
 
@@ -296,7 +296,7 @@ func checkNoSymlinks(projectDir string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to use symlinked file %q", file)
 		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %q: %w", file, err)
 	}
 	return nil

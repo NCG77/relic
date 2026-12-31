@@ -219,7 +219,7 @@ func List(brainDir string) ([]string, error) {
 	root := Root(brainDir)
 	info, err := os.Lstat(root)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("stat projects directory %q: %w", root, err)
@@ -263,7 +263,7 @@ func Read(brainDir, slug string) (*Context, bool, error) {
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("stat project directory %q: %w", dir, err)
@@ -322,7 +322,7 @@ func Init(brainDir, slug string) ([]string, error) {
 		p := filepath.Join(dir, filename)
 		if _, statErr := os.Lstat(p); statErr == nil {
 			continue
-		} else if !os.IsNotExist(statErr) {
+		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("stat %q: %w", p, statErr)
 		}
 		if err := writeAtomic(p, defaults[filename]); err != nil {
@@ -657,7 +657,7 @@ func checkNoSymlinks(brainDir, slug string) error {
 			if info.IsDir() {
 				return fmt.Errorf("%q is a directory, not a file", p)
 			}
-		} else if !os.IsNotExist(statErr) {
+		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return fmt.Errorf("stat %q: %w", p, statErr)
 		}
 	}
@@ -667,7 +667,7 @@ func checkNoSymlinks(brainDir, slug string) error {
 func checkDirNoSymlink(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("stat %q: %w", dir, err)
@@ -684,7 +684,7 @@ func checkDirNoSymlink(dir string) error {
 func readOptionalFile(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
 		return "", fmt.Errorf("stat %q: %w", path, err)

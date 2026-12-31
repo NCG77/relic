@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,7 +151,7 @@ func TestCompile_RejectsInvalidBrain(t *testing.T) {
 	if _, err := Compile(brainDir, outDir); err == nil {
 		t.Fatal("expected Compile() to fail on invalid brain")
 	}
-	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(outDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected output dir %q not to be created on validation failure", outDir)
 	}
 }
@@ -247,7 +248,7 @@ func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
 		if _, err := Compile(brainDir, distLink); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("Compile() error = %v, want symlink error", err)
 		}
-		if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
+		if _, err := os.Stat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected dangling target not to be created, stat err = %v", err)
 		}
 	})
@@ -272,7 +273,7 @@ func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
 		if _, err := Compile(brainDir, filepath.Join("nested", "sub", "dist")); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("Compile() error = %v, want symlink error", err)
 		}
-		if _, err := os.Stat(filepath.Join(outsideDir, "sub")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(outsideDir, "sub")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected outsideDir/sub not to be created, stat err = %v", err)
 		}
 	})
@@ -360,7 +361,7 @@ func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
 		if _, err := Compile(brainDir, outDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("Compile() error = %v, want symlink error", err)
 		}
-		if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
+		if _, err := os.Stat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected dangling target not to be created, stat err = %v", err)
 		}
 	})

@@ -1,6 +1,7 @@
 package starter
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +39,7 @@ func TestCopyTo_ProducesValidBrain(t *testing.T) {
 
 func TestEmbeddedMatchesRootStarterBrain(t *testing.T) {
 	rootStarter := filepath.Clean(filepath.Join("..", "..", "..", "starter-brain"))
-	if _, err := os.Stat(rootStarter); os.IsNotExist(err) {
+	if _, err := os.Stat(rootStarter); errors.Is(err, os.ErrNotExist) {
 		t.Skip("root starter-brain not present")
 	}
 

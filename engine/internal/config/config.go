@@ -109,7 +109,7 @@ func Load() (*Config, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return &Config{Brains: make(map[string]BrainEntry)}, nil
 		}
 		return nil, fmt.Errorf("read config %q: %w", path, err)
@@ -148,7 +148,7 @@ func LoadSyncState() (*SyncState, error) {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return &SyncState{Targets: make(map[string]SyncRecord)}, nil
 		}
 		return nil, fmt.Errorf("read sync state %q: %w", path, err)
@@ -330,7 +330,7 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 			slugOnly = trimmed[:at]
 			inlineBranch = trimmed[at+1:]
 		}
-		if _, err := os.Stat(trimmed); os.IsNotExist(err) {
+		if _, err := os.Stat(trimmed); errors.Is(err, os.ErrNotExist) {
 			effectiveBranch := inlineBranch
 			if branchOverride != "" {
 				effectiveBranch = branchOverride

@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -312,7 +313,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 				}
 			}
 		}
-	} else if !os.IsNotExist(statErr) {
+	} else if !errors.Is(statErr, os.ErrNotExist) {
 		errs = append(errs, ValidationError{
 			File:    brain.StylePath,
 			Field:   "STYLE.md",
@@ -437,7 +438,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 	info, err := os.Lstat(projectsDir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, []ValidationError{{
@@ -501,7 +502,7 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 			docPath := filepath.Join(entryPath, doc)
 			docInfo, statErr := os.Lstat(docPath)
 			if statErr != nil {
-				if os.IsNotExist(statErr) {
+				if errors.Is(statErr, os.ErrNotExist) {
 					continue
 				}
 				errs = append(errs, ValidationError{

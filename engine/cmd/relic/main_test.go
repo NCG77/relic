@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -451,7 +452,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	if !bytes.Equal(beforeCfg, afterCfg) {
 		t.Fatalf("config.json mutated in read-only mode:\nbefore:\n%s\nafter:\n%s", string(beforeCfg), string(afterCfg))
 	}
-	if _, err := os.Stat(uncachedDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(uncachedDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("uncached remote cache dir was created in read-only mode: %v", err)
 	}
 
@@ -725,7 +726,7 @@ func TestCLI_VersionListStatusValidateCompileInitFromAndErrors(t *testing.T) {
 	if code := run([]string{"sync", "--project", "--dry-run"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Dry-run sync plan") {
 		t.Fatalf("sync --dry-run failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("sync --dry-run must not write AGENTS.md")
 	}
 

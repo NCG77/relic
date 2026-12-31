@@ -61,7 +61,7 @@ func readStyleFile(stylePath string, createDefault bool) (string, error) {
 func readStyleFileWithDefault(stylePath string, createDefault bool, header string) (string, error) {
 	info, statErr := os.Lstat(stylePath)
 	if statErr != nil {
-		if os.IsNotExist(statErr) && createDefault {
+		if errors.Is(statErr, os.ErrNotExist) && createDefault {
 			if header == "" {
 				header = defaultHeader
 			}

@@ -3,6 +3,7 @@ package compiler
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -170,7 +171,7 @@ func ensureSafeRelativeDir(clean string) error {
 			}
 			continue
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("stat %q: %w", cur, err)
 		}
 		if err := os.Mkdir(cur, 0o755); err != nil {
@@ -194,7 +195,7 @@ func ensureSafeAbsoluteDir(clean string) error {
 			}
 			break
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("stat %q: %w", cur, err)
 		}
 		parent := filepath.Dir(cur)
@@ -224,7 +225,7 @@ func ensureSafeSubdir(root *os.Root, outDir, relDir string) error {
 		}
 		return nil
 	}
-	if !os.IsNotExist(err) {
+	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %q: %w", fullPath, err)
 	}
 	return root.Mkdir(relDir, 0o755)
@@ -243,7 +244,7 @@ func writeOutputFile(root *os.Root, outDir, relPath, content string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing to write to non-regular file %q", fullPath)
 		}
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %q: %w", fullPath, err)
 	}
 

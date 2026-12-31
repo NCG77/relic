@@ -1,6 +1,7 @@
 package project
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -274,7 +275,7 @@ func TestAppendDecisions_BatchBehaviorAndParity(t *testing.T) {
 			t.Fatal("expected error for invalid decision in batch")
 		}
 		target, _ := FilePath(brainDir, "demo", FileDecisions)
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected DECISIONS.md not to be created on invalid batch, stat err=%v", err)
 		}
 	})
@@ -286,7 +287,7 @@ func TestAppendDecisions_BatchBehaviorAndParity(t *testing.T) {
 			t.Fatal("expected MaxBytes error")
 		}
 		target, _ := FilePath(brainDir, "demo", FileDecisions)
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected DECISIONS.md not to be written when exceeding MaxBytes, stat err=%v", err)
 		}
 	})
@@ -343,7 +344,7 @@ func TestAppendStyleRules_BatchBehaviorAndAtomicity(t *testing.T) {
 			t.Fatal("expected error for invalid style rule in batch")
 		}
 		target, _ := FilePath(brainDir, "demo-app", FileStyle)
-		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected STYLE.md stub not to be created on invalid batch, stat err=%v", err)
 		}
 		if p, added, content, err := AppendStyleRules(brainDir, "demo-app", "API", nil); err != nil || added != 0 || p != "" || content != "" {

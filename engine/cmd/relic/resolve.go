@@ -235,7 +235,7 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 		srcPath := filepath.Join(realSrc, filepath.FromSlash(rel))
 		info, statErr := os.Lstat(srcPath)
 		if statErr != nil {
-			if os.IsNotExist(statErr) {
+			if errors.Is(statErr, os.ErrNotExist) {
 				return nil
 			}
 			return statErr
