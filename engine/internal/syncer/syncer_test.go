@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
+	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -693,6 +695,366 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
 	}
+}
+
+func TestUnsync_FiltersBySelectedAgents(t *testing.T) {
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain Rules\n\nWrite tests.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n",
+	})
+
+	t.Run("selective project unsync preserves untouched agents, state, and partial excludes", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Exclude:   true,
+		}); err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+
+		claudeFile := filepath.Join(projectDir, "CLAUDE.md")
+		agentsFile := filepath.Join(projectDir, "AGENTS.md")
+		cursorFile := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		claudeSkill := filepath.Join(projectDir, ".claude", "skills", "alpha")
+		cursorSkill := filepath.Join(projectDir, ".cursor", "skills", "alpha")
+		agentsSkill := filepath.Join(projectDir, ".agents", "skills", "alpha")
+
+		// Unsync only Claude.
+		res, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+		})
+		if err != nil {
+			t.Fatalf("Unsync(claude) error: %v", err)
+		}
+		if !slices.Equal(res.RemovedFiles, []string{claudeFile}) {
+			t.Fatalf("RemovedFiles = %v, want [%s]", res.RemovedFiles, claudeFile)
+		}
+		if !slices.Equal(res.RemovedDirs, []string{claudeSkill}) {
+			t.Fatalf("RemovedDirs = %v, want [%s]", res.RemovedDirs, claudeSkill)
+		}
+		if len(res.SkippedFiles) != 0 || len(res.SkippedDirs) != 0 {
+			t.Fatalf("expected no skipped entries, got files=%v dirs=%v", res.SkippedFiles, res.SkippedDirs)
+		}
+		if !res.ExcludeCleaned {
+			t.Fatal("expected ExcludeCleaned=true after partial unsync")
+		}
+
+		// Claude artifacts removed; Cursor and Codex/Antigravity artifacts intact.
+		for _, removed := range []string{claudeFile, claudeSkill} {
+			if _, err := os.Stat(removed); !os.IsNotExist(err) {
+				t.Errorf("expected %q to be removed", removed)
+			}
+		}
+		for _, preserved := range []string{agentsFile, cursorFile, cursorSkill, agentsSkill} {
+			if _, err := os.Stat(preserved); err != nil {
+				t.Errorf("expected untouched agent path %q to remain: %v", preserved, err)
+			}
+		}
+
+		// .git/info/exclude should omit Claude entries and keep Cursor/Codex entries.
+		excludePath, err := gitops.ExcludeFile(projectDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exData, err := os.ReadFile(excludePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exText := string(exData)
+		if strings.Contains(exText, "CLAUDE.md") || strings.Contains(exText, ".claude/skills/alpha/") {
+			t.Fatalf("expected Claude entries removed from exclude:\n%s", exText)
+		}
+		for _, want := range []string{"AGENTS.md", ".cursor/rules/relic.mdc", ".agents/skills/alpha/", ".cursor/skills/alpha/"} {
+			if !strings.Contains(exText, want) {
+				t.Fatalf("expected %q to remain in exclude:\n%s", want, exText)
+			}
+		}
+
+		// sync-state.json should preserve remaining agents and Cursor file hash.
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateKey := "project:" + filepath.Clean(projectDir)
+		rec, ok := state.Targets[stateKey]
+		if !ok {
+			t.Fatalf("expected target %q to remain in sync-state.json", stateKey)
+		}
+		if slices.Contains(rec.InstructionFiles, claudeFile) || slices.Contains(rec.SkillDirs, claudeSkill) {
+			t.Fatalf("expected Claude paths removed from sync-state.json: %+v", rec)
+		}
+		if !slices.Contains(rec.InstructionFiles, agentsFile) || !slices.Contains(rec.InstructionFiles, cursorFile) {
+			t.Fatalf("expected remaining instruction files in sync-state.json: %+v", rec.InstructionFiles)
+		}
+		if !slices.Contains(rec.SkillDirs, agentsSkill) || !slices.Contains(rec.SkillDirs, cursorSkill) {
+			t.Fatalf("expected remaining skill dirs in sync-state.json: %+v", rec.SkillDirs)
+		}
+		if rec.FileHashes[filepath.Clean(cursorFile)] == "" {
+			t.Fatalf("expected Cursor file hash to be preserved in sync-state.json: %+v", rec.FileHashes)
+		}
+
+		// Unsync Codex (shares AGENTS.md and .agents/skills with Antigravity), preserving Cursor.
+		codexRes, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCodex},
+		})
+		if err != nil {
+			t.Fatalf("Unsync(codex) error: %v", err)
+		}
+		if !slices.Equal(codexRes.RemovedFiles, []string{agentsFile}) || !slices.Equal(codexRes.RemovedDirs, []string{agentsSkill}) {
+			t.Fatalf("unexpected codex unsync result: %+v", codexRes)
+		}
+		if _, err := os.Stat(cursorFile); err != nil {
+			t.Fatalf("expected cursor rule to remain after codex unsync: %v", err)
+		}
+
+		// Unsync Cursor (last remaining agent) should clear exclude block and delete target state key.
+		cursorRes, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCursor},
+		})
+		if err != nil {
+			t.Fatalf("Unsync(cursor) error: %v", err)
+		}
+		if !cursorRes.ExcludeCleaned {
+			t.Fatal("expected ExcludeCleaned=true when removing last agent")
+		}
+		exDataAfter, err := os.ReadFile(excludePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(exDataAfter), excludeStartMarker) {
+			t.Fatalf("expected Relic exclude block to be removed completely:\n%s", string(exDataAfter))
+		}
+		stateAfter, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := stateAfter.Targets[stateKey]; exists {
+			t.Fatalf("expected target %q to be deleted from sync-state.json when no entries remain", stateKey)
+		}
+	})
+
+	t.Run("selective global unsync preserves untouched agents and sync state", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		homeDir := t.TempDir()
+
+		if _, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir}); err != nil {
+			t.Fatalf("global Sync() error: %v", err)
+		}
+
+		claudeFile := filepath.Join(homeDir, ".claude", "CLAUDE.md")
+		claudeSkill := filepath.Join(homeDir, ".claude", "skills", "alpha")
+
+		res, err := Unsync(Options{
+			Scope:   ScopeGlobal,
+			HomeDir: homeDir,
+			Agents:  []Agent{AgentClaude},
+		})
+		if err != nil {
+			t.Fatalf("global Unsync(claude) error: %v", err)
+		}
+		if !slices.Equal(res.RemovedFiles, []string{claudeFile}) || !slices.Equal(res.RemovedDirs, []string{claudeSkill}) {
+			t.Fatalf("unexpected global unsync result: %+v", res)
+		}
+		if len(res.SkippedDirs) != 0 || len(res.SkippedFiles) != 0 {
+			t.Fatalf("expected no skipped entries, got files=%v dirs=%v", res.SkippedFiles, res.SkippedDirs)
+		}
+
+		for _, preserved := range []string{
+			filepath.Join(homeDir, ".codex", "AGENTS.md"),
+			filepath.Join(homeDir, ".gemini", "GEMINI.md"),
+			filepath.Join(homeDir, ".agents", "skills", "alpha", "SKILL.md"),
+			filepath.Join(homeDir, ".cursor", "skills", "alpha", "SKILL.md"),
+			filepath.Join(homeDir, ".gemini", "config", "skills", "alpha", "SKILL.md"),
+		} {
+			if _, err := os.Stat(preserved); err != nil {
+				t.Errorf("expected untouched global path %q to remain: %v", preserved, err)
+			}
+		}
+
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateKey := "global:" + filepath.Clean(homeDir)
+		rec, ok := state.Targets[stateKey]
+		if !ok {
+			t.Fatalf("expected global target %q to remain in sync-state.json", stateKey)
+		}
+		if slices.Contains(rec.InstructionFiles, claudeFile) || slices.Contains(rec.SkillDirs, claudeSkill) {
+			t.Fatalf("expected Claude paths removed from global sync-state.json: %+v", rec)
+		}
+		if !slices.Contains(rec.InstructionFiles, filepath.Join(homeDir, ".codex", "AGENTS.md")) ||
+			!slices.Contains(rec.SkillDirs, filepath.Join(homeDir, ".gemini", "config", "skills", "alpha")) {
+			t.Fatalf("expected untouched global agents preserved in sync-state.json: %+v", rec)
+		}
+	})
+
+	t.Run("skipped modified files and unmanaged skills remain in state and exclude", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude, AgentCursor},
+			Exclude:   true,
+		}); err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+
+		mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		writeTestFile(t, mdcPath, "# User Modified Cursor Rule\n")
+
+		claudeSkill := filepath.Join(projectDir, ".claude", "skills", "alpha")
+		if err := os.Remove(filepath.Join(claudeSkill, ManagedMarkerFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude, AgentCursor},
+		})
+		if err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		if len(res.SkippedFiles) != 1 || len(res.SkippedDirs) != 1 || !res.ExcludeCleaned {
+			t.Fatalf("unexpected unsync result: %+v", res)
+		}
+
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateKey := "project:" + filepath.Clean(projectDir)
+		rec, ok := state.Targets[stateKey]
+		if !ok {
+			t.Fatalf("expected target %q to remain in sync-state.json for skipped entries", stateKey)
+		}
+		if !slices.Equal(rec.InstructionFiles, []string{filepath.Clean(mdcPath)}) {
+			t.Fatalf("InstructionFiles = %v, want [%s]", rec.InstructionFiles, filepath.Clean(mdcPath))
+		}
+		if !slices.Equal(rec.SkillDirs, []string{filepath.Clean(claudeSkill)}) {
+			t.Fatalf("SkillDirs = %v, want [%s]", rec.SkillDirs, filepath.Clean(claudeSkill))
+		}
+		if rec.FileHashes[filepath.Clean(mdcPath)] == "" {
+			t.Fatalf("expected skipped relic.mdc hash to remain in sync-state.json")
+		}
+
+		excludePath, err := gitops.ExcludeFile(projectDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exData, err := os.ReadFile(excludePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exText := string(exData)
+		if strings.Contains(exText, "CLAUDE.md") || strings.Contains(exText, ".cursor/skills/alpha/") {
+			t.Fatalf("expected removed entries to be omitted from exclude:\n%s", exText)
+		}
+		if !strings.Contains(exText, ".cursor/rules/relic.mdc") || !strings.Contains(exText, ".claude/skills/alpha/") {
+			t.Fatalf("expected skipped entries to remain in exclude:\n%s", exText)
+		}
+	})
+
+	t.Run("selective dry-run is read-only and accurately reports ExcludeCleaned", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude, AgentCursor},
+			Exclude:   true,
+		}); err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+
+		excludePath, err := gitops.ExcludeFile(projectDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		excludeBefore, err := os.ReadFile(excludePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statePath, err := config.SyncStatePath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run unsyncing an agent that was NOT synced should report ExcludeCleaned=false.
+		noopDry, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCodex},
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("Unsync(codex, DryRun) error: %v", err)
+		}
+		if noopDry.ExcludeCleaned || len(noopDry.RemovedFiles) != 0 || len(noopDry.RemovedDirs) != 0 {
+			t.Fatalf("expected no-op dry-run for unsynced agent, got: %+v", noopDry)
+		}
+
+		// Dry-run unsyncing Claude should report ExcludeCleaned=true without mutating disk.
+		dryRes, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("Unsync(claude, DryRun) error: %v", err)
+		}
+		if !dryRes.DryRun || !dryRes.ExcludeCleaned || len(dryRes.RemovedFiles) != 1 || len(dryRes.RemovedDirs) != 1 {
+			t.Fatalf("unexpected dry-run result: %+v", dryRes)
+		}
+
+		excludeAfter, err := os.ReadFile(excludePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(excludeAfter) != string(excludeBefore) {
+			t.Fatalf("dry-run must not modify .git/info/exclude")
+		}
+		stateAfter, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(stateAfter) != string(stateBefore) {
+			t.Fatalf("dry-run must not modify sync-state.json")
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); err != nil {
+			t.Fatalf("dry-run must not remove CLAUDE.md: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "alpha")); err != nil {
+			t.Fatalf("dry-run must not remove .claude/skills/alpha: %v", err)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

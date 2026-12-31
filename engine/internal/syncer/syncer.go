@@ -459,7 +459,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 // (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
 // files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
-	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
+	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
 	}
@@ -471,13 +471,16 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 	record := syncState.Targets[stateKey]
 
-	candidateFiles := make([]string, 0, len(instrTargets)+len(record.InstructionFiles))
+	candidateFiles := make([]string, 0, len(instrTargets))
+	selectedInstr := make(map[string]bool, len(instrTargets))
 	for _, t := range instrTargets {
-		candidateFiles = append(candidateFiles, t.path)
+		clean := filepath.Clean(t.path)
+		candidateFiles = append(candidateFiles, clean)
+		selectedInstr[clean] = true
 	}
-	candidateFiles = append(candidateFiles, record.InstructionFiles...)
 	candidateFiles = dedupeStrings(candidateFiles)
 
+	skippedFilesSet := make(map[string]bool)
 	for _, filePath := range candidateFiles {
 		info, statErr := os.Lstat(filePath)
 		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
@@ -493,6 +496,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			actualHash := sha256Hex(rawBytes)
 			if expectedHash == "" || actualHash != expectedHash {
 				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (modified or missing hash record)", filePath))
+				skippedFilesSet[filepath.Clean(filePath)] = true
 				continue
 			}
 			if !opts.DryRun {
@@ -526,10 +530,25 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		}
 	}
 
+	isWithinSelectedSkillRoots := func(dir string) bool {
+		for _, root := range skillRoots {
+			cleanRoot := filepath.Clean(root)
+			if config.IsWithinDir(cleanRoot, dir) && dir != cleanRoot {
+				return true
+			}
+		}
+		return false
+	}
+
 	targetBase := strings.TrimPrefix(strings.TrimPrefix(stateKey, "project:"), "global:")
+	var remainingSkills []string
 	for _, skillDir := range dedupeStrings(record.SkillDirs) {
 		cleanDir := filepath.Clean(skillDir)
 		if !config.IsWithinDir(targetBase, cleanDir) || cleanDir == filepath.Clean(targetBase) {
+			continue
+		}
+		if !isWithinSelectedSkillRoots(cleanDir) {
+			remainingSkills = append(remainingSkills, cleanDir)
 			continue
 		}
 		info, statErr := os.Lstat(cleanDir)
@@ -538,6 +557,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !hasManagedMarker(cleanDir) {
 			res.SkippedDirs = append(res.SkippedDirs, cleanDir)
+			remainingSkills = append(remainingSkills, cleanDir)
 			continue
 		}
 		if !opts.DryRun {
@@ -546,6 +566,29 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			}
 		}
 		res.RemovedDirs = append(res.RemovedDirs, cleanDir)
+	}
+
+	var remainingInstr []string
+	for _, f := range dedupeStrings(record.InstructionFiles) {
+		cleanFile := filepath.Clean(f)
+		if !selectedInstr[cleanFile] || skippedFilesSet[cleanFile] {
+			remainingInstr = append(remainingInstr, cleanFile)
+		}
+	}
+	remainingInstr = dedupeStrings(remainingInstr)
+	remainingSkills = dedupeStrings(remainingSkills)
+	sort.Strings(remainingInstr)
+	sort.Strings(remainingSkills)
+
+	remainingHashes := make(map[string]string)
+	for k, v := range record.FileHashes {
+		cleanKey := filepath.Clean(k)
+		if !selectedInstr[cleanKey] || skippedFilesSet[cleanKey] {
+			remainingHashes[cleanKey] = v
+		}
+	}
+	if len(remainingHashes) == 0 {
+		remainingHashes = nil
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
@@ -558,20 +601,56 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
 		}
 		if readErr == nil {
-			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
-			if changed {
-				if !opts.DryRun {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
-						return nil, fmt.Errorf("write %q: %w", excludePath, err)
+			existingNormalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+			cleaned, hasBlock := removeMarkedBlock(existingNormalized, excludeStartMarker, excludeEndMarker)
+			if hasBlock {
+				if len(remainingInstr) > 0 || len(remainingSkills) > 0 {
+					_, patterns, patErr := computeGitExclude(targetBase, remainingInstr, remainingSkills)
+					if patErr != nil {
+						return nil, patErr
 					}
+					if len(patterns) == 0 {
+						if !opts.DryRun {
+							if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
+								return nil, fmt.Errorf("write %q: %w", excludePath, err)
+							}
+						}
+						res.ExcludeCleaned = true
+					} else {
+						block := excludeStartMarker + "\n" + strings.Join(patterns, "\n") + "\n" + excludeEndMarker
+						updated := upsertMarkedBlock(existingNormalized, block, excludeStartMarker, excludeEndMarker)
+						if updated != existingNormalized {
+							if !opts.DryRun {
+								if _, _, err := applyGitExclude(targetBase, remainingInstr, remainingSkills); err != nil {
+									return nil, err
+								}
+							}
+							res.ExcludeCleaned = true
+						}
+					}
+				} else {
+					if !opts.DryRun {
+						if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
+							return nil, fmt.Errorf("write %q: %w", excludePath, err)
+						}
+					}
+					res.ExcludeCleaned = true
 				}
-				res.ExcludeCleaned = true
 			}
 		}
 	}
 
 	if !opts.DryRun {
-		delete(syncState.Targets, stateKey)
+		if len(remainingInstr) > 0 || len(remainingSkills) > 0 || len(remainingHashes) > 0 {
+			syncState.Targets[stateKey] = config.SyncRecord{
+				InstructionFiles: remainingInstr,
+				SkillDirs:        remainingSkills,
+				FileHashes:       remainingHashes,
+				Excluded:         record.Excluded,
+			}
+		} else {
+			delete(syncState.Targets, stateKey)
+		}
 		if err := config.SaveSyncState(syncState); err != nil {
 			return nil, fmt.Errorf("save sync state: %w", err)
 		}
