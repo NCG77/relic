@@ -265,7 +265,7 @@ func ValidateSubpath(subpath string) error {
 	if strings.HasPrefix(subpath, "/") || strings.HasPrefix(subpath, "-") {
 		return fmt.Errorf("invalid subpath %q: must be a relative path", subpath)
 	}
-	if filepath.IsAbs(subpath) {
+	if hasWindowsDrivePrefix(subpath) || filepath.IsAbs(subpath) {
 		return fmt.Errorf("invalid subpath %q: must be relative", subpath)
 	}
 	for _, seg := range strings.Split(subpath, "/") {
@@ -274,6 +274,13 @@ func ValidateSubpath(subpath string) error {
 		}
 	}
 	return nil
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	return (p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')
 }
 
 // ParseSource resolves a GitHub URL (with optional /tree/<branch>[/<subpath>]),

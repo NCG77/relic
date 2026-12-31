@@ -838,6 +838,81 @@ func TestRelativeStylePath_SymlinkedRepo(t *testing.T) {
 	}
 }
 
+func TestRelativeStylePath_NormalizationAndFallbacks(t *testing.T) {
+	realRoot := t.TempDir()
+	nestedDir := filepath.Join(realRoot, "sub", "brain")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	existingStyle := filepath.Join(nestedDir, "STYLE.md")
+	writeCLIFile(t, existingStyle, "# Style\n")
+	if got := relativeStylePath(realRoot, existingStyle); got != "sub/brain/STYLE.md" {
+		t.Fatalf("relativeStylePath(existing nested) = %q, want %q", got, "sub/brain/STYLE.md")
+	}
+
+	// Non-existent target file whose parent directory exists exercises the parent-dir EvalSymlinks fallback.
+	missingStyle := filepath.Join(nestedDir, "NEW_STYLE.md")
+	if got := relativeStylePath(realRoot, missingStyle); got != "sub/brain/NEW_STYLE.md" {
+		t.Fatalf("relativeStylePath(non-existent target) = %q, want %q", got, "sub/brain/NEW_STYLE.md")
+	}
+
+	// Unrelatable relative path against absolute repoRoot triggers filepath.Rel error fallback.
+	if got := relativeStylePath(realRoot, filepath.Join("relative", "missing", "STYLE.md")); got != "STYLE.md" {
+		t.Fatalf("relativeStylePath(rel error fallback) = %q, want %q", got, "STYLE.md")
+	}
+
+	t.Run("non-existent target through symlinked repo root", func(t *testing.T) {
+		linkRoot := filepath.Join(t.TempDir(), "style-repo-link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if got := relativeStylePath(linkRoot, missingStyle); got != "sub/brain/NEW_STYLE.md" {
+			t.Fatalf("relativeStylePath(symlink, non-existent) = %q, want %q", got, "sub/brain/NEW_STYLE.md")
+		}
+	})
+}
+
+func TestRelativePaths_NormalizationFallbackAndDedupe(t *testing.T) {
+	realRoot := t.TempDir()
+	projDir := filepath.Join(realRoot, "projects", "demo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	existingFile := filepath.Join(projDir, "STATUS.md")
+	writeCLIFile(t, existingFile, "# Status\n")
+	missingFile := filepath.Join(projDir, "PLAN.md")
+
+	got := relativePaths(realRoot, []string{
+		"   ",
+		existingFile,
+		missingFile,
+		existingFile,
+		filepath.Join("relative", "unrelatable", "FILE.md"),
+	})
+	want := []string{"projects/demo/PLAN.md", "projects/demo/STATUS.md"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("relativePaths() = %v, want %v", got, want)
+	}
+	for _, p := range got {
+		if strings.Contains(p, `\`) {
+			t.Errorf("relativePaths() entry %q must use forward slashes", p)
+		}
+	}
+
+	t.Run("existing and non-existent targets through symlinked repo root", func(t *testing.T) {
+		linkRoot := filepath.Join(t.TempDir(), "proj-repo-link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		gotLink := relativePaths(linkRoot, []string{existingFile, missingFile})
+		if !slices.Equal(gotLink, want) {
+			t.Fatalf("relativePaths(symlink) = %v, want %v", gotLink, want)
+		}
+	})
+}
+
 func TestCLI_HandoffLifecycleAndSyncInjection(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 

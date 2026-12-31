@@ -914,6 +914,7 @@ func relativePaths(repoRoot string, absPaths []string) []string {
 		if err != nil {
 			continue
 		}
+		rel = filepath.ToSlash(rel)
 		if !seen[rel] {
 			seen[rel] = true
 			rels = append(rels, rel)

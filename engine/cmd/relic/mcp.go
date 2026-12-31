@@ -558,7 +558,7 @@ func relativeStylePath(repoRoot, stylePath string) string {
 		target = filepath.Join(realDir, filepath.Base(stylePath))
 	}
 	if rel, err := filepath.Rel(base, target); err == nil {
-		return rel
+		return filepath.ToSlash(rel)
 	}
 	return "STYLE.md"
 }

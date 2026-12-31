@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -136,7 +137,7 @@ func TestValidateBranchAndSubpath(t *testing.T) {
 		}
 	}
 
-	badSubpaths := []string{"/abs", "-dash", "a/../b", `a\b`, "a\nb", "a\x00b"}
+	badSubpaths := []string{"/abs", "-dash", "a/../b", `a\b`, "a\nb", "a\x00b", "C:foo", "C:/foo", "c:foo", "c:/foo", "D:", "Z:/nested/dir"}
 	for _, sp := range badSubpaths {
 		if err := ValidateSubpath(sp); err == nil {
 			t.Errorf("ValidateSubpath(%q) expected error", sp)
@@ -146,6 +147,89 @@ func TestValidateBranchAndSubpath(t *testing.T) {
 		if err := ValidateSubpath(ok); err != nil {
 			t.Errorf("ValidateSubpath(%q) unexpected error: %v", ok, err)
 		}
+	}
+}
+
+func TestRelicHome_FallbackAndErrors(t *testing.T) {
+	t.Run("falls back to user home when RELIC_HOME is blank", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", "   ")
+		wantHome, err := os.UserHomeDir()
+		if err != nil {
+			t.Skipf("os.UserHomeDir unavailable: %v", err)
+		}
+		got, err := RelicHome()
+		if err != nil {
+			t.Fatalf("RelicHome() unexpected error: %v", err)
+		}
+		want := filepath.Join(wantHome, ".relic")
+		if got != want {
+			t.Fatalf("RelicHome() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("returns error when user home env vars are unset", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", "")
+		t.Setenv("HOME", "")
+		t.Setenv("USERPROFILE", "")
+		if got, err := RelicHome(); err == nil {
+			t.Fatalf("expected error when home directory env vars are empty, got %q", got)
+		}
+	})
+}
+
+func TestParseSource_LocalPathsAndLocalBrainName(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	sampleDir := filepath.Join(t.TempDir(), "my-brain")
+	if got := localBrainName(sampleDir, ""); got != "my-brain" {
+		t.Fatalf("localBrainName(%q, \"\") = %q, want %q", sampleDir, got, "my-brain")
+	}
+	if got := localBrainName(sampleDir, "work"); got != "my-brain@work" {
+		t.Fatalf("localBrainName(%q, \"work\") = %q, want %q", sampleDir, got, "my-brain@work")
+	}
+
+	absParsed, err := ParseSource(sampleDir, "")
+	if err != nil {
+		t.Fatalf("ParseSource(abs) unexpected error: %v", err)
+	}
+	if absParsed.IsRemote || absParsed.LocalPath != sampleDir || absParsed.Source != sampleDir || absParsed.Name != "my-brain" || absParsed.Branch != "" {
+		t.Fatalf("unexpected absolute local ParseSource result: %+v", absParsed)
+	}
+
+	absBranchParsed, err := ParseSource(sampleDir, "work")
+	if err != nil {
+		t.Fatalf("ParseSource(abs, branch) unexpected error: %v", err)
+	}
+	if absBranchParsed.IsRemote || absBranchParsed.Name != "my-brain@work" || absBranchParsed.Branch != "work" {
+		t.Fatalf("unexpected absolute local ParseSource with branch: %+v", absBranchParsed)
+	}
+
+	workDir := t.TempDir()
+	slugLocalDir := filepath.Join(workDir, "acme", "local-brain")
+	if err := os.MkdirAll(slugLocalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workDir)
+
+	relParsed, err := ParseSource("./acme/local-brain", "")
+	if err != nil {
+		t.Fatalf("ParseSource(relative) unexpected error: %v", err)
+	}
+	wantRelAbs, err := filepath.Abs("./acme/local-brain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relParsed.IsRemote || relParsed.LocalPath != wantRelAbs || relParsed.Name != "local-brain" {
+		t.Fatalf("unexpected relative local ParseSource result: %+v", relParsed)
+	}
+
+	// Existing local directory matching owner/repo must be treated as local rather than a GitHub slug.
+	slugParsed, err := ParseSource("acme/local-brain", "dev")
+	if err != nil {
+		t.Fatalf("ParseSource(existing owner/repo dir) unexpected error: %v", err)
+	}
+	if slugParsed.IsRemote || slugParsed.LocalPath != wantRelAbs || slugParsed.Name != "local-brain@dev" || slugParsed.Branch != "dev" {
+		t.Fatalf("expected existing owner/repo directory to parse as local path, got: %+v", slugParsed)
 	}
 }
 
@@ -165,6 +249,17 @@ func TestIsWithinDir_PrefixCollision(t *testing.T) {
 	}
 	if IsWithinDir(base, filepath.Dir(base)) {
 		t.Error("parent directory must NOT be within base")
+	}
+	if IsWithinDir(base, "relative/path") {
+		t.Error("relative target against absolute base must NOT be within base")
+	}
+	if IsWithinDir("relative/base", base) {
+		t.Error("absolute target against relative base must NOT be within base")
+	}
+	if runtime.GOOS == "windows" {
+		if IsWithinDir(`C:\base`, `D:\base\child`) {
+			t.Error("cross-volume path must NOT be within base")
+		}
 	}
 }
 

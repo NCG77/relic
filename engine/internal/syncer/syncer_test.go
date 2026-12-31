@@ -403,6 +403,108 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 			t.Fatalf("expected exclude entries when syncing through symlinked repo path, got none (excludeFile=%q)", res.ExcludeFile)
 		}
 	})
+
+	t.Run("project --dry-run --exclude computes patterns without writing files", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Profile:   "coding",
+			Exclude:   true,
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("Sync(DryRun, Exclude) error: %v", err)
+		}
+		if !res.DryRun {
+			t.Fatal("expected DryRun=true")
+		}
+		if res.ExcludeFile == "" || len(res.ExcludeEntries) == 0 {
+			t.Fatalf("expected dry-run exclude entries, got file=%q entries=%v", res.ExcludeFile, res.ExcludeEntries)
+		}
+		if !slices.Contains(res.ExcludeEntries, "AGENTS.md") || !slices.Contains(res.ExcludeEntries, ".agents/skills/clean-code/") {
+			t.Fatalf("unexpected dry-run ExcludeEntries: %v", res.ExcludeEntries)
+		}
+		for _, entry := range res.ExcludeEntries {
+			if strings.Contains(entry, `\`) {
+				t.Errorf("exclude entry %q must use forward slashes", entry)
+			}
+		}
+		for _, notWritten := range []string{
+			filepath.Join(projectDir, "AGENTS.md"),
+			filepath.Join(projectDir, "CLAUDE.md"),
+			filepath.Join(projectDir, ".agents"),
+		} {
+			if _, err := os.Stat(notWritten); !os.IsNotExist(err) {
+				t.Fatalf("dry-run sync must not create %q", notWritten)
+			}
+		}
+		if data, err := os.ReadFile(res.ExcludeFile); err == nil && strings.Contains(string(data), excludeStartMarker) {
+			t.Fatalf("dry-run sync must not write to %q:\n%s", res.ExcludeFile, string(data))
+		}
+	})
+
+	t.Run("project --dry-run --exclude works through symlinked repo path", func(t *testing.T) {
+		realRepo := t.TempDir()
+		if out, err := exec.Command("git", "-C", realRepo, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+		linkRepo := filepath.Join(t.TempDir(), "dry-run-repo-link")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: linkRepo,
+			Profile:   "coding",
+			Exclude:   true,
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("Sync(DryRun, Exclude) through symlink failed: %v", err)
+		}
+		if !slices.Contains(res.ExcludeEntries, "AGENTS.md") || !slices.Contains(res.ExcludeEntries, ".agents/skills/clean-code/") {
+			t.Fatalf("unexpected dry-run symlink ExcludeEntries: %v", res.ExcludeEntries)
+		}
+		if _, err := os.Stat(filepath.Join(realRepo, "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatal("dry-run sync through symlink must not write AGENTS.md")
+		}
+	})
+}
+
+func TestCanonicalPath_AncestorWalkAndSymlinks(t *testing.T) {
+	realDir := t.TempDir()
+	resolvedRealDir, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedRealDir = filepath.Clean(resolvedRealDir)
+
+	if got := canonicalPath(realDir); got != resolvedRealDir {
+		t.Fatalf("canonicalPath(%q) = %q, want %q", realDir, got, resolvedRealDir)
+	}
+
+	nonExistent := filepath.Join(realDir, "missing-a", "missing-b", "CLAUDE.md")
+	wantNonExistent := filepath.Join(resolvedRealDir, "missing-a", "missing-b", "CLAUDE.md")
+	if got := canonicalPath(nonExistent); got != wantNonExistent {
+		t.Fatalf("canonicalPath(%q) = %q, want %q", nonExistent, got, wantNonExistent)
+	}
+
+	t.Run("non-existent nested path under symlinked parent", func(t *testing.T) {
+		linkDir := filepath.Join(t.TempDir(), "parent-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		linkedMissing := filepath.Join(linkDir, "missing-a", "missing-b", "CLAUDE.md")
+		if got := canonicalPath(linkedMissing); got != wantNonExistent {
+			t.Fatalf("canonicalPath(%q) = %q, want %q", linkedMissing, got, wantNonExistent)
+		}
+	})
 }
 
 func loadTestBrain(t *testing.T, files map[string]string) *skill.Brain {
