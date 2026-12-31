@@ -388,6 +388,241 @@ func TestValidateBrainDir(t *testing.T) {
 			})
 		}
 	})
+	t.Run("missing optional STYLE.md and project docs accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "my-app"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected no validation errors, got: %v", errs)
+		}
+		if brain.StyleMD != "" {
+			t.Fatalf("expected empty StyleMD when STYLE.md is missing, got %q", brain.StyleMD)
+		}
+		if len(brain.ProjectNames) != 1 || brain.ProjectNames[0] != "my-app" {
+			t.Fatalf("ProjectNames = %v, want [my-app]", brain.ProjectNames)
+		}
+	})
+
+	t.Run("directory paths rejected for AGENTS.md, STYLE.md, and project docs", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			setup       func(t *testing.T, dir string)
+			wantField   string
+			wantMessage string
+		}{
+			{
+				name: "AGENTS.md is a directory",
+				setup: func(t *testing.T, dir string) {
+					if err := os.MkdirAll(filepath.Join(dir, "AGENTS.md"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+				},
+				wantField:   "AGENTS.md",
+				wantMessage: "AGENTS.md must be a file, not a directory",
+			},
+			{
+				name: "STYLE.md is a directory",
+				setup: func(t *testing.T, dir string) {
+					writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+					if err := os.MkdirAll(filepath.Join(dir, "STYLE.md"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+				},
+				wantField:   "STYLE.md",
+				wantMessage: "STYLE.md must be a file, not a directory",
+			},
+			{
+				name: "project PLAN.md is a directory",
+				setup: func(t *testing.T, dir string) {
+					writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+					writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+					if err := os.MkdirAll(filepath.Join(dir, "projects", "my-app", "PLAN.md"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+				wantField:   "projects",
+				wantMessage: "PLAN.md must be a file, not a directory",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				tc.setup(t, dir)
+
+				_, errs, err := ValidateBrainDir(dir)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				found := false
+				for _, ve := range errs {
+					if ve.Field == tc.wantField && ve.Message == tc.wantMessage {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected error field=%q message=%q, got: %v", tc.wantField, tc.wantMessage, errs)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized project doc rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		writeTestFile(t, filepath.Join(dir, "projects", "my-app", "STATUS.md"), strings.Repeat("a", MaxMarkdownBytes+1))
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		found := false
+		for _, ve := range errs {
+			if ve.Field == "projects" && strings.Contains(ve.Message, "STATUS.md exceeds maximum size") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected oversized STATUS.md error, got: %v", errs)
+		}
+	})
+
+	t.Run("symlinked project doc rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		projDir := filepath.Join(dir, "projects", "my-app")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		secret := filepath.Join(t.TempDir(), "secret.md")
+		writeTestFile(t, secret, "# Secret\n")
+		if err := os.Symlink(secret, filepath.Join(projDir, "DECISIONS.md")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		found := false
+		for _, ve := range errs {
+			if ve.Field == "projects" && ve.Message == "DECISIONS.md must not be a symlink" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected symlinked DECISIONS.md error, got: %v", errs)
+		}
+	})
+
+	t.Run("BOM and CRLF inputs normalized across AGENTS.md, STYLE.md, and project docs", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "\uFEFF# Team Brain\r\n\r\nLine 2.\r\n")
+		writeTestFile(t, filepath.Join(dir, "STYLE.md"), "\uFEFF# Style\r\n- Rule 1\r\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		writeTestFile(t, filepath.Join(dir, "projects", "my-app", "STATUS.md"), "\uFEFF# Status\r\nAll good.\r\n")
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected no validation errors, got: %v", errs)
+		}
+		if brain.AgentsMD != "# Team Brain\n\nLine 2.\n" {
+			t.Fatalf("AgentsMD = %q, want normalized LF without BOM", brain.AgentsMD)
+		}
+		if brain.StyleMD != "# Style\n- Rule 1\n" {
+			t.Fatalf("StyleMD = %q, want normalized LF without BOM", brain.StyleMD)
+		}
+	})
+
+	t.Run("normalized content preserved when content checks fail", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "\uFEFF# Brain\r\n<!-- relic:start -->\r\n")
+		writeTestFile(t, filepath.Join(dir, "STYLE.md"), "\uFEFF# Style\r\n<!-- relic:end -->\r\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) != 2 {
+			t.Fatalf("expected 2 validation errors, got %d: %v", len(errs), errs)
+		}
+		if brain.AgentsMD != "# Brain\n<!-- relic:start -->\n" {
+			t.Fatalf("AgentsMD = %q, want normalized content preserved", brain.AgentsMD)
+		}
+		if brain.StyleMD != "# Style\n<!-- relic:end -->\n" {
+			t.Fatalf("StyleMD = %q, want normalized content preserved", brain.StyleMD)
+		}
+	})
+}
+
+func TestValidateMarkdownFile(t *testing.T) {
+	t.Run("optional missing file returns empty content and nil error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "STYLE.md")
+		content, valErr := validateMarkdownFile(path, "STYLE.md", "STYLE.md", false, false)
+		if valErr != nil {
+			t.Fatalf("expected nil ValidationError, got: %v", valErr)
+		}
+		if content != "" {
+			t.Fatalf("expected empty content, got %q", content)
+		}
+	})
+
+	t.Run("required missing file returns missing or unreadable error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "AGENTS.md")
+		content, valErr := validateMarkdownFile(path, "AGENTS.md", "AGENTS.md", true, true)
+		if valErr == nil {
+			t.Fatal("expected ValidationError for missing required file")
+		}
+		if content != "" {
+			t.Fatalf("expected empty content, got %q", content)
+		}
+		if valErr.File != path || valErr.Field != "AGENTS.md" || !strings.HasPrefix(valErr.Message, "missing or unreadable AGENTS.md:") {
+			t.Fatalf("unexpected ValidationError: %+v", valErr)
+		}
+	})
+
+	t.Run("BOM and CRLF normalized before empty and marker checks", func(t *testing.T) {
+		dir := t.TempDir()
+
+		emptyPath := filepath.Join(dir, "empty.md")
+		writeTestFile(t, emptyPath, "\uFEFF\r\n   \r\n")
+		content, valErr := validateMarkdownFile(emptyPath, "AGENTS.md", "AGENTS.md", true, true)
+		if valErr == nil || valErr.Message != "AGENTS.md must not be empty" {
+			t.Fatalf("expected empty file error, got: %+v", valErr)
+		}
+		if content != "\n   \n" {
+			t.Fatalf("content = %q, want normalized content", content)
+		}
+
+		docPath := filepath.Join(dir, "STATUS.md")
+		writeTestFile(t, docPath, "\uFEFF# Status\r\nLine 2\rLine 3\r\n")
+		content, valErr = validateMarkdownFile(docPath, "projects", "STATUS.md", false, false)
+		if valErr != nil {
+			t.Fatalf("unexpected ValidationError: %v", valErr)
+		}
+		if content != "# Status\nLine 2\nLine 3\n" {
+			t.Fatalf("content = %q, want normalized LF without BOM", content)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

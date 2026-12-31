@@ -223,101 +223,16 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	}
 	var errs []ValidationError
 
-	agentsInfo, err := os.Lstat(brain.AgentsPath)
-	if err != nil {
-		errs = append(errs, ValidationError{
-			File:    brain.AgentsPath,
-			Field:   "AGENTS.md",
-			Message: fmt.Sprintf("missing or unreadable AGENTS.md: %v", err),
-		})
-	} else if agentsInfo.Mode()&os.ModeSymlink != 0 {
-		errs = append(errs, ValidationError{
-			File:    brain.AgentsPath,
-			Field:   "AGENTS.md",
-			Message: "AGENTS.md must not be a symlink",
-		})
-	} else if agentsInfo.IsDir() {
-		errs = append(errs, ValidationError{
-			File:    brain.AgentsPath,
-			Field:   "AGENTS.md",
-			Message: "AGENTS.md must be a file, not a directory",
-		})
-	} else if agentsInfo.Size() > MaxMarkdownBytes {
-		errs = append(errs, ValidationError{
-			File:    brain.AgentsPath,
-			Field:   "AGENTS.md",
-			Message: fmt.Sprintf("AGENTS.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
-		})
-	} else {
-		agentsData, readErr := os.ReadFile(brain.AgentsPath)
-		if readErr != nil {
-			errs = append(errs, ValidationError{
-				File:    brain.AgentsPath,
-				Field:   "AGENTS.md",
-				Message: fmt.Sprintf("cannot read AGENTS.md: %v", readErr),
-			})
-		} else {
-			brain.AgentsMD = normalizeLineEndings(strings.TrimPrefix(string(agentsData), "\uFEFF"))
-			if strings.TrimSpace(brain.AgentsMD) == "" {
-				errs = append(errs, ValidationError{
-					File:    brain.AgentsPath,
-					Field:   "AGENTS.md",
-					Message: "AGENTS.md must not be empty",
-				})
-			} else if containsRelicMarker(brain.AgentsMD) {
-				errs = append(errs, ValidationError{
-					File:    brain.AgentsPath,
-					Field:   "AGENTS.md",
-					Message: fmt.Sprintf("AGENTS.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
-				})
-			}
-		}
+	agentsContent, agentsErr := validateMarkdownFile(brain.AgentsPath, "AGENTS.md", "AGENTS.md", true, true)
+	brain.AgentsMD = agentsContent
+	if agentsErr != nil {
+		errs = append(errs, *agentsErr)
 	}
 
-	if styleInfo, statErr := os.Lstat(brain.StylePath); statErr == nil {
-		if styleInfo.Mode()&os.ModeSymlink != 0 {
-			errs = append(errs, ValidationError{
-				File:    brain.StylePath,
-				Field:   "STYLE.md",
-				Message: "STYLE.md must not be a symlink",
-			})
-		} else if styleInfo.IsDir() {
-			errs = append(errs, ValidationError{
-				File:    brain.StylePath,
-				Field:   "STYLE.md",
-				Message: "STYLE.md must be a file, not a directory",
-			})
-		} else if styleInfo.Size() > MaxMarkdownBytes {
-			errs = append(errs, ValidationError{
-				File:    brain.StylePath,
-				Field:   "STYLE.md",
-				Message: fmt.Sprintf("STYLE.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
-			})
-		} else {
-			styleData, readErr := os.ReadFile(brain.StylePath)
-			if readErr != nil {
-				errs = append(errs, ValidationError{
-					File:    brain.StylePath,
-					Field:   "STYLE.md",
-					Message: fmt.Sprintf("cannot read STYLE.md: %v", readErr),
-				})
-			} else {
-				brain.StyleMD = normalizeLineEndings(strings.TrimPrefix(string(styleData), "\uFEFF"))
-				if containsRelicMarker(brain.StyleMD) {
-					errs = append(errs, ValidationError{
-						File:    brain.StylePath,
-						Field:   "STYLE.md",
-						Message: fmt.Sprintf("STYLE.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
-					})
-				}
-			}
-		}
-	} else if !os.IsNotExist(statErr) {
-		errs = append(errs, ValidationError{
-			File:    brain.StylePath,
-			Field:   "STYLE.md",
-			Message: fmt.Sprintf("cannot stat STYLE.md: %v", statErr),
-		})
+	styleContent, styleErr := validateMarkdownFile(brain.StylePath, "STYLE.md", "STYLE.md", false, false)
+	brain.StyleMD = styleContent
+	if styleErr != nil {
+		errs = append(errs, *styleErr)
 	}
 
 	skillsDir := filepath.Join(dir, "skills")
@@ -499,60 +414,77 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 		}
 		for _, doc := range projectDocFiles {
 			docPath := filepath.Join(entryPath, doc)
-			docInfo, statErr := os.Lstat(docPath)
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					continue
-				}
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("cannot stat %s: %v", doc, statErr),
-				})
-				continue
-			}
-			if docInfo.Mode()&os.ModeSymlink != 0 {
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("%s must not be a symlink", doc),
-				})
-				continue
-			}
-			if docInfo.IsDir() {
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("%s must be a file, not a directory", doc),
-				})
-				continue
-			}
-			if docInfo.Size() > MaxMarkdownBytes {
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", doc, MaxMarkdownBytes),
-				})
-				continue
-			}
-			docData, readErr := os.ReadFile(docPath)
-			if readErr != nil {
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("cannot read %s: %v", doc, readErr),
-				})
-				continue
-			}
-			if containsRelicMarker(string(docData)) {
-				errs = append(errs, ValidationError{
-					File:    docPath,
-					Field:   "projects",
-					Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", doc, relicStartMarker, relicEndMarker),
-				})
+			if _, valErr := validateMarkdownFile(docPath, "projects", doc, false, false); valErr != nil {
+				errs = append(errs, *valErr)
 			}
 		}
 		names = append(names, name)
 	}
 	return names, errs
+}
+
+func validateMarkdownFile(path, field, label string, required, requireNonEmpty bool) (string, *ValidationError) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if required {
+			return "", &ValidationError{
+				File:    path,
+				Field:   field,
+				Message: fmt.Sprintf("missing or unreadable %s: %v", label, err),
+			}
+		}
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("cannot stat %s: %v", label, err),
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("%s must not be a symlink", label),
+		}
+	}
+	if info.IsDir() {
+		return "", &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("%s must be a file, not a directory", label),
+		}
+	}
+	if info.Size() > MaxMarkdownBytes {
+		return "", &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", label, MaxMarkdownBytes),
+		}
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return "", &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("cannot read %s: %v", label, readErr),
+		}
+	}
+	content := normalizeLineEndings(strings.TrimPrefix(string(data), "\uFEFF"))
+	if requireNonEmpty && strings.TrimSpace(content) == "" {
+		return content, &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("%s must not be empty", label),
+		}
+	}
+	if containsRelicMarker(content) {
+		return content, &ValidationError{
+			File:    path,
+			Field:   field,
+			Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", label, relicStartMarker, relicEndMarker),
+		}
+	}
+	return content, nil
 }
