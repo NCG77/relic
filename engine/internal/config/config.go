@@ -35,10 +35,11 @@ func (e BrainEntry) EffectiveBrainDir() string {
 	return e.LocalPath
 }
 
-// Config stores the active brain pointer and known brain repositories.
+// Config stores the active brain pointer, known brain repositories, and optional global sync defaults.
 type Config struct {
-	ActiveBrain string                `json:"active_brain"`
-	Brains      map[string]BrainEntry `json:"brains"`
+	ActiveBrain  string                `json:"active_brain"`
+	Brains       map[string]BrainEntry `json:"brains"`
+	SyncDefaults *SyncDefaults         `json:"sync_defaults,omitempty"`
 }
 
 // SyncRecord tracks Relic-managed files and skills written to a target directory.
@@ -116,11 +117,14 @@ func Load() (*Config, error) {
 	}
 
 	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	if err := decodeStrictJSON(data, path, &cfg); err != nil {
+		return nil, err
 	}
 	if cfg.Brains == nil {
 		cfg.Brains = make(map[string]BrainEntry)
+	}
+	if err := ValidateSyncDefaults(cfg.SyncDefaults, path); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }

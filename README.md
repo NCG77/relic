@@ -218,8 +218,8 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
 | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
 | `relic list` | List registered brains (`*` marks active; alias: `ls`) |
-| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
-| `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
+| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory \| --project-memory] [--exclude \| --no-exclude] [--config <path>] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; supports layered JSON defaults in `$RELIC_HOME/config.json`, `.relic/config.json`, and `.relic/config.local.json`) |
+| `relic unsync [--project \| --global] [--agents ...] [--config <path>] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`; reuses resolved `scope` and `agents` defaults) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
 | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
 | `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |

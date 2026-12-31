@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,9 +256,9 @@ func runList(args []string, stdout, stderr io.Writer) int {
 }
 
 func runSync(args []string, stdout, stderr io.Writer) int {
-	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
-	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	cli, err := parseSyncArgs(args)
+	if cli.Help {
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory | --project-memory] [--exclude | --no-exclude] [--config <path>] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -265,7 +266,19 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain(sourceOverride, branch, forceRefresh)
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: get working directory: %v\n", err)
+		return 1
+	}
+
+	opts, sourceOverride, branch, err := resolveSyncOptions(cwd, cli)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	entry, brain, err := resolveBrain(sourceOverride, branch, cli.Refresh)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -312,40 +325,26 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 }
 
 func runUnsync(args []string, stdout, stderr io.Writer) int {
-	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+	cli, err := parseUnsyncArgs(args)
+	if cli.Help {
+		fmt.Fprintln(stdout, "Usage: relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--config <path>] [--dry-run]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
-			return 0
-		case arg == "--project":
-			opts.Scope = syncer.ScopeProject
-		case arg == "--global" || arg == "-g":
-			opts.Scope = syncer.ScopeGlobal
-		case arg == "--dry-run":
-			opts.DryRun = true
-		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
-			val, nextIdx, err := readFlagValue(args, i, "--agents")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			parsed, err := syncer.ParseAgents(val)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			opts.Agents = parsed
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: get working directory: %v\n", err)
+		return 1
+	}
+
+	opts, err := resolveUnsyncOptions(cwd, cli)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
 
 	res, err := syncer.Unsync(opts)
@@ -394,81 +393,297 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
-	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
-	}
-	var sourceOverride, branch string
-	var forceRefresh bool
+type syncCLIArgs struct {
+	Scope           *syncer.Scope
+	Agents          *[]syncer.Agent
+	Profile         *string
+	ProjectName     *string
+	Exclude         *bool
+	NoProjectMemory *bool
+	Source          *string
+	Branch          *string
+	ConfigPath      string
+	Force           bool
+	AllowScripts    bool
+	DryRun          bool
+	Refresh         bool
+	Help            bool
+}
+
+type unsyncCLIArgs struct {
+	Scope      *syncer.Scope
+	Agents     *[]syncer.Agent
+	ConfigPath string
+	DryRun     bool
+	Help       bool
+}
+
+func parseSyncArgs(args []string) (syncCLIArgs, error) {
+	var cli syncCLIArgs
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			return opts, "", "", false, true, nil
+			cli.Help = true
+			return cli, nil
 		case arg == "--project":
-			opts.Scope = syncer.ScopeProject
+			scope := syncer.ScopeProject
+			cli.Scope = &scope
 		case arg == "--global" || arg == "-g":
-			opts.Scope = syncer.ScopeGlobal
-		case arg == "--exclude":
-			opts.Exclude = true
-		case arg == "--force":
-			opts.Force = true
-		case arg == "--allow-scripts":
-			opts.AllowScripts = true
-		case arg == "--dry-run":
-			opts.DryRun = true
-		case arg == "--no-project-memory":
-			opts.NoProjectMemory = true
-		case arg == "--refresh":
-			forceRefresh = true
+			scope := syncer.ScopeGlobal
+			cli.Scope = &scope
+		case arg == "--exclude" || strings.HasPrefix(arg, "--exclude="):
+			val, err := parseBoolFlag(arg, "--exclude", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.Exclude = &val
+		case arg == "--no-exclude" || strings.HasPrefix(arg, "--no-exclude="):
+			val, err := parseBoolFlag(arg, "--no-exclude", true)
+			if err != nil {
+				return cli, err
+			}
+			exclude := !val
+			cli.Exclude = &exclude
+		case arg == "--force" || strings.HasPrefix(arg, "--force="):
+			val, err := parseBoolFlag(arg, "--force", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.Force = val
+		case arg == "--allow-scripts" || strings.HasPrefix(arg, "--allow-scripts="):
+			val, err := parseBoolFlag(arg, "--allow-scripts", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.AllowScripts = val
+		case arg == "--dry-run" || strings.HasPrefix(arg, "--dry-run="):
+			val, err := parseBoolFlag(arg, "--dry-run", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.DryRun = val
+		case arg == "--no-project-memory" || strings.HasPrefix(arg, "--no-project-memory="):
+			val, err := parseBoolFlag(arg, "--no-project-memory", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.NoProjectMemory = &val
+		case arg == "--project-memory" || strings.HasPrefix(arg, "--project-memory="):
+			val, err := parseBoolFlag(arg, "--project-memory", true)
+			if err != nil {
+				return cli, err
+			}
+			noMem := !val
+			cli.NoProjectMemory = &noMem
+		case arg == "--refresh" || strings.HasPrefix(arg, "--refresh="):
+			val, err := parseBoolFlag(arg, "--refresh", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.Refresh = val
+		case arg == "--config" || strings.HasPrefix(arg, "--config="):
+			val, nextIdx, err := readFlagValue(args, i, "--config")
+			if err != nil {
+				return cli, err
+			}
+			i = nextIdx
+			cli.ConfigPath = val
 		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
 			val, nextIdx, err := readFlagValue(args, i, "--project-name")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
 			i = nextIdx
-			opts.ProjectName = val
+			cli.ProjectName = &val
 		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
 			val, nextIdx, err := readFlagValue(args, i, "--agents")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
 			i = nextIdx
 			parsed, err := syncer.ParseAgents(val)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
-			opts.Agents = parsed
+			cli.Agents = &parsed
 		case arg == "--profile" || strings.HasPrefix(arg, "--profile="):
 			val, nextIdx, err := readFlagValue(args, i, "--profile")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
 			i = nextIdx
-			opts.Profile = val
+			cli.Profile = &val
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
 			i = nextIdx
-			sourceOverride = val
+			cli.Source = &val
 		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
 			name := flagBaseName(arg, "--branch", "-b")
 			val, nextIdx, err := readFlagValue(args, i, name)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return cli, err
 			}
 			i = nextIdx
-			branch = val
+			cli.Branch = &val
 		default:
-			return opts, "", "", false, false, fmt.Errorf("unexpected argument %q", arg)
+			return cli, fmt.Errorf("unexpected argument %q", arg)
 		}
 	}
 
-	return opts, sourceOverride, branch, forceRefresh, false, nil
+	return cli, nil
+}
+
+func parseUnsyncArgs(args []string) (unsyncCLIArgs, error) {
+	var cli unsyncCLIArgs
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			cli.Help = true
+			return cli, nil
+		case arg == "--project":
+			scope := syncer.ScopeProject
+			cli.Scope = &scope
+		case arg == "--global" || arg == "-g":
+			scope := syncer.ScopeGlobal
+			cli.Scope = &scope
+		case arg == "--dry-run" || strings.HasPrefix(arg, "--dry-run="):
+			val, err := parseBoolFlag(arg, "--dry-run", true)
+			if err != nil {
+				return cli, err
+			}
+			cli.DryRun = val
+		case arg == "--config" || strings.HasPrefix(arg, "--config="):
+			val, nextIdx, err := readFlagValue(args, i, "--config")
+			if err != nil {
+				return cli, err
+			}
+			i = nextIdx
+			cli.ConfigPath = val
+		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
+			val, nextIdx, err := readFlagValue(args, i, "--agents")
+			if err != nil {
+				return cli, err
+			}
+			i = nextIdx
+			parsed, err := syncer.ParseAgents(val)
+			if err != nil {
+				return cli, err
+			}
+			cli.Agents = &parsed
+		default:
+			return cli, fmt.Errorf("unexpected argument %q", arg)
+		}
+	}
+
+	return cli, nil
+}
+
+func resolveSyncOptions(projectDir string, cli syncCLIArgs) (syncer.Options, string, string, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return syncer.Options{}, "", "", err
+	}
+
+	resolved, err := config.ResolveSyncDefaults(cfg.SyncDefaults, projectDir, cli.ConfigPath)
+	if err != nil {
+		return syncer.Options{}, "", "", err
+	}
+
+	agents := make([]syncer.Agent, len(resolved.Agents))
+	for i, name := range resolved.Agents {
+		agents[i] = syncer.Agent(name)
+	}
+
+	opts := syncer.Options{
+		Scope:           syncer.Scope(resolved.Scope),
+		Agents:          agents,
+		Profile:         resolved.Profile,
+		ProjectName:     resolved.ProjectName,
+		NoProjectMemory: resolved.NoProjectMemory,
+		Exclude:         resolved.Exclude,
+		Force:           cli.Force,
+		AllowScripts:    cli.AllowScripts,
+		DryRun:          cli.DryRun,
+	}
+	source := resolved.Source
+	branch := resolved.Branch
+
+	if cli.Scope != nil {
+		opts.Scope = *cli.Scope
+	}
+	if cli.Agents != nil {
+		opts.Agents = *cli.Agents
+	}
+	if cli.Profile != nil {
+		opts.Profile = *cli.Profile
+	}
+	if cli.ProjectName != nil {
+		opts.ProjectName = *cli.ProjectName
+	}
+	if cli.Exclude != nil {
+		opts.Exclude = *cli.Exclude
+	}
+	if cli.NoProjectMemory != nil {
+		opts.NoProjectMemory = *cli.NoProjectMemory
+	}
+	if cli.Source != nil {
+		source = *cli.Source
+	}
+	if cli.Branch != nil {
+		branch = *cli.Branch
+	}
+
+	return opts, source, branch, nil
+}
+
+func resolveUnsyncOptions(projectDir string, cli unsyncCLIArgs) (syncer.Options, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return syncer.Options{}, err
+	}
+
+	resolved, err := config.ResolveSyncDefaults(cfg.SyncDefaults, projectDir, cli.ConfigPath)
+	if err != nil {
+		return syncer.Options{}, err
+	}
+
+	agents := make([]syncer.Agent, len(resolved.Agents))
+	for i, name := range resolved.Agents {
+		agents[i] = syncer.Agent(name)
+	}
+
+	opts := syncer.Options{
+		Scope:  syncer.Scope(resolved.Scope),
+		Agents: agents,
+		DryRun: cli.DryRun,
+	}
+	if cli.Scope != nil {
+		opts.Scope = *cli.Scope
+	}
+	if cli.Agents != nil {
+		opts.Agents = *cli.Agents
+	}
+	return opts, nil
+}
+
+func parseBoolFlag(arg, flagName string, defaultVal bool) (bool, error) {
+	if arg == flagName {
+		return defaultVal, nil
+	}
+	prefix := flagName + "="
+	raw := strings.TrimPrefix(arg, prefix)
+	val, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean value %q for flag %s (expected true or false)", raw, flagName)
+	}
+	return val, nil
 }
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
@@ -971,8 +1186,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
-	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory | --project-memory] [--exclude | --no-exclude] [--config <path>] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--config <path>] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)

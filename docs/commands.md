@@ -11,8 +11,8 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
-| `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory \| --project-memory] [--exclude \| --no-exclude] [--config <path>] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all`; reads layered JSON defaults |
+| `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--config <path>] [--dry-run]` | `--project` default; `-g` for `--global`; reuses resolved `scope` and `agents` defaults; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
@@ -146,6 +146,36 @@ relic sync --project --no-project-memory
 
 # One-off sync from another repo/branch without switching active brain
 relic sync --project --exclude --source NCG77/relic --branch personal --refresh
+
+# Override boolean defaults from config files on the CLI
+relic sync --no-exclude --project-memory
+relic sync --exclude=false
+
+# Load an explicit config file instead of auto-discovered .relic/config*.json
+relic sync --config ./ci-sync.json
+```
+
+#### Persistent Layered Sync Defaults (JSON)
+
+Avoid repeating flags on every `relic sync` / `relic unsync` run by configuring persistent defaults. Relic merges settings in strict precedence order (lowest to highest):
+
+1. Hardcoded defaults (`scope: "project"`, `agents: ["claude", "cursor", "codex", "antigravity"]`, booleans `false`)
+2. Global user defaults in `$RELIC_HOME/config.json` under `"sync_defaults"`
+3. Committed repository defaults in `.relic/config.json`
+4. Untracked personal overrides in `.relic/config.local.json`
+5. Explicit CLI flags
+
+Passing `--config <path>` loads only `<path>` on top of global `sync_defaults` (bypassing `.relic/config.json` and `.relic/config.local.json`) and fails if `<path>` does not exist.
+
+Supported keys: `scope`, `agents` (array or comma-separated string), `profile`, `project_name`, `exclude`, `no_project_memory`, `source`, and `branch`. Unknown keys fail fast with the file path and field name, and `allow_scripts` / `force` are explicitly rejected in config files for security (pass `--allow-scripts` or `--force` on the CLI).
+
+```json
+{
+  "scope": "project",
+  "agents": ["claude", "cursor"],
+  "profile": "review",
+  "exclude": true
+}
 ```
 
 | Agent Flag | `--project` Targets | `--global` Targets |

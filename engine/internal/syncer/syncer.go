@@ -135,29 +135,13 @@ type UnsyncResult struct {
 // ParseAgents parses a comma-separated agent list into validated Agent values.
 // It accepts "all" (or empty input) for DefaultAgents, and "gemini" as an alias for AgentAntigravity.
 func ParseAgents(raw string) ([]Agent, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "all") {
-		return slices.Clone(DefaultAgents), nil
+	names, err := config.ParseAgentNames(raw)
+	if err != nil {
+		return nil, err
 	}
-
-	seen := make(map[Agent]bool)
-	var out []Agent
-	for _, part := range strings.Split(trimmed, ",") {
-		name := Agent(strings.ToLower(strings.TrimSpace(part)))
-		switch name {
-		case AgentClaude, AgentCursor, AgentCodex, AgentAntigravity:
-			if !seen[name] {
-				seen[name] = true
-				out = append(out, name)
-			}
-		case "gemini":
-			if !seen[AgentAntigravity] {
-				seen[AgentAntigravity] = true
-				out = append(out, AgentAntigravity)
-			}
-		default:
-			return nil, fmt.Errorf("unknown agent %q (supported: claude, cursor, codex, antigravity)", part)
-		}
+	out := make([]Agent, len(names))
+	for i, name := range names {
+		out[i] = Agent(name)
 	}
 	return out, nil
 }
