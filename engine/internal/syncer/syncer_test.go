@@ -434,6 +434,281 @@ func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
 	}
 }
 
+func TestSync_RejectsSymlinkedIntermediateDirectories(t *testing.T) {
+	cases := []struct {
+		name         string
+		symlinkRel   string
+		agents       []Agent
+		expectAbsent string
+	}{
+		{
+			name:         "cursor dir symlink",
+			symlinkRel:   ".cursor",
+			agents:       []Agent{AgentCursor},
+			expectAbsent: filepath.Join("rules", "relic.mdc"),
+		},
+		{
+			name:         "cursor rules dir symlink",
+			symlinkRel:   filepath.Join(".cursor", "rules"),
+			agents:       []Agent{AgentCursor},
+			expectAbsent: "relic.mdc",
+		},
+		{
+			name:         "claude dir symlink",
+			symlinkRel:   ".claude",
+			agents:       []Agent{AgentClaude},
+			expectAbsent: filepath.Join("skills", "canary-skill"),
+		},
+		{
+			name:         "claude skills dir symlink",
+			symlinkRel:   filepath.Join(".claude", "skills"),
+			agents:       []Agent{AgentClaude},
+			expectAbsent: "canary-skill",
+		},
+		{
+			name:         "agents dir symlink",
+			symlinkRel:   ".agents",
+			agents:       []Agent{AgentCodex},
+			expectAbsent: filepath.Join("skills", "canary-skill"),
+		},
+		{
+			name:         "agents skills dir symlink",
+			symlinkRel:   filepath.Join(".agents", "skills"),
+			agents:       []Agent{AgentCodex},
+			expectAbsent: "canary-skill",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				label  string
+				dryRun bool
+				force  bool
+			}{
+				{label: "normal"},
+				{label: "dry-run", dryRun: true},
+				{label: "force", force: true},
+			} {
+				t.Run(mode.label, func(t *testing.T) {
+					t.Setenv("RELIC_HOME", t.TempDir())
+					brain := loadTestBrain(t, map[string]string{
+						"AGENTS.md":                     "# Brain Rules\n",
+						"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+					})
+
+					outsideDir := t.TempDir()
+					projectDir := t.TempDir()
+					linkPath := filepath.Join(projectDir, tc.symlinkRel)
+					if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideDir, linkPath); err != nil {
+						t.Skipf("symlink creation unavailable: %v", err)
+					}
+
+					_, err := Sync(brain, Options{
+						Scope:     ScopeProject,
+						TargetDir: projectDir,
+						Agents:    tc.agents,
+						DryRun:    mode.dryRun,
+						Force:     mode.force,
+					})
+					if err == nil {
+						t.Fatalf("expected Sync(%s) to reject symlink at %q", mode.label, linkPath)
+					}
+					if !strings.Contains(err.Error(), "symlink") || !strings.Contains(err.Error(), filepath.Base(tc.symlinkRel)) {
+						t.Fatalf("expected error naming symlink %q, got: %v", tc.symlinkRel, err)
+					}
+					if _, statErr := os.Stat(filepath.Join(outsideDir, tc.expectAbsent)); !os.IsNotExist(statErr) {
+						t.Fatalf("Sync(%s) wrote outside target root at %q", mode.label, filepath.Join(outsideDir, tc.expectAbsent))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSync_RejectsSymlinkedGlobalIntermediateDirAndGitExclude(t *testing.T) {
+	t.Run("global scope rejects symlinked intermediate skill dir", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                     "# Brain Rules\n",
+			"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+		})
+		outsideDir := t.TempDir()
+		homeDir := t.TempDir()
+		linkPath := filepath.Join(homeDir, ".claude", "skills")
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, linkPath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := Sync(brain, Options{Scope: ScopeGlobal, HomeDir: homeDir, Agents: []Agent{AgentClaude}}); err == nil {
+			t.Fatal("expected global Sync() to reject symlinked ~/.claude/skills")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "canary-skill")); !os.IsNotExist(err) {
+			t.Fatal("global Sync() must not write outside homeDir")
+		}
+	})
+
+	t.Run("project --exclude rejects symlinked .git/info directory", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                     "# Brain Rules\n",
+			"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+		})
+		outsideDir := t.TempDir()
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+		infoDir := filepath.Join(projectDir, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+			Exclude:   true,
+		}); err == nil {
+			t.Fatal("expected Sync(--exclude) to reject symlinked .git/info")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "exclude")); !os.IsNotExist(err) {
+			t.Fatal("Sync(--exclude) must not write outside repo root")
+		}
+	})
+
+	t.Run("symlinked TargetDir is allowed while child symlink inside it is rejected", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                     "# Brain Rules\n",
+			"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+		})
+		realProject := t.TempDir()
+		linkProject := filepath.Join(t.TempDir(), "project-link")
+		if err := os.Symlink(realProject, linkProject); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		outsideDir := t.TempDir()
+		rulesLink := filepath.Join(realProject, ".cursor", "rules")
+		if err := os.MkdirAll(filepath.Dir(rulesLink), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, rulesLink); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: linkProject,
+			Agents:    []Agent{AgentCursor},
+		}); err == nil {
+			t.Fatal("expected Sync() through symlinked TargetDir to still reject child symlink .cursor/rules")
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "relic.mdc")); !os.IsNotExist(err) {
+			t.Fatal("Sync() wrote outside target root via child symlink")
+		}
+	})
+}
+
+func TestUnsync_RejectsSymlinkedIntermediateDirectories(t *testing.T) {
+	t.Run("symlinked .cursor/rules does not delete outside relic.mdc", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                     "# Brain Rules\n",
+			"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+		})
+		projectDir := t.TempDir()
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCursor},
+		}); err != nil {
+			t.Fatalf("initial Sync() error: %v", err)
+		}
+
+		// Move .cursor/rules outside the project and replace it with a symlink.
+		outsideRules := t.TempDir()
+		origMDC := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		mdcBytes, err := os.ReadFile(origMDC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outsideMDC := filepath.Join(outsideRules, "relic.mdc")
+		writeTestFile(t, outsideMDC, string(mdcBytes))
+
+		rulesDir := filepath.Join(projectDir, ".cursor", "rules")
+		if err := os.RemoveAll(rulesDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideRules, rulesDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCursor}}); err == nil {
+			t.Fatal("expected Unsync() to reject symlinked .cursor/rules")
+		}
+		if _, err := os.Stat(outsideMDC); err != nil {
+			t.Fatalf("Unsync() deleted outside file %q: %v", outsideMDC, err)
+		}
+	})
+
+	t.Run("symlinked .claude/skills and .agents/skills do not delete outside skill dirs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			agent     Agent
+			skillsRel string
+		}{
+			{name: "claude", agent: AgentClaude, skillsRel: filepath.Join(".claude", "skills")},
+			{name: "codex", agent: AgentCodex, skillsRel: filepath.Join(".agents", "skills")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("RELIC_HOME", t.TempDir())
+				brain := loadTestBrain(t, map[string]string{
+					"AGENTS.md":                     "# Brain Rules\n",
+					"skills/canary-skill/SKILL.md": "---\nname: canary-skill\ndescription: Canary skill.\n---\n\n# Canary\n",
+				})
+				projectDir := t.TempDir()
+				if _, err := Sync(brain, Options{
+					Scope:     ScopeProject,
+					TargetDir: projectDir,
+					Agents:    []Agent{tc.agent},
+				}); err != nil {
+					t.Fatalf("initial Sync() error: %v", err)
+				}
+
+				outsideSkills := t.TempDir()
+				outsideSkillFile := filepath.Join(outsideSkills, "canary-skill", "SKILL.md")
+				writeTestFile(t, outsideSkillFile, "# Outside Canary\n")
+				writeTestFile(t, filepath.Join(outsideSkills, "canary-skill", ManagedMarkerFile), managedMarkerContent)
+
+				skillsDir := filepath.Join(projectDir, tc.skillsRel)
+				if err := os.RemoveAll(skillsDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outsideSkills, skillsDir); err != nil {
+					t.Skipf("symlink creation unavailable: %v", err)
+				}
+
+				if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{tc.agent}}); err == nil {
+					t.Fatalf("expected Unsync() to reject symlinked %q", tc.skillsRel)
+				}
+				if _, err := os.Stat(outsideSkillFile); err != nil {
+					t.Fatalf("Unsync() deleted outside skill file %q: %v", outsideSkillFile, err)
+				}
+			})
+		}
+	})
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
