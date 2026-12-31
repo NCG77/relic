@@ -33,7 +33,15 @@ No web app, no database, and no background HTTP server required.
    - Windows: `relic_<version>_windows_amd64.exe` or `relic_<version>_windows_arm64.exe`
    - macOS: `relic_<version>_darwin_arm64` (Apple Silicon) or `relic_<version>_darwin_amd64` (Intel)
    - Linux: `relic_<version>_linux_amd64` or `relic_<version>_linux_arm64`
-2. Verify the SHA-256 hash against `checksums.txt`:
+2. Verify the downloaded binary:
+
+   **Recommended — GitHub build provenance attestation (requires [GitHub CLI](https://cli.github.com/)):**
+   ```bash
+   gh attestation verify ./relic_v0.1.0_darwin_arm64 --repo NCG77/relic
+   ```
+   *(Replace the filename with your downloaded binary or `checksums.txt`.)*
+
+   **Fallback — SHA-256 hash against `checksums.txt` (no GitHub CLI required):**
 
    **Windows (PowerShell):**
    ```powershell
@@ -395,7 +403,7 @@ relic compile ./my-brain --out dist
 
 ## Publishing a GitHub Release (Maintainers)
 
-`.github/workflows/release.yml` automatically builds all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generates `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
+`.github/workflows/release.yml` automatically builds all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generates `checksums.txt`, creates GitHub build provenance artifact attestations for the binaries and `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
 
 ```bash
 git tag v0.1.1
