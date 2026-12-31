@@ -1,12 +1,16 @@
 package syncer
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -434,12 +438,238 @@ func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
 	}
 }
 
-func writeTestFile(t *testing.T, path, content string) {
+func writeTestFile(t testing.TB, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSync_SkipsUnchangedManagedSkillsAndInvalidatesOnChange(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":                             "# Brain\n\nRules.\n",
+		"skills/alpha/SKILL.md":                 "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha v1\n",
+		"skills/alpha/references/guide.md":      "# Guide v1\n",
+		"skills/alpha/scripts/run.sh":           "#!/bin/sh\necho alpha\n",
+		"skills/beta/SKILL.md":                  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta v1\n",
+		"skills/beta/references/checklist.md":   "# Checklist v1\n",
+	})
+
+	projectDir := t.TempDir()
+	opts := Options{Scope: ScopeProject, TargetDir: projectDir}
+
+	firstRes, err := Sync(brain, opts)
+	if err != nil {
+		t.Fatalf("first Sync() error: %v", err)
+	}
+	if firstRes.SkillsSynced != 2 || len(firstRes.SkippedScripts) != 1 {
+		t.Fatalf("unexpected first Sync result: %+v", firstRes)
+	}
+
+	alphaDst := filepath.Join(projectDir, ".claude", "skills", "alpha", "SKILL.md")
+	betaDst := filepath.Join(projectDir, ".claude", "skills", "beta", "SKILL.md")
+
+	// Set a distinct past mtime on synced files so any rewrite is reliably detected.
+	oldTime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, p := range []string{alphaDst, betaDst} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatalf("Chtimes(%q) error: %v", p, err)
+		}
+	}
+
+	// 1. Warm no-op sync must preserve mtimes and report identical Result fields.
+	warmRes, err := Sync(brain, opts)
+	if err != nil {
+		t.Fatalf("warm Sync() error: %v", err)
+	}
+	if warmRes.SkillsSynced != firstRes.SkillsSynced ||
+		!reflect.DeepEqual(warmRes.SkillDirs, firstRes.SkillDirs) ||
+		!reflect.DeepEqual(warmRes.SkippedScripts, firstRes.SkippedScripts) {
+		t.Fatalf("warm Sync result mismatch:\ngot:  %+v\nwant: %+v", warmRes, firstRes)
+	}
+	for _, p := range []string{alphaDst, betaDst} {
+		info, statErr := os.Stat(p)
+		if statErr != nil {
+			t.Fatalf("Stat(%q) error: %v", p, statErr)
+		}
+		if !info.ModTime().Equal(oldTime) {
+			t.Fatalf("warm no-op sync unexpectedly rewrote %q: mtime=%v want=%v", p, info.ModTime(), oldTime)
+		}
+	}
+
+	// 2. Editing one source skill file updates only that skill, leaving beta untouched.
+	var alphaSrcFile string
+	for _, s := range brain.Skills {
+		if s.Name == "alpha" {
+			alphaSrcFile = s.FilePath
+		}
+	}
+	writeTestFile(t, alphaSrcFile, "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha v2\n")
+
+	if _, err := Sync(brain, opts); err != nil {
+		t.Fatalf("incremental Sync() error: %v", err)
+	}
+	alphaContent, err := os.ReadFile(alphaDst)
+	if err != nil || !strings.Contains(string(alphaContent), "# Alpha v2") {
+		t.Fatalf("expected alpha target to update to v2, got %q err=%v", string(alphaContent), err)
+	}
+	betaInfo, err := os.Stat(betaDst)
+	if err != nil {
+		t.Fatalf("Stat(beta) error: %v", err)
+	}
+	if !betaInfo.ModTime().Equal(oldTime) {
+		t.Fatalf("unchanged skill beta was unexpectedly rewritten: mtime=%v want=%v", betaInfo.ModTime(), oldTime)
+	}
+
+	// 3. Toggling AllowScripts invalidates digest and copies scripts.
+	allowOpts := opts
+	allowOpts.AllowScripts = true
+	allowRes, err := Sync(brain, allowOpts)
+	if err != nil {
+		t.Fatalf("Sync(AllowScripts) error: %v", err)
+	}
+	if len(allowRes.SkippedScripts) != 0 {
+		t.Fatalf("expected no skipped scripts with AllowScripts=true, got: %v", allowRes.SkippedScripts)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "alpha", "scripts", "run.sh")); err != nil {
+		t.Fatalf("expected scripts/run.sh to be synced after toggling AllowScripts: %v", err)
+	}
+
+	// Reset beta mtime again to test missing destination and --force repair.
+	if err := os.Chtimes(betaDst, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Deleting one destination directory triggers a resync for that target.
+	betaClaudeDir := filepath.Join(projectDir, ".claude", "skills", "beta")
+	if err := os.RemoveAll(betaClaudeDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(brain, allowOpts); err != nil {
+		t.Fatalf("Sync after deleting destination error: %v", err)
+	}
+	if _, err := os.Stat(betaDst); err != nil {
+		t.Fatalf("expected deleted destination %q to be restored: %v", betaDst, err)
+	}
+
+	// 5. Manual drift inside a managed destination is repaired when Force is true.
+	writeTestFile(t, betaDst, "# Manually Drifted Content\n")
+	if err := os.Chtimes(betaDst, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	forceOpts := allowOpts
+	forceOpts.Force = true
+	if _, err := Sync(brain, forceOpts); err != nil {
+		t.Fatalf("Sync(Force) error: %v", err)
+	}
+	repaired, err := os.ReadFile(betaDst)
+	if err != nil || !strings.Contains(string(repaired), "# Beta v1") {
+		t.Fatalf("expected Force=true to repair manual edits in managed dir, got %q err=%v", string(repaired), err)
+	}
+
+	// 6. Adding a source symlink to an already-synced skill fails safely and preserves target.
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	writeTestFile(t, secret, "TOP_SECRET")
+	if err := os.Symlink(secret, filepath.Join(filepath.Dir(alphaSrcFile), "leak.txt")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if _, err := Sync(brain, allowOpts); err == nil {
+		t.Fatal("expected Sync() to reject newly added source symlink")
+	}
+	afterSymlinkErr, err := os.ReadFile(alphaDst)
+	if err != nil || !strings.Contains(string(afterSymlinkErr), "# Alpha v2") {
+		t.Fatalf("existing synced skill was corrupted on source symlink failure: %q err=%v", string(afterSymlinkErr), err)
+	}
+}
+
+func TestSync_LegacySyncStateWithoutSkillHashes(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	projectDir := t.TempDir()
+	opts := Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}
+
+	if _, err := Sync(brain, opts); err != nil {
+		t.Fatalf("initial Sync() error: %v", err)
+	}
+
+	// Strip skill_hashes from sync-state.json to simulate pre-upgrade state file.
+	st, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, rec := range st.Targets {
+		rec.SkillHashes = nil
+		st.Targets[k] = rec
+	}
+	if err := config.SaveSyncState(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next live sync must succeed and repopulate SkillHashes.
+	if _, err := Sync(brain, opts); err != nil {
+		t.Fatalf("Sync() with legacy state error: %v", err)
+	}
+	reloaded, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateKey := "project:" + filepath.Clean(projectDir)
+	dstDir := filepath.Clean(filepath.Join(projectDir, ".claude", "skills", "alpha"))
+	if reloaded.Targets[stateKey].SkillHashes[dstDir] == "" {
+		t.Fatalf("expected SkillHashes to be populated for %q, got %+v", dstDir, reloaded.Targets[stateKey])
+	}
+}
+
+func BenchmarkSyncWarmNoOp50Skills(b *testing.B) {
+	b.Setenv("RELIC_HOME", b.TempDir())
+
+	brainDir := b.TempDir()
+	writeTestFile(b, filepath.Join(brainDir, "AGENTS.md"), "# Benchmark Brain\n\nFollow engineering standards.\n")
+	for i := 0; i < 50; i++ {
+		name := fmt.Sprintf("skill-%02d", i)
+		skillDir := filepath.Join(brainDir, "skills", name)
+		writeTestFile(b, filepath.Join(skillDir, "SKILL.md"), fmt.Sprintf("---\nname: %s\ndescription: Benchmark skill %d.\n---\n\n# %s\n\nInstructions for %s.\n", name, i, name, name))
+		writeTestFile(b, filepath.Join(skillDir, "references", "guide.md"), "# Guide\n\nReference guide content.\n")
+		writeTestFile(b, filepath.Join(skillDir, "references", "checklist.md"), "# Checklist\n\n- Check 1\n- Check 2\n")
+		writeTestFile(b, filepath.Join(skillDir, "references", "examples.md"), "# Examples\n\nExample snippets.\n")
+		writeTestFile(b, filepath.Join(skillDir, "notes.md"), "# Notes\n\nAdditional notes.\n")
+	}
+
+	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	if err != nil || len(valErrs) > 0 {
+		b.Fatalf("ValidateBrainDir failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	projectDir := b.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		b.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	opts := Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Exclude:   true,
+	}
+
+	// Cold sync to populate destinations and sync-state.json.
+	if _, err := Sync(brain, opts); err != nil {
+		b.Fatalf("cold Sync() error: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := Sync(brain, opts); err != nil {
+			b.Fatalf("warm Sync() error: %v", err)
+		}
 	}
 }

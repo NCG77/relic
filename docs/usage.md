@@ -191,7 +191,7 @@ relic sync --project --exclude
 # Sync globally into user home directories
 relic sync --global
 
-# Opt into overwriting existing unmanaged skill folders (skipped by default)
+# Opt into overwriting existing unmanaged skill folders or repairing manual edits inside managed skill folders
 relic sync --project --force
 
 # Opt into copying scripts/ and executable files from skills (skipped by default)

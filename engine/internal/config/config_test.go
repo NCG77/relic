@@ -240,7 +240,7 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		t.Fatalf("EffectiveBrainDir() = %q, want /repo/starter-brain", got)
 	}
 
-	// SyncState round-trip including FileHashes.
+	// SyncState round-trip including FileHashes and SkillHashes.
 	st, err := LoadSyncState()
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +249,7 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		InstructionFiles: []string{"/app/.cursor/rules/relic.mdc"},
 		SkillDirs:        []string{"/app/.claude/skills/alpha"},
 		FileHashes:       map[string]string{"/app/.cursor/rules/relic.mdc": "abc123"},
+		SkillHashes:      map[string]string{"/app/.claude/skills/alpha": "def456"},
 		Excluded:         true,
 	}
 	if err := SaveSyncState(st); err != nil {
@@ -260,6 +261,22 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 	}
 	if st2.Targets["project:/app"].FileHashes["/app/.cursor/rules/relic.mdc"] != "abc123" {
 		t.Fatalf("FileHashes did not round-trip: %+v", st2)
+	}
+	if st2.Targets["project:/app"].SkillHashes["/app/.claude/skills/alpha"] != "def456" {
+		t.Fatalf("SkillHashes did not round-trip: %+v", st2)
+	}
+
+	// Legacy sync-state.json without skill_hashes must load cleanly.
+	legacyJSON := `{"targets":{"project:/legacy":{"skill_dirs":["/legacy/.claude/skills/alpha"],"excluded":true}}}`
+	if err := os.WriteFile(filepath.Join(relicHome, "sync-state.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyState, err := LoadSyncState()
+	if err != nil {
+		t.Fatalf("legacy sync-state.json failed to load: %v", err)
+	}
+	if len(legacyState.Targets["project:/legacy"].SkillDirs) != 1 || legacyState.Targets["project:/legacy"].SkillHashes != nil {
+		t.Fatalf("unexpected legacy sync state: %+v", legacyState)
 	}
 
 	// Corrupt config.json and sync-state.json must return errors rather than silently resetting.
