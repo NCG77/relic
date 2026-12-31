@@ -762,12 +762,13 @@ func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
 		t.Fatal("expected readSafeSkillFile to reject oversized SKILL.md")
 	}
 
-	var stderr bytes.Buffer
-	if code := runMCP([]string{"--help"}, &stderr); code != 0 || !strings.Contains(stderr.String(), "--allow-writes") {
+	var stdout, stderr bytes.Buffer
+	if code := runMCP([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "--allow-writes") {
 		t.Fatalf("mcp --help failed: code=%d err=%q", code, stderr.String())
 	}
+	stdout.Reset()
 	stderr.Reset()
-	if code := runMCP([]string{"--unknown"}, &stderr); code != 2 {
+	if code := runMCP([]string{"--unknown"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("mcp unknown flag want exit 2, got %d", code)
 	}
 }

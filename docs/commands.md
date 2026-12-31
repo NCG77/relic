@@ -23,7 +23,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
-| `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
+| `mcp` | `relic mcp [install\|uninstall] [--project \| --global] [--agents <list>] [--source <url\|path>] [--branch <b>] [--allow-writes] [--exclude] [--dry-run]` | Bare `relic mcp` serves read-only stdio MCP; `install`/`uninstall` manage agent configs (`-g`, `-b`) |
 | `version` | `relic version` | Aliases: `-v`, `--version` |
 | `help` | `relic help` / `relic --help` / `relic <cmd> --help` | `-h` / `--help` |
 
@@ -287,7 +287,41 @@ relic mcp --source NCG77/relic --branch personal
 relic mcp --source ./my-brain -b work
 ```
 
-### MCP Client Configuration JSON
+### `relic mcp install` / `relic mcp uninstall`
+
+Automatically merge or remove the `relic` MCP server entry across native agent config files without touching unrelated servers or settings. Symlinked files/directories and malformed JSON/TOML files are rejected before writing, and writes are performed atomically.
+
+```bash
+# Install project-level MCP config for all 4 agents (read-only by default)
+relic mcp install
+
+# Preview planned changes without modifying files
+relic mcp install --dry-run
+
+# Hide created project MCP config files in .git/info/exclude
+relic mcp install --project --exclude
+
+# Install globally for selected agents with write access and pinned brain/branch
+relic mcp install --global --agents claude,codex --source NCG77/relic --branch personal --allow-writes
+relic mcp install -g --agents gemini
+
+# Remove only the `relic` entry (deletes config files only if no other keys remain)
+relic mcp uninstall
+relic mcp uninstall --global --agents claude,codex --dry-run
+```
+
+| Agent Flag | `--project` Config Path | `--global` Config Path | Format |
+| :--- | :--- | :--- | :--- |
+| `claude` | `.mcp.json` | `~/.claude.json` | JSON (`mcpServers.relic`) |
+| `cursor` | `.cursor/mcp.json` | `~/.cursor/mcp.json` | JSON (`mcpServers.relic`) |
+| `codex` | `.codex/config.toml` | `~/.codex/config.toml` | TOML (`[mcp_servers.relic]`) |
+| `antigravity` (alias: `gemini`) | `.gemini/settings.json` | `~/.gemini/settings.json` | JSON (`mcpServers.relic`) |
+
+*(If `relic` is not on `PATH` — including `relic.exe` on Windows — `relic mcp install` automatically writes the resolved executable path as `"command"`.)*
+
+### Manual MCP Client Configuration (Fallback)
+
+JSON (`.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `~/.cursor/mcp.json`, `.gemini/settings.json`, `~/.gemini/settings.json`):
 
 ```json
 {
@@ -298,6 +332,14 @@ relic mcp --source ./my-brain -b work
     }
   }
 }
+```
+
+Codex TOML (`.codex/config.toml` or `~/.codex/config.toml`):
+
+```toml
+[mcp_servers.relic]
+command = "relic"
+args = ["mcp", "--source", "NCG77/relic", "--branch", "personal"]
 ```
 
 *(On Windows, if `relic.exe` is not on `PATH`, set `"command"` to the full executable path, e.g. `"C:\\Users\\you\\go\\bin\\relic.exe"`.)*

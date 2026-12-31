@@ -164,7 +164,42 @@ When `projects/<project>/` exists in the active brain, `relic sync --project` au
 
 ### 6. Connect via Local Stdio MCP (Optional)
 
-Add this snippet to Antigravity, Claude Code, Cursor, or Codex. Your agent spawns `relic mcp` directly over `stdin`/`stdout` (no port or background server) in **read-only mode by default**:
+Register the local stdio MCP server across **Claude Code**, **Cursor**, **Codex**, and **Antigravity** in one command (your agent spawns `relic mcp` directly over `stdin`/`stdout` in **read-only mode by default**):
+
+```bash
+# Project-level MCP setup for all supported agents (.mcp.json, .cursor/mcp.json, .codex/config.toml, .gemini/settings.json)
+relic mcp install
+
+# Preview planned config edits without writing to disk
+relic mcp install --dry-run
+
+# Stealth mode for team repos: hide created project MCP configs in .git/info/exclude
+relic mcp install --project --exclude
+
+# Global setup with write access for selected agents only
+relic mcp install --global --agents claude,codex --allow-writes
+
+# Pin a specific brain source and branch
+relic mcp install --source owner/my-brain --branch work
+
+# Remove only the `relic` entry from agent configs (deletes files only if no other keys remain)
+relic mcp uninstall
+relic mcp uninstall --global --agents claude,codex
+```
+
+| Agent Flag | `--project` Config Path | `--global` Config Path |
+| :--- | :--- | :--- |
+| `claude` | `.mcp.json` | `~/.claude.json` |
+| `cursor` | `.cursor/mcp.json` | `~/.cursor/mcp.json` |
+| `codex` | `.codex/config.toml` | `~/.codex/config.toml` |
+| `antigravity` (alias: `gemini`) | `.gemini/settings.json` | `~/.gemini/settings.json` |
+
+`relic mcp install` merges only the `relic` entry and preserves all existing third-party MCP servers and unrelated settings.
+
+<details>
+<summary>Manual MCP configuration fallback (JSON &amp; Codex TOML)</summary>
+
+For JSON-based agents (Claude Code, Cursor, Antigravity):
 
 ```json
 {
@@ -189,6 +224,16 @@ Pass `"--allow-writes"` in `args` only if you want the agent to modify `STYLE.md
   }
 }
 ```
+
+For Codex (`.codex/config.toml` or `~/.codex/config.toml`):
+
+```toml
+[mcp_servers.relic]
+command = "relic"
+args = ["mcp"]
+```
+
+</details>
 
 #### Exposed MCP Tools
 
@@ -228,7 +273,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic pull [--dry-run]` / `relic push` / `relic status` | Preview/apply remote diffs, push local commits, or inspect pinned commit & budget |
 | `relic validate [dir]` | Validate `AGENTS.md`, optional `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/*/` |
 | `relic compile [dir] [--out <dir>]` | Compile `brain-full.md`, `llms.txt`, `profiles/*.md`, and `projects/*.md` (`-o`, default `dist`) |
-| `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | Run the local stdio MCP server (read-only by default; `-b`) |
+| `relic mcp [install\|uninstall] [...]` | Run the local stdio MCP server (read-only by default) or auto-configure/remove MCP entries across agents (`--project`/`-g`, `--agents`, `--source`, `-b`, `--allow-writes`, `--exclude`, `--dry-run`) |
 | `relic version` | Print CLI version (`-v`, `--version`) |
 
 ---

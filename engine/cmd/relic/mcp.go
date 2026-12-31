@@ -16,10 +16,12 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/mcpconfig"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/style"
+	"github.com/NCG77/relic/engine/internal/syncer"
 )
 
 type sourceInput struct {
@@ -98,14 +100,26 @@ type saveProjectContextInput struct {
 	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
 }
 
-func runMCP(args []string, stderr io.Writer) int {
+func runMCP(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "install":
+			return runMCPInstall(args[1:], stdout, stderr)
+		case "uninstall":
+			return runMCPUninstall(args[1:], stdout, stderr)
+		}
+	}
+
 	var defaultSource, defaultBranch string
 	allowWrites := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+			fmt.Fprintln(stderr, "Usage:")
+			fmt.Fprintln(stderr, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+			fmt.Fprintln(stderr, "  relic mcp install [--project | --global] [--agents claude,cursor,codex,antigravity] [--source <url|path>] [--branch <branch>] [--allow-writes] [--exclude] [--dry-run]")
+			fmt.Fprintln(stderr, "  relic mcp uninstall [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 			return 0
 		case arg == "--allow-writes":
 			allowWrites = true
@@ -141,6 +155,196 @@ func runMCP(args []string, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func runMCPInstall(args []string, stdout, stderr io.Writer) int {
+	opts := mcpconfig.InstallOptions{
+		Scope:  syncer.ScopeProject,
+		Agents: syncer.DefaultAgents,
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic mcp install [--project | --global] [--agents claude,cursor,codex,antigravity] [--source <url|path>] [--branch <branch>] [--allow-writes] [--exclude] [--dry-run]")
+			return 0
+		case arg == "--project":
+			opts.Scope = syncer.ScopeProject
+		case arg == "--global" || arg == "-g":
+			opts.Scope = syncer.ScopeGlobal
+		case arg == "--allow-writes":
+			opts.AllowWrites = true
+		case arg == "--exclude":
+			opts.Exclude = true
+		case arg == "--dry-run":
+			opts.DryRun = true
+		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
+			val, nextIdx, err := readFlagValue(args, i, "--agents")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			parsed, err := syncer.ParseAgents(val)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			opts.Agents = parsed
+		case arg == "--source" || strings.HasPrefix(arg, "--source="):
+			val, nextIdx, err := readFlagValue(args, i, "--source")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			opts.Source = val
+		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
+			name := flagBaseName(arg, "--branch", "-b")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			opts.Branch = val
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return 2
+		}
+	}
+
+	res, err := mcpconfig.Install(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if res.DryRun {
+		fmt.Fprintf(stdout, "Dry-run MCP install plan (scope: %s):\n", res.Scope)
+	} else {
+		fmt.Fprintf(stdout, "Installed Relic MCP server (scope: %s):\n", res.Scope)
+	}
+	for _, ch := range res.Changes {
+		verb := mcpInstallVerb(ch.Action, res.DryRun)
+		fmt.Fprintf(stdout, "  - %s %s (%s)\n", verb, ch.Path, ch.Agent)
+	}
+	if res.ExcludeFile != "" && len(res.ExcludeEntries) > 0 {
+		if res.DryRun {
+			fmt.Fprintf(stdout, "Would exclude %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
+		} else {
+			fmt.Fprintf(stdout, "Excluded %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
+		}
+	}
+	return 0
+}
+
+func runMCPUninstall(args []string, stdout, stderr io.Writer) int {
+	opts := mcpconfig.UninstallOptions{
+		Scope:  syncer.ScopeProject,
+		Agents: syncer.DefaultAgents,
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic mcp uninstall [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+			return 0
+		case arg == "--project":
+			opts.Scope = syncer.ScopeProject
+		case arg == "--global" || arg == "-g":
+			opts.Scope = syncer.ScopeGlobal
+		case arg == "--dry-run":
+			opts.DryRun = true
+		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
+			val, nextIdx, err := readFlagValue(args, i, "--agents")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			parsed, err := syncer.ParseAgents(val)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			opts.Agents = parsed
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return 2
+		}
+	}
+
+	res, err := mcpconfig.Uninstall(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	var active []mcpconfig.Change
+	for _, ch := range res.Changes {
+		if ch.Action != mcpconfig.ActionSkip {
+			active = append(active, ch)
+		}
+	}
+	if len(active) == 0 && !res.ExcludeCleaned {
+		fmt.Fprintln(stdout, "No Relic MCP server entries found to remove.")
+		return 0
+	}
+
+	if res.DryRun {
+		fmt.Fprintf(stdout, "Dry-run MCP uninstall plan (scope: %s):\n", res.Scope)
+	} else {
+		fmt.Fprintf(stdout, "Uninstalled Relic MCP server (scope: %s):\n", res.Scope)
+	}
+	for _, ch := range active {
+		verb := mcpUninstallVerb(ch.Action, res.DryRun)
+		fmt.Fprintf(stdout, "  - %s %s (%s)\n", verb, ch.Path, ch.Agent)
+	}
+	if res.ExcludeCleaned {
+		if res.DryRun {
+			fmt.Fprintln(stdout, "  - clean Relic MCP entries from .git/info/exclude")
+		} else {
+			fmt.Fprintln(stdout, "  - cleaned Relic MCP entries from .git/info/exclude")
+		}
+	}
+	return 0
+}
+
+func mcpInstallVerb(action mcpconfig.Action, dryRun bool) string {
+	switch action {
+	case mcpconfig.ActionCreate:
+		if dryRun {
+			return "create"
+		}
+		return "created"
+	case mcpconfig.ActionUpdate:
+		if dryRun {
+			return "update"
+		}
+		return "updated"
+	default:
+		return "unchanged"
+	}
+}
+
+func mcpUninstallVerb(action mcpconfig.Action, dryRun bool) string {
+	switch action {
+	case mcpconfig.ActionDelete:
+		if dryRun {
+			return "delete"
+		}
+		return "deleted"
+	case mcpconfig.ActionRemove:
+		if dryRun {
+			return "remove relic from"
+		}
+		return "removed relic from"
+	default:
+		return "skipped"
+	}
 }
 
 func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Server {

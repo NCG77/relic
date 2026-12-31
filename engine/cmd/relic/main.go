@@ -69,7 +69,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "compile":
 		return runCompile(args[1:], stdout, stderr)
 	case "mcp":
-		return runMCP(args[1:], stderr)
+		return runMCP(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -981,6 +981,6 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
 	fmt.Fprintln(w, "  relic validate [dir]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
-	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+	fmt.Fprintln(w, "  relic mcp [install | uninstall] [--project | --global] [--agents claude,cursor,codex,antigravity] [--source <url|path>] [--branch <branch>] [--allow-writes] [--exclude] [--dry-run]")
 	fmt.Fprintln(w, "  relic version")
 }
