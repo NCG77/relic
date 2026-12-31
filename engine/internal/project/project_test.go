@@ -1,6 +1,7 @@
 package project
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -178,6 +179,244 @@ func TestProject_RejectsSymlinks(t *testing.T) {
 	}
 	if _, err := SaveStatus(brainDir, "demo", memory.Entry{Goal: "x"}, ""); err == nil {
 		t.Fatal("expected SaveStatus to reject symlinked STATUS.md")
+	}
+	if _, _, err := AppendDecisions(brainDir, "demo", []string{"Use SQLite"}, "claude"); err == nil {
+		t.Fatal("expected AppendDecisions to reject symlinked project file")
+	}
+	if _, _, _, err := AppendStyleRules(brainDir, "demo", "General", []string{"Keep diffs small."}); err == nil {
+		t.Fatal("expected AppendStyleRules to reject symlinked project file")
+	}
+}
+
+func TestAppendDecisions_BatchBehaviorAndParity(t *testing.T) {
+	t.Run("intra-batch deduplication and formatting parity", func(t *testing.T) {
+		seqBrain := t.TempDir()
+		batchBrain := t.TempDir()
+
+		items := []string{
+			"Use PostgreSQL for persistence",
+			"Adopt RFC 7807 error responses",
+			"use postgresql for persistence", // intra-batch duplicate
+			"- Emit structured JSON logs",
+		}
+		for _, dec := range items {
+			if _, _, err := AppendDecision(seqBrain, "demo", dec, "claude"); err != nil {
+				t.Fatalf("sequential AppendDecision(%q) error: %v", dec, err)
+			}
+		}
+		p, added, err := AppendDecisions(batchBrain, "demo", items, "claude")
+		if err != nil {
+			t.Fatalf("AppendDecisions error: %v", err)
+		}
+		if added != 3 {
+			t.Fatalf("added = %d, want 3", added)
+		}
+
+		seqPath, _ := FilePath(seqBrain, "demo", FileDecisions)
+		seqData, err := os.ReadFile(seqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchData, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(batchData) != string(seqData) {
+			t.Fatalf("batch DECISIONS.md differs from sequential:\n--- batch ---\n%s\n--- seq ---\n%s", string(batchData), string(seqData))
+		}
+
+		// Second batch appending to an already populated file matches sequential too.
+		more := []string{"ADOPT RFC 7807 ERROR RESPONSES", "Keep handlers thin"}
+		for _, dec := range more {
+			if _, _, err := AppendDecision(seqBrain, "demo", dec, "codex"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, added2, err := AppendDecisions(batchBrain, "demo", more, "codex"); err != nil || added2 != 1 {
+			t.Fatalf("second AppendDecisions: added=%d err=%v", added2, err)
+		}
+		seqData2, _ := os.ReadFile(seqPath)
+		batchData2, _ := os.ReadFile(p)
+		if string(batchData2) != string(seqData2) {
+			t.Fatalf("second batch DECISIONS.md mismatch:\n--- batch ---\n%s\n--- seq ---\n%s", string(batchData2), string(seqData2))
+		}
+	})
+
+	t.Run("all-duplicate batch skips write", func(t *testing.T) {
+		brainDir := t.TempDir()
+		p, added, err := AppendDecisions(brainDir, "demo", []string{"Use Go", "Use SQLite"}, "claude")
+		if err != nil || added != 2 {
+			t.Fatalf("initial AppendDecisions: added=%d err=%v", added, err)
+		}
+		beforeInfo, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, added2, err := AppendDecisions(brainDir, "demo", []string{"use go", "USE SQLITE"}, "codex")
+		if err != nil || added2 != 0 || p2 != p {
+			t.Fatalf("duplicate AppendDecisions: p=%q added=%d err=%v", p2, added2, err)
+		}
+		afterInfo, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(beforeInfo, afterInfo) {
+			t.Fatal("expected all-duplicate AppendDecisions to skip atomic file replacement")
+		}
+	})
+
+	t.Run("invalid item and empty batch atomicity", func(t *testing.T) {
+		brainDir := t.TempDir()
+		if p, added, err := AppendDecisions(brainDir, "demo", nil, "claude"); err != nil || added != 0 || p != "" {
+			t.Fatalf("empty AppendDecisions: p=%q added=%d err=%v", p, added, err)
+		}
+		if _, _, err := AppendDecisions(brainDir, "demo", []string{"Valid decision", "Invalid\ndecision"}, "claude"); err == nil {
+			t.Fatal("expected error for invalid decision in batch")
+		}
+		target, _ := FilePath(brainDir, "demo", FileDecisions)
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("expected DECISIONS.md not to be created on invalid batch, stat err=%v", err)
+		}
+	})
+
+	t.Run("MaxBytes check", func(t *testing.T) {
+		brainDir := t.TempDir()
+		huge := strings.Repeat("a", MaxBytes)
+		if _, _, err := AppendDecisions(brainDir, "demo", []string{huge}, "claude"); err == nil {
+			t.Fatal("expected MaxBytes error")
+		}
+		target, _ := FilePath(brainDir, "demo", FileDecisions)
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("expected DECISIONS.md not to be written when exceeding MaxBytes, stat err=%v", err)
+		}
+	})
+}
+
+func TestAppendStyleRules_BatchBehaviorAndAtomicity(t *testing.T) {
+	t.Run("project header, intra-batch dedup, and all-duplicate content return", func(t *testing.T) {
+		brainDir := t.TempDir()
+		p, added, content, err := AppendStyleRules(brainDir, "demo-app", "API", []string{
+			"Always return RFC 7807 errors.",
+			"always return rfc 7807 errors.",
+			"Validate payloads before decoding.",
+		})
+		if err != nil {
+			t.Fatalf("AppendStyleRules error: %v", err)
+		}
+		if added != 2 {
+			t.Fatalf("added = %d, want 2", added)
+		}
+		if !strings.HasPrefix(content, "# Project Code Style: demo-app\n") {
+			t.Fatalf("unexpected header in returned content:\n%s", content)
+		}
+		disk, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(disk) != content {
+			t.Fatalf("returned content != disk content")
+		}
+
+		beforeInfo, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, added2, dupContent, err := AppendStyleRules(brainDir, "demo-app", "API", []string{"Always return RFC 7807 errors."})
+		if err != nil || added2 != 0 || p2 != p {
+			t.Fatalf("all-duplicate AppendStyleRules: p=%q added=%d err=%v", p2, added2, err)
+		}
+		if dupContent != content {
+			t.Fatalf("expected all-duplicate call to return existing STYLE.md content")
+		}
+		afterInfo, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(beforeInfo, afterInfo) {
+			t.Fatal("expected all-duplicate AppendStyleRules to skip atomic file replacement")
+		}
+	})
+
+	t.Run("invalid item does not leave stub STYLE.md", func(t *testing.T) {
+		brainDir := t.TempDir()
+		if _, _, _, err := AppendStyleRules(brainDir, "demo-app", "API", []string{"Valid rule.", "Bad\nrule"}); err == nil {
+			t.Fatal("expected error for invalid style rule in batch")
+		}
+		target, _ := FilePath(brainDir, "demo-app", FileStyle)
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("expected STYLE.md stub not to be created on invalid batch, stat err=%v", err)
+		}
+		if p, added, content, err := AppendStyleRules(brainDir, "demo-app", "API", nil); err != nil || added != 0 || p != "" || content != "" {
+			t.Fatalf("empty AppendStyleRules: p=%q added=%d content=%q err=%v", p, added, content, err)
+		}
+	})
+}
+
+func BenchmarkAppendDecisions_50(b *testing.B) {
+	items := make([]string, 50)
+	for i := range items {
+		items[i] = fmt.Sprintf("Decision number %02d for architecture alignment", i)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		brainDir := b.TempDir()
+		b.StartTimer()
+		if _, _, err := AppendDecisions(brainDir, "demo", items, "claude"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAppendDecision_Sequential50(b *testing.B) {
+	items := make([]string, 50)
+	for i := range items {
+		items[i] = fmt.Sprintf("Decision number %02d for architecture alignment", i)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		brainDir := b.TempDir()
+		b.StartTimer()
+		for _, item := range items {
+			if _, _, err := AppendDecision(brainDir, "demo", item, "claude"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}
+
+func BenchmarkAppendStyleRules_50(b *testing.B) {
+	rules := make([]string, 50)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("Follow project style rule %02d consistently.", i)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		brainDir := b.TempDir()
+		b.StartTimer()
+		if _, _, _, err := AppendStyleRules(brainDir, "demo", "General", rules); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAppendStyleRule_Sequential50(b *testing.B) {
+	rules := make([]string, 50)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("Follow project style rule %02d consistently.", i)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		brainDir := b.TempDir()
+		b.StartTimer()
+		for _, r := range rules {
+			if _, _, err := AppendStyleRule(brainDir, "demo", "General", r); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }
 
