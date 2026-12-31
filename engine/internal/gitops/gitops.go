@@ -184,7 +184,7 @@ func CloneOrPull(repoURL, destDir, branch string, forcePull bool) (cloned, pulle
 		return false, false, fmt.Errorf("unsupported git transport in %q", repoURL)
 	}
 	gitDir := filepath.Join(destDir, ".git")
-	if info, statErr := os.Stat(gitDir); statErr == nil && info.IsDir() {
+	if info, statErr := os.Stat(gitDir); statErr == nil && (info.IsDir() || info.Mode().IsRegular()) && IsGitRepo(destDir) {
 		if !forcePull {
 			return false, false, nil
 		}

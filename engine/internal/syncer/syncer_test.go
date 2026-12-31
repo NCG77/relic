@@ -695,6 +695,233 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 }
 
+func TestGitExclude_WorktreeSubmoduleSubdirAndDetachedHead(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain Rules\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	runGit := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		cmdArgs := args
+		if dir != "" {
+			cmdArgs = append([]string{"-C", dir}, args...)
+		}
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	t.Run("linked_worktree_root_and_subdirectory", func(t *testing.T) {
+		mainRepo := t.TempDir()
+		runGit(t, mainRepo, "init")
+		runGit(t, mainRepo, "config", "user.email", "test@example.com")
+		runGit(t, mainRepo, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(mainRepo, "README.md"), "# Main\n")
+		runGit(t, mainRepo, "add", "README.md")
+		runGit(t, mainRepo, "commit", "-m", "init")
+
+		worktreeDir := filepath.Join(t.TempDir(), "wt")
+		runGit(t, mainRepo, "worktree", "add", "-b", "wt-sync", worktreeDir)
+		subDir := filepath.Join(worktreeDir, "apps", "api")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sharedExclude := filepath.Join(mainRepo, ".git", "info", "exclude")
+		writeTestFile(t, sharedExclude, "# user rule\n*.tmp\n")
+
+		// Worktree root: computeGitExclude and applyGitExclude.
+		outsideFile := filepath.Join(t.TempDir(), "outside.md")
+		instrFiles := []string{
+			filepath.Join(worktreeDir, "CLAUDE.md"),
+			filepath.Join(worktreeDir, "AGENTS.md"),
+			outsideFile,
+		}
+		skillDirs := []string{
+			filepath.Join(worktreeDir, ".claude", "skills", "alpha"),
+			filepath.Join(worktreeDir, ".claude", "skills", "alpha"),
+		}
+		gotExclude, patterns, err := computeGitExclude(worktreeDir, instrFiles, skillDirs)
+		if err != nil {
+			t.Fatalf("computeGitExclude(worktreeDir) error: %v", err)
+		}
+		if canonicalPath(gotExclude) != canonicalPath(sharedExclude) {
+			t.Fatalf("computeGitExclude excludeFile = %q, want %q", gotExclude, sharedExclude)
+		}
+		wantPatterns := []string{".claude/skills/alpha/", "AGENTS.md", "CLAUDE.md"}
+		if !slices.Equal(patterns, wantPatterns) {
+			t.Fatalf("computeGitExclude patterns = %v, want %v", patterns, wantPatterns)
+		}
+
+		appliedFile, appliedPatterns, err := applyGitExclude(worktreeDir, instrFiles, skillDirs)
+		if err != nil {
+			t.Fatalf("applyGitExclude(worktreeDir) error: %v", err)
+		}
+		if canonicalPath(appliedFile) != canonicalPath(sharedExclude) || !slices.Equal(appliedPatterns, wantPatterns) {
+			t.Fatalf("unexpected applyGitExclude result: file=%q patterns=%v", appliedFile, appliedPatterns)
+		}
+		data, err := os.ReadFile(sharedExclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		if !strings.Contains(text, "*.tmp") || !strings.Contains(text, "CLAUDE.md") || !strings.Contains(text, ".claude/skills/alpha/") {
+			t.Fatalf("shared exclude missing expected entries:\n%s", text)
+		}
+
+		// Nested subdirectory: Sync --exclude and Unsync update and clean the shared exclude file.
+		subInstr := []string{filepath.Join(subDir, "CLAUDE.md")}
+		subSkills := []string{filepath.Join(subDir, ".claude", "skills", "alpha")}
+		subExclude, subPatterns, err := computeGitExclude(subDir, subInstr, subSkills)
+		if err != nil {
+			t.Fatalf("computeGitExclude(subDir) error: %v", err)
+		}
+		if canonicalPath(subExclude) != canonicalPath(sharedExclude) {
+			t.Fatalf("computeGitExclude(subDir) excludeFile = %q, want %q", subExclude, sharedExclude)
+		}
+		wantSubPatterns := []string{"apps/api/.claude/skills/alpha/", "apps/api/CLAUDE.md"}
+		if !slices.Equal(subPatterns, wantSubPatterns) {
+			t.Fatalf("computeGitExclude(subDir) patterns = %v, want %v", subPatterns, wantSubPatterns)
+		}
+
+		syncRes, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: subDir,
+			Agents:    []Agent{AgentClaude},
+			Exclude:   true,
+		})
+		if err != nil {
+			t.Fatalf("Sync(subDir, Exclude) error: %v", err)
+		}
+		if canonicalPath(syncRes.ExcludeFile) != canonicalPath(sharedExclude) {
+			t.Fatalf("Sync excludeFile = %q, want %q", syncRes.ExcludeFile, sharedExclude)
+		}
+		data, err = os.ReadFile(sharedExclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text = string(data)
+		if !strings.Contains(text, "*.tmp") || !strings.Contains(text, "apps/api/CLAUDE.md") || !strings.Contains(text, "apps/api/.claude/skills/alpha/") {
+			t.Fatalf("shared exclude after subdir Sync missing expected entries:\n%s", text)
+		}
+
+		unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: subDir, Agents: []Agent{AgentClaude}})
+		if err != nil || !unsyncRes.ExcludeCleaned {
+			t.Fatalf("Unsync(subDir) failed: res=%+v err=%v", unsyncRes, err)
+		}
+		data, err = os.ReadFile(sharedExclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text = string(data)
+		if !strings.Contains(text, "*.tmp") {
+			t.Fatalf("Unsync(subDir) lost user exclude entry:\n%s", text)
+		}
+		if strings.Contains(text, excludeStartMarker) || strings.Contains(text, "apps/api/CLAUDE.md") {
+			t.Fatalf("Unsync(subDir) left Relic exclude block behind:\n%s", text)
+		}
+
+		// Empty patterns returns no error and does not rewrite file.
+		if _, emptyPatterns, err := applyGitExclude(worktreeDir, nil, nil); err != nil || len(emptyPatterns) != 0 {
+			t.Fatalf("applyGitExclude(empty) = %v, %v; want nil, nil", emptyPatterns, err)
+		}
+	})
+
+	t.Run("submodule_and_subdirectory", func(t *testing.T) {
+		subRemote := filepath.Join(t.TempDir(), "sub-remote.git")
+		if out, err := exec.Command("git", "init", "--bare", subRemote).CombinedOutput(); err != nil {
+			t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+		}
+		subSeed := filepath.Join(t.TempDir(), "sub-seed")
+		runGit(t, "", "clone", subRemote, subSeed)
+		runGit(t, subSeed, "config", "user.email", "test@example.com")
+		runGit(t, subSeed, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(subSeed, "SUB.md"), "# Sub\n")
+		runGit(t, subSeed, "add", "SUB.md")
+		runGit(t, subSeed, "commit", "-m", "sub init")
+		runGit(t, subSeed, "push", "-u", "origin", "HEAD")
+
+		parentDir := t.TempDir()
+		runGit(t, parentDir, "init")
+		runGit(t, parentDir, "config", "user.email", "test@example.com")
+		runGit(t, parentDir, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(parentDir, "PARENT.md"), "# Parent\n")
+		runGit(t, parentDir, "add", "PARENT.md")
+		runGit(t, parentDir, "commit", "-m", "parent init")
+		runGit(t, parentDir, "-c", "protocol.file.allow=always", "submodule", "add", subRemote, "libs/sub")
+
+		subDir := filepath.Join(parentDir, "libs", "sub")
+		subNested := filepath.Join(subDir, "pkg")
+		if err := os.MkdirAll(subNested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wantSubExclude := filepath.Join(parentDir, ".git", "modules", "libs", "sub", "info", "exclude")
+		writeTestFile(t, wantSubExclude, "*.subtmp\n")
+
+		gotExclude, patterns, err := applyGitExclude(
+			subNested,
+			[]string{filepath.Join(subNested, "CLAUDE.md")},
+			[]string{filepath.Join(subNested, ".claude", "skills", "alpha")},
+		)
+		if err != nil {
+			t.Fatalf("applyGitExclude(submodule subdir) error: %v", err)
+		}
+		if canonicalPath(gotExclude) != canonicalPath(wantSubExclude) {
+			t.Fatalf("submodule excludeFile = %q, want %q", gotExclude, wantSubExclude)
+		}
+		wantPatterns := []string{"pkg/.claude/skills/alpha/", "pkg/CLAUDE.md"}
+		if !slices.Equal(patterns, wantPatterns) {
+			t.Fatalf("submodule patterns = %v, want %v", patterns, wantPatterns)
+		}
+		data, err := os.ReadFile(wantSubExclude)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "*.subtmp") || !strings.Contains(string(data), "pkg/CLAUDE.md") {
+			t.Fatalf("submodule exclude file missing expected entries:\n%s", string(data))
+		}
+	})
+
+	t.Run("detached_head_and_non_git", func(t *testing.T) {
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "test@example.com")
+		runGit(t, repo, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(repo, "README.md"), "# Detached\n")
+		runGit(t, repo, "add", "README.md")
+		runGit(t, repo, "commit", "-m", "init")
+		runGit(t, repo, "checkout", "--detach", "HEAD")
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: repo,
+			Agents:    []Agent{AgentClaude},
+			Exclude:   true,
+		})
+		if err != nil {
+			t.Fatalf("Sync(detached HEAD, Exclude) error: %v", err)
+		}
+		if res.ExcludeFile == "" || len(res.ExcludeEntries) == 0 {
+			t.Fatalf("expected exclude entries on detached HEAD, got %+v", res)
+		}
+		unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: repo, Agents: []Agent{AgentClaude}})
+		if err != nil || !unsyncRes.ExcludeCleaned {
+			t.Fatalf("Unsync(detached HEAD) failed: res=%+v err=%v", unsyncRes, err)
+		}
+
+		nonGit := t.TempDir()
+		if _, _, err := computeGitExclude(nonGit, []string{filepath.Join(nonGit, "CLAUDE.md")}, nil); err == nil {
+			t.Fatal("expected computeGitExclude on non-git dir to fail")
+		}
+		if _, _, err := applyGitExclude(nonGit, []string{filepath.Join(nonGit, "CLAUDE.md")}, nil); err == nil {
+			t.Fatal("expected applyGitExclude on non-git dir to fail")
+		}
+	})
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

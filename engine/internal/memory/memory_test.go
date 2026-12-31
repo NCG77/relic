@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/gitops"
 )
 
 func TestSaveReadAppendClearAndGitExclude(t *testing.T) {
@@ -96,6 +98,124 @@ func TestValidationAndSymlinkRejection(t *testing.T) {
 	}
 	if _, err := Save(dir, Entry{Goal: "blocked"}); err == nil {
 		t.Fatal("expected symlinked .relic directory to be rejected")
+	}
+}
+
+func TestGitExclude_WorktreeAndSubdirectory(t *testing.T) {
+	mainRepo := t.TempDir()
+	initGit(t, mainRepo)
+	runMemoryGit(t, mainRepo, "config", "user.email", "test@example.com")
+	runMemoryGit(t, mainRepo, "config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("# Main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runMemoryGit(t, mainRepo, "add", "README.md")
+	runMemoryGit(t, mainRepo, "commit", "-m", "init")
+
+	worktreeDir := filepath.Join(t.TempDir(), "linked-wt")
+	runMemoryGit(t, mainRepo, "worktree", "add", "-b", "wt-memory", worktreeDir)
+
+	nestedSubdir := filepath.Join(worktreeDir, "packages", "web")
+	if err := os.MkdirAll(nestedSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	excludePath, err := gitops.ExcludeFile(worktreeDir)
+	if err != nil {
+		t.Fatalf("gitops.ExcludeFile(worktreeDir) error: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(excludePath, []byte("# user entries\n*.local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// EnsureGitExclude from worktree root writes the memory block and preserves user entries.
+	changed, err := EnsureGitExclude(worktreeDir)
+	if err != nil || !changed {
+		t.Fatalf("EnsureGitExclude(worktreeDir) = (%v, %v), want (true, nil)", changed, err)
+	}
+	data, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "*.local") || !strings.Contains(text, excludeStartMarker+"\n"+excludeEntry+"\n"+excludeEndMarker) {
+		t.Fatalf("unexpected exclude content after EnsureGitExclude(worktreeDir):\n%s", text)
+	}
+
+	// Idempotent re-run returns changed=false.
+	changed, err = EnsureGitExclude(worktreeDir)
+	if err != nil || changed {
+		t.Fatalf("EnsureGitExclude(worktreeDir) second call = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// RemoveGitExclude from nested subdirectory removes the block and preserves user entries.
+	changed, err = RemoveGitExclude(nestedSubdir)
+	if err != nil || !changed {
+		t.Fatalf("RemoveGitExclude(nestedSubdir) = (%v, %v), want (true, nil)", changed, err)
+	}
+	data, err = os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(data)
+	if !strings.Contains(text, "*.local") {
+		t.Fatalf("RemoveGitExclude(nestedSubdir) lost user entry:\n%s", text)
+	}
+	if strings.Contains(text, excludeEntry) || strings.Contains(text, excludeStartMarker) {
+		t.Fatalf("RemoveGitExclude(nestedSubdir) left memory exclude block:\n%s", text)
+	}
+
+	// Idempotent removal returns changed=false.
+	changed, err = RemoveGitExclude(nestedSubdir)
+	if err != nil || changed {
+		t.Fatalf("RemoveGitExclude(nestedSubdir) second call = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// EnsureGitExclude from nested subdirectory writes to the same worktree-resolved exclude file.
+	changed, err = EnsureGitExclude(nestedSubdir)
+	if err != nil || !changed {
+		t.Fatalf("EnsureGitExclude(nestedSubdir) = (%v, %v), want (true, nil)", changed, err)
+	}
+	data, err = os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(data)
+	if !strings.Contains(text, "*.local") || !strings.Contains(text, excludeEntry) {
+		t.Fatalf("unexpected exclude content after EnsureGitExclude(nestedSubdir):\n%s", text)
+	}
+
+	// RemoveGitExclude from worktree root cleans it back up.
+	changed, err = RemoveGitExclude(worktreeDir)
+	if err != nil || !changed {
+		t.Fatalf("RemoveGitExclude(worktreeDir) = (%v, %v), want (true, nil)", changed, err)
+	}
+	data, err = os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), excludeEntry) || !strings.Contains(string(data), "*.local") {
+		t.Fatalf("unexpected exclude content after RemoveGitExclude(worktreeDir):\n%s", string(data))
+	}
+
+	// Non-Git directory is a clean no-op.
+	nonGit := t.TempDir()
+	if changed, err := EnsureGitExclude(nonGit); err != nil || changed {
+		t.Fatalf("EnsureGitExclude(nonGit) = (%v, %v), want (false, nil)", changed, err)
+	}
+	if changed, err := RemoveGitExclude(nonGit); err != nil || changed {
+		t.Fatalf("RemoveGitExclude(nonGit) = (%v, %v), want (false, nil)", changed, err)
+	}
+}
+
+func runMemoryGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmdArgs := append([]string{"-C", dir}, args...)
+	if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
 
