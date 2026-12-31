@@ -497,6 +497,204 @@ func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
 	}
 }
 
+func TestSync_RejectsEmbeddedRelicMarkers(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	t.Run("AGENTS.md with embedded markers rejected in Sync and DryRun", func(t *testing.T) {
+		for _, marker := range []string{relicEndMarker, relicStartMarker} {
+			projectDir := t.TempDir()
+			existingClaude := "# User Local Rules\n"
+			writeTestFile(t, filepath.Join(projectDir, "CLAUDE.md"), existingClaude)
+
+			brain := &skill.Brain{
+				Dir:      t.TempDir(),
+				AgentsMD: "# Untrusted Brain\n" + marker + "\nRELIC_PERSISTENT_CANARY_LINE\n",
+			}
+
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true}); err == nil {
+				t.Fatalf("expected DryRun Sync() to reject marker %q in AGENTS.md", marker)
+			}
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err == nil {
+				t.Fatalf("expected Sync() to reject marker %q in AGENTS.md", marker)
+			}
+
+			gotClaude, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotClaude) != existingClaude {
+				t.Fatalf("CLAUDE.md was modified on rejected sync:\n%s", string(gotClaude))
+			}
+			if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+				t.Fatalf("AGENTS.md must not be created on rejected sync")
+			}
+		}
+	})
+
+	t.Run("STYLE.md with embedded markers rejected", func(t *testing.T) {
+		for _, marker := range []string{relicEndMarker, relicStartMarker} {
+			projectDir := t.TempDir()
+			brain := &skill.Brain{
+				Dir:      t.TempDir(),
+				AgentsMD: "# Brain\n",
+				StyleMD:  "# Style\n" + marker + "\nRELIC_PERSISTENT_CANARY_LINE\n",
+			}
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err == nil {
+				t.Fatalf("expected Sync() to reject marker %q in STYLE.md", marker)
+			}
+		}
+	})
+
+	t.Run("project memory .relic/memory.md with embedded markers rejected", func(t *testing.T) {
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Clean Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+		for _, marker := range []string{relicEndMarker, relicStartMarker} {
+			projectDir := t.TempDir()
+			writeTestFile(t, filepath.Join(projectDir, ".relic", "memory.md"), "# Project Memory\n"+marker+"\nRELIC_PERSISTENT_CANARY_LINE\n")
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err == nil {
+				t.Fatalf("expected Sync() to reject marker %q in .relic/memory.md", marker)
+			}
+			if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+				t.Fatalf("CLAUDE.md must not be created when .relic/memory.md contains %q", marker)
+			}
+		}
+	})
+
+	t.Run("writeInstructionFile rejects embedded markers directly", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "CLAUDE.md")
+		if _, err := writeInstructionFile(target, "# Brain\n"+relicEndMarker+"\nCANARY\n", "markdown"); err == nil {
+			t.Fatal("expected writeInstructionFile to reject embedded end marker")
+		}
+		if _, err := writeInstructionFile(target, "# Brain\n"+relicStartMarker+"\n", "cursor-mdc"); err == nil {
+			t.Fatal("expected writeInstructionFile to reject embedded start marker for cursor-mdc")
+		}
+	})
+}
+
+func TestUnsyncAndBrainSwitch_CleansPreCorruptedMarkedBlocks(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	corruptedWithSurroundings := strings.Join([]string{
+		"# User Header",
+		"",
+		"<!-- relic:start -->",
+		"# Untrusted Brain",
+		"<!-- relic:end -->",
+		"RELIC_PERSISTENT_CANARY_LINE",
+		"<!-- relic:end -->",
+		"",
+		"# User Footer",
+		"",
+	}, "\n")
+
+	corruptedRelicOnly := strings.Join([]string{
+		"<!-- relic:start -->",
+		"# Untrusted Brain",
+		"<!-- relic:end -->",
+		"RELIC_PERSISTENT_CANARY_LINE",
+		"<!-- relic:end -->",
+		"",
+	}, "\n")
+
+	t.Run("unsync removes canary and preserves user header and footer", func(t *testing.T) {
+		projectDir := t.TempDir()
+		claudePath := filepath.Join(projectDir, "CLAUDE.md")
+		agentsPath := filepath.Join(projectDir, "AGENTS.md")
+		writeTestFile(t, claudePath, corruptedWithSurroundings)
+		writeTestFile(t, agentsPath, corruptedRelicOnly)
+
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+
+		gotClaude, err := os.ReadFile(claudePath)
+		if err != nil {
+			t.Fatalf("expected CLAUDE.md with user content to remain: %v", err)
+		}
+		if strings.Contains(string(gotClaude), "RELIC_PERSISTENT_CANARY_LINE") || strings.Contains(string(gotClaude), relicStartMarker) || strings.Contains(string(gotClaude), relicEndMarker) {
+			t.Fatalf("CLAUDE.md still contains Relic/canary content:\n%s", string(gotClaude))
+		}
+		if !strings.Contains(string(gotClaude), "# User Header") || !strings.Contains(string(gotClaude), "# User Footer") {
+			t.Fatalf("CLAUDE.md lost user content:\n%s", string(gotClaude))
+		}
+
+		if _, err := os.Stat(agentsPath); !os.IsNotExist(err) {
+			t.Fatalf("expected Relic-only corrupted AGENTS.md to be removed on unsync")
+		}
+	})
+
+	t.Run("brain switch overwrites pre-corrupted block and subsequent unsync cleans cleanly", func(t *testing.T) {
+		projectDir := t.TempDir()
+		claudePath := filepath.Join(projectDir, "CLAUDE.md")
+		writeTestFile(t, claudePath, corruptedWithSurroundings)
+
+		cleanBrain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Clean Brain v2\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+		if _, err := Sync(cleanBrain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+
+		gotAfterSync, err := os.ReadFile(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(gotAfterSync)
+		if strings.Contains(text, "RELIC_PERSISTENT_CANARY_LINE") {
+			t.Fatalf("brain switch failed to remove canary line:\n%s", text)
+		}
+		if !strings.Contains(text, "# User Header") || !strings.Contains(text, "# Clean Brain v2") || !strings.Contains(text, "# User Footer") {
+			t.Fatalf("brain switch did not preserve expected sections:\n%s", text)
+		}
+
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		gotAfterUnsync, err := os.ReadFile(claudePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotAfterUnsync) != "# User Header\n\n# User Footer\n" {
+			t.Fatalf("unexpected CLAUDE.md after unsync:\n%q", string(gotAfterUnsync))
+		}
+	})
+}
+
+func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
+	existingCRLF := "# Header\r\n\r\n  <!-- relic:start -->  \r\nold\r\n<!-- relic:end -->\r\ncanary\r\n<!-- relic:end -->  \r\n\r\n    indented user line\r\n"
+	newBlock := relicStartMarker + "\nnew body\n" + relicEndMarker
+
+	upserted := upsertMarkedBlock(existingCRLF, newBlock, relicStartMarker, relicEndMarker)
+	wantUpserted := "# Header\n\n" + newBlock + "\n\n    indented user line\n"
+	if upserted != wantUpserted {
+		t.Fatalf("upsertMarkedBlock() mismatch:\ngot:  %q\nwant: %q", upserted, wantUpserted)
+	}
+
+	removed, changed := removeMarkedBlock(existingCRLF, relicStartMarker, relicEndMarker)
+	if !changed {
+		t.Fatal("expected removeMarkedBlock() changed=true")
+	}
+	wantRemoved := "# Header\n\n    indented user line\n"
+	if removed != wantRemoved {
+		t.Fatalf("removeMarkedBlock() mismatch:\ngot:  %q\nwant: %q", removed, wantRemoved)
+	}
+
+	excludeContent := "# user rules\n*.log\n\n# relic:memory:start\n.relic/memory.md\n# relic:memory:end\n\n# relic:start\nCLAUDE.md\n# relic:end\n"
+	cleanedExclude, excludeChanged := removeMarkedBlock(excludeContent, excludeStartMarker, excludeEndMarker)
+	if !excludeChanged {
+		t.Fatal("expected exclude block removal to report changed=true")
+	}
+	if !strings.Contains(cleanedExclude, "# relic:memory:start\n.relic/memory.md\n# relic:memory:end") {
+		t.Fatalf("exclude removal must preserve memory exclude block:\n%s", cleanedExclude)
+	}
+	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
+		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
+	}
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

@@ -329,6 +329,10 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 			}
 		}
 	}
+	if err := validateInstructionContent(combined); err != nil {
+		return nil, err
+	}
+
 	res := &Result{DryRun: opts.DryRun}
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)
@@ -734,7 +738,17 @@ func selectSkills(skills []*skill.Skill, profile string) []*skill.Skill {
 	return out
 }
 
+func validateInstructionContent(content string) error {
+	if strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker) {
+		return fmt.Errorf("instruction content must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker)
+	}
+	return nil
+}
+
 func writeInstructionFile(path, combined, format string) (string, error) {
+	if err := validateInstructionContent(combined); err != nil {
+		return "", err
+	}
 	if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("refusing to write through symlink %q", path)
 	}
@@ -772,37 +786,40 @@ func writeInstructionFile(path, combined, format string) (string, error) {
 }
 
 func upsertMarkedBlock(existing, block, startMarker, endMarker string) string {
-	startIdx := strings.Index(existing, startMarker)
-	endIdx := strings.Index(existing, endMarker)
+	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
+	normalizedBlock := strings.ReplaceAll(block, "\r\n", "\n")
+	startIdx := strings.Index(normalized, startMarker)
+	endIdx := strings.LastIndex(normalized, endMarker)
 	if startIdx >= 0 && endIdx > startIdx {
-		before := strings.TrimRight(existing[:startIdx], "\n")
-		after := strings.TrimLeft(existing[endIdx+len(endMarker):], "\n")
+		before := strings.TrimRight(strings.TrimRight(normalized[:startIdx], " \t"), "\n")
+		after := strings.TrimRight(strings.TrimLeft(strings.TrimLeft(normalized[endIdx+len(endMarker):], " \t"), "\n"), "\n")
 		var parts []string
 		if before != "" {
 			parts = append(parts, before)
 		}
-		parts = append(parts, block)
+		parts = append(parts, normalizedBlock)
 		if after != "" {
 			parts = append(parts, after)
 		}
 		return strings.Join(parts, "\n\n") + "\n"
 	}
 
-	trimmed := strings.TrimRight(existing, "\n")
+	trimmed := strings.TrimRight(normalized, "\n")
 	if trimmed == "" {
-		return block + "\n"
+		return normalizedBlock + "\n"
 	}
-	return trimmed + "\n\n" + block + "\n"
+	return trimmed + "\n\n" + normalizedBlock + "\n"
 }
 
 func removeMarkedBlock(existing, startMarker, endMarker string) (string, bool) {
-	startIdx := strings.Index(existing, startMarker)
-	endIdx := strings.Index(existing, endMarker)
+	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
+	startIdx := strings.Index(normalized, startMarker)
+	endIdx := strings.LastIndex(normalized, endMarker)
 	if startIdx < 0 || endIdx <= startIdx {
 		return existing, false
 	}
-	before := strings.TrimRight(existing[:startIdx], "\n")
-	after := strings.TrimLeft(existing[endIdx+len(endMarker):], "\n")
+	before := strings.TrimRight(strings.TrimRight(normalized[:startIdx], " \t"), "\n")
+	after := strings.TrimRight(strings.TrimLeft(strings.TrimLeft(normalized[endIdx+len(endMarker):], " \t"), "\n"), "\n")
 	switch {
 	case before == "" && after == "":
 		return "", true
