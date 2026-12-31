@@ -1071,3 +1071,66 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestSyncAndLoadAndValidateBrain_SkipUnrelatedProjectDocs(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n\nFollow engineering standards.\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n")
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "active-proj", "STATUS.md"), "# Status\n\nActive project work.\n")
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "unrelated-proj", "STATUS.md"), "# Unrelated\n<!-- relic:end -->\nCANARY\n")
+
+	// loadAndValidateBrain must not read unrelated project document contents.
+	brain, err := loadAndValidateBrain(brainDir)
+	if err != nil {
+		t.Fatalf("loadAndValidateBrain() should skip unrelated project doc contents, got error: %v", err)
+	}
+	if len(brain.ProjectNames) != 2 {
+		t.Fatalf("expected 2 projects in brain metadata, got %v", brain.ProjectNames)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: code=%d err=%q", code, stderr.String())
+	}
+
+	// relic sync for active-proj must succeed without reading unrelated-proj docs.
+	repoDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--project-name", "active-proj", "--agents", "codex"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync for active-proj failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	syncedBytes, err := os.ReadFile(filepath.Join(repoDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read synced AGENTS.md: %v", err)
+	}
+	if !strings.Contains(string(syncedBytes), "Active project work.") {
+		t.Fatalf("synced AGENTS.md missing active-proj content:\n%s", string(syncedBytes))
+	}
+
+	// relic validate (no explicit dir) must still run full scan and catch unrelated-proj marker.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "reserved Relic markers") {
+		t.Fatalf("expected validate to reject unrelated-proj marker: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Adding a reserved marker to active-proj must still be rejected by relic sync.
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "active-proj", "STATUS.md"), "# Status\n<!-- relic:start -->\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--project-name", "active-proj", "--agents", "codex"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "reserved Relic markers") {
+		t.Fatalf("expected sync to reject active-proj marker: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+}

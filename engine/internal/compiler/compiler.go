@@ -13,6 +13,8 @@ import (
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
+var readProjectFunc = project.Read
+
 // CompileResult reports the validated Brain and generated output file paths.
 type CompileResult struct {
 	Brain        *skill.Brain
@@ -29,7 +31,9 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		outDir = "dist"
 	}
 
-	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	brain, valErrs, err := skill.ValidateBrainDirWithOptions(brainDir, skill.ValidateOptions{
+		SkipProjectContentScan: true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +97,21 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		projectsOutDir := filepath.Join(outDir, "projects")
 		projectsDirReady := false
 		for _, slug := range projectSlugs {
-			projCtx, exists, readErr := project.Read(brain.Dir, slug)
+			projCtx, exists, readErr := readProjectFunc(brain.Dir, slug)
 			if readErr != nil {
 				return nil, readErr
 			}
-			if !exists || !projCtx.HasContent() {
+			if !exists {
+				continue
+			}
+			if markerErrs := validateProjectDocMarkers(projCtx); len(markerErrs) > 0 {
+				msgs := make([]string, len(markerErrs))
+				for i, ve := range markerErrs {
+					msgs[i] = ve.Error()
+				}
+				return nil, fmt.Errorf("brain validation failed with %d error(s):\n  - %s", len(markerErrs), strings.Join(msgs, "\n  - "))
+			}
+			if !projCtx.HasContent() {
 				continue
 			}
 			if !projectsDirReady {
@@ -132,6 +146,32 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		ProfileFiles: profileFiles,
 		ProjectFiles: projectFiles,
 	}, nil
+}
+
+func validateProjectDocMarkers(projCtx *project.Context) []skill.ValidationError {
+	if projCtx == nil {
+		return nil
+	}
+	docs := []struct {
+		name    string
+		content string
+	}{
+		{name: project.FileStatus, content: projCtx.Status},
+		{name: project.FilePlan, content: projCtx.Plan},
+		{name: project.FileDecisions, content: projCtx.Decisions},
+		{name: project.FileStyle, content: projCtx.Style},
+	}
+	var errs []skill.ValidationError
+	for _, doc := range docs {
+		if skill.ContainsRelicMarker(doc.content) {
+			errs = append(errs, skill.ValidationError{
+				File:    filepath.Join(projCtx.Dir, doc.name),
+				Field:   "projects",
+				Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", doc.name, skill.RelicStartMarker, skill.RelicEndMarker),
+			})
+		}
+	}
+	return errs
 }
 
 func ensureSafeOutDir(outDir string) error {

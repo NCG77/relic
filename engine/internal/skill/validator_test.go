@@ -320,43 +320,43 @@ func TestValidateBrainDir(t *testing.T) {
 			{
 				name: "end marker in AGENTS.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n<!-- relic:end -->\nCANARY\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "AGENTS.md",
 			},
 			{
 				name: "start marker in AGENTS.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n<!-- relic:start -->\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "AGENTS.md",
 			},
 			{
 				name: "end marker in STYLE.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n",
-					"STYLE.md":                "# Style\n<!-- relic:end -->\nCANARY\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n",
+					"STYLE.md":              "# Style\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "STYLE.md",
 			},
 			{
 				name: "start marker in STYLE.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n",
-					"STYLE.md":                "# Style\n<!-- relic:start -->\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n",
+					"STYLE.md":              "# Style\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "STYLE.md",
 			},
 			{
 				name: "end marker in project STATUS.md",
 				files: map[string]string{
-					"AGENTS.md":                  "# Brain\n",
-					"skills/alpha/SKILL.md":      "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
-					"projects/my-app/STATUS.md":  "# Status\n<!-- relic:end -->\nCANARY\n",
+					"AGENTS.md":                 "# Brain\n",
+					"skills/alpha/SKILL.md":     "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"projects/my-app/STATUS.md": "# Status\n<!-- relic:end -->\nCANARY\n",
 				},
 				wantField: "projects",
 			},
@@ -386,6 +386,167 @@ func TestValidateBrainDir(t *testing.T) {
 					t.Fatalf("expected reserved Relic markers validation error on field %q, got: %v", tc.wantField, errs)
 				}
 			})
+		}
+	})
+
+	t.Run("streaming marker scanner detects chunk-boundary and EOF markers", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			prefix int
+			marker string
+			suffix string
+		}{
+			{
+				name:   "start marker spanning 32 KiB boundary (1 byte before)",
+				prefix: markerScanChunkSize - 1,
+				marker: RelicStartMarker,
+				suffix: "\ntrailing content\n",
+			},
+			{
+				name:   "start marker spanning 32 KiB boundary (mid-marker)",
+				prefix: markerScanChunkSize - len(RelicStartMarker)/2,
+				marker: RelicStartMarker,
+				suffix: "\ntrailing content\n",
+			},
+			{
+				name:   "start marker spanning 32 KiB boundary (1 byte after)",
+				prefix: markerScanChunkSize - len(RelicStartMarker) + 1,
+				marker: RelicStartMarker,
+				suffix: "\ntrailing content\n",
+			},
+			{
+				name:   "end marker spanning 32 KiB boundary",
+				prefix: markerScanChunkSize - len(RelicEndMarker)/2,
+				marker: RelicEndMarker,
+				suffix: "\ntrailing content\n",
+			},
+			{
+				name:   "end marker spanning 64 KiB boundary",
+				prefix: 2*markerScanChunkSize - 3,
+				marker: RelicEndMarker,
+				suffix: "\ntrailing content\n",
+			},
+			{
+				name:   "start marker at exact EOF in small file",
+				prefix: 128,
+				marker: RelicStartMarker,
+				suffix: "",
+			},
+			{
+				name:   "end marker at exact EOF across multiple chunks",
+				prefix: markerScanChunkSize + 1024,
+				marker: RelicEndMarker,
+				suffix: "",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+				writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+				content := strings.Repeat("a", tc.prefix) + tc.marker + tc.suffix
+				writeTestFile(t, filepath.Join(dir, "projects", "chunk-app", "STATUS.md"), content)
+
+				_, errs, err := ValidateBrainDir(dir)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				found := false
+				for _, ve := range errs {
+					if ve.Field == "projects" && strings.Contains(ve.Message, "reserved Relic markers") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected reserved Relic markers validation error for %s, got: %v", tc.name, errs)
+				}
+			})
+		}
+	})
+
+	t.Run("streaming marker scanner accepts clean file near MaxMarkdownBytes", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+		// Clean file just below MaxMarkdownBytes (5 MiB - 64 bytes).
+		cleanContent := strings.Repeat("clean line of project docs without markers\n", (MaxMarkdownBytes-64)/43)
+		writeTestFile(t, filepath.Join(dir, "projects", "large-app", "PLAN.md"), cleanContent)
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Fatalf("expected no validation errors for clean near-max file, got: %v", errs)
+		}
+		if len(brain.ProjectNames) != 1 || brain.ProjectNames[0] != "large-app" {
+			t.Fatalf("unexpected ProjectNames: %v", brain.ProjectNames)
+		}
+	})
+
+	t.Run("SkipProjectContentScan skips doc bodies while preserving structural checks", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		writeTestFile(t, filepath.Join(dir, "projects", "proj-a", "STATUS.md"), "# Status\n<!-- relic:end -->\n")
+
+		// Structural validation skips reading STATUS.md body.
+		brain, errs, err := ValidateBrainDirWithOptions(dir, ValidateOptions{SkipProjectContentScan: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) != 0 {
+			t.Fatalf("expected no errors with SkipProjectContentScan=true, got: %v", errs)
+		}
+		if len(brain.ProjectNames) != 1 || brain.ProjectNames[0] != "proj-a" {
+			t.Fatalf("unexpected ProjectNames: %v", brain.ProjectNames)
+		}
+
+		// Default ValidateBrainDir still catches the marker.
+		_, fullErrs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(fullErrs) == 0 {
+			t.Fatal("expected ValidateBrainDir to reject reserved Relic marker")
+		}
+
+		// Structural checks (invalid slug, oversized doc, directory doc) still fail when SkipProjectContentScan=true.
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "BAD_SLUG"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "proj-a", "PLAN.md"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oversized := make([]byte, MaxMarkdownBytes+1)
+		for i := range oversized {
+			oversized[i] = 'x'
+		}
+		if err := os.WriteFile(filepath.Join(dir, "projects", "proj-a", "DECISIONS.md"), oversized, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, structErrs, err := ValidateBrainDirWithOptions(dir, ValidateOptions{SkipProjectContentScan: true})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var sawSlug, sawDir, sawSize bool
+		for _, ve := range structErrs {
+			switch {
+			case strings.Contains(ve.Message, "invalid project directory name"):
+				sawSlug = true
+			case strings.Contains(ve.Message, "must be a file, not a directory"):
+				sawDir = true
+			case strings.Contains(ve.Message, "exceeds maximum size"):
+				sawSize = true
+			}
+		}
+		if !sawSlug || !sawDir || !sawSize {
+			t.Fatalf("expected slug, dir, and size errors in structural mode; got: %v", structErrs)
 		}
 	})
 }

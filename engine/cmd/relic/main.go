@@ -814,12 +814,12 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		}
 		dir = resolved
 	} else {
-		entry, _, err := resolveBrain("", "", false)
+		resolved, err := resolveActiveBrainDir()
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		dir = entry.EffectiveBrainDir()
+		dir = resolved
 	}
 
 	brain, valErrs, err := skill.ValidateBrainDir(dir)
@@ -853,12 +853,12 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if dir == "" {
-		entry, _, err := resolveBrain("", "", false)
+		resolved, err := resolveActiveBrainDir()
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		dir = entry.EffectiveBrainDir()
+		dir = resolved
 	} else {
 		resolved, err := config.ResolveBrainSubdir(dir, "")
 		if err != nil {

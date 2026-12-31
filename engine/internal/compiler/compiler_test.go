@@ -3,8 +3,11 @@ package compiler
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/project"
 )
 
 func TestCompile_GeneratesOutputsAndProfiles(t *testing.T) {
@@ -403,6 +406,89 @@ func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
 			t.Fatalf("unexpected brain-full.md content after recompile:\n%s", string(data))
 		}
 	})
+}
+
+func TestCompile_RejectsReservedRelicMarkersInProjectDocs(t *testing.T) {
+	cases := []struct {
+		name    string
+		docFile string
+		marker  string
+	}{
+		{name: "STATUS.md end marker", docFile: "STATUS.md", marker: "<!-- relic:end -->"},
+		{name: "PLAN.md start marker", docFile: "PLAN.md", marker: "<!-- relic:start -->"},
+		{name: "DECISIONS.md end marker", docFile: "DECISIONS.md", marker: "<!-- relic:end -->"},
+		{name: "STYLE.md start marker", docFile: "STYLE.md", marker: "<!-- relic:start -->"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			brainDir := t.TempDir()
+			outDir := filepath.Join(t.TempDir(), "dist")
+			writeFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Acme Brain\n\nStandards.\n")
+			writeFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+			writeFile(t, filepath.Join(brainDir, "projects", "demo-app", tc.docFile), "# Doc\n"+tc.marker+"\nCANARY\n")
+
+			_, err := Compile(brainDir, outDir)
+			if err == nil {
+				t.Fatalf("expected Compile() to reject reserved Relic marker in %s", tc.docFile)
+			}
+			if !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("expected reserved Relic markers error, got: %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(outDir, "projects", "demo-app.md")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected projects/demo-app.md not to be written when %s contains reserved marker", tc.docFile)
+			}
+		})
+	}
+}
+
+func TestCompile_ReadsEachProjectFileOnce(t *testing.T) {
+	brainDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "dist")
+	writeFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Acme Brain\n\nStandards.\n")
+	writeFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+	statusPath := filepath.Join(brainDir, "projects", "demo-app", "STATUS.md")
+	writeFile(t, statusPath, "# Status\n\nShip v1.\n")
+
+	// On non-root Unix, make STATUS.md unreadable before Compile starts so any
+	// eager read during ValidateBrainDir would fail before readProjectFunc runs.
+	lockedForValidation := false
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(statusPath, 0o000); err == nil {
+			lockedForValidation = true
+			t.Cleanup(func() {
+				_ = os.Chmod(statusPath, 0o644)
+			})
+		}
+	}
+
+	origRead := readProjectFunc
+	t.Cleanup(func() {
+		readProjectFunc = origRead
+	})
+
+	readCounts := make(map[string]int)
+	readProjectFunc = func(dir, slug string) (*project.Context, bool, error) {
+		readCounts[slug]++
+		if lockedForValidation && slug == "demo-app" {
+			if err := os.Chmod(statusPath, 0o644); err != nil {
+				return nil, false, err
+			}
+		}
+		return origRead(dir, slug)
+	}
+
+	res, err := Compile(brainDir, outDir)
+	if err != nil {
+		t.Fatalf("Compile() error: %v", err)
+	}
+	if readCounts["demo-app"] != 1 {
+		t.Fatalf("expected demo-app to be read exactly once, got %d", readCounts["demo-app"])
+	}
+	if _, ok := res.ProjectFiles["demo-app"]; !ok {
+		t.Fatalf("expected compiled project file for demo-app, got %+v", res.ProjectFiles)
+	}
 }
 
 func writeFile(t *testing.T, path, content string) {

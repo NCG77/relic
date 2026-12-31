@@ -1,7 +1,9 @@
 package skill
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,12 +20,28 @@ const (
 	// MaxMarkdownBytes caps individual brain Markdown files to prevent memory DoS.
 	MaxMarkdownBytes = 5 << 20 // 5 MiB
 
-	relicStartMarker = "<!-- relic:start -->"
-	relicEndMarker   = "<!-- relic:end -->"
+	// RelicStartMarker is the reserved start delimiter for Relic-managed instruction blocks.
+	RelicStartMarker = "<!-- relic:start -->"
+	// RelicEndMarker is the reserved end delimiter for Relic-managed instruction blocks.
+	RelicEndMarker = "<!-- relic:end -->"
+
+	relicStartMarker    = RelicStartMarker
+	relicEndMarker      = RelicEndMarker
+	markerScanChunkSize = 32 << 10 // 32 KiB
 )
 
-func containsRelicMarker(content string) bool {
+var (
+	relicStartMarkerBytes = []byte(RelicStartMarker)
+	relicEndMarkerBytes   = []byte(RelicEndMarker)
+)
+
+// ContainsRelicMarker reports whether content contains a reserved Relic instruction block marker.
+func ContainsRelicMarker(content string) bool {
 	return strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker)
+}
+
+func containsRelicMarker(content string) bool {
+	return ContainsRelicMarker(content)
 }
 
 var (
@@ -206,8 +224,21 @@ func validateProfiles(s *Skill) []ValidationError {
 	return errs
 }
 
-// ValidateBrainDir validates AGENTS.md, optional STYLE.md, and all skills/*/SKILL.md files under dir.
+// ValidateOptions configures optional checks performed by ValidateBrainDirWithOptions.
+type ValidateOptions struct {
+	// SkipProjectContentScan skips reading project Markdown document bodies
+	// while preserving projects/ directory structure, slug, symlink, regular-file,
+	// and MaxMarkdownBytes checks.
+	SkipProjectContentScan bool
+}
+
+// ValidateBrainDir validates AGENTS.md, optional STYLE.md, all skills/*/SKILL.md files, and projects/ under dir.
 func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
+	return ValidateBrainDirWithOptions(dir, ValidateOptions{})
+}
+
+// ValidateBrainDirWithOptions validates AGENTS.md, optional STYLE.md, all skills/*/SKILL.md files, and projects/ under dir using opts.
+func ValidateBrainDirWithOptions(dir string, opts ValidateOptions) (*Brain, []ValidationError, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat brain directory %q: %w", dir, err)
@@ -427,14 +458,14 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	})
 
 	brain.ProjectsDir = filepath.Join(dir, "projects")
-	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
+	projNames, projErrs := validateProjectsDir(brain.ProjectsDir, !opts.SkipProjectContentScan)
 	brain.ProjectNames = projNames
 	errs = append(errs, projErrs...)
 
 	return brain, errs, nil
 }
 
-func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
+func validateProjectsDir(projectsDir string, scanContent bool) ([]string, []ValidationError) {
 	info, err := os.Lstat(projectsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -475,6 +506,7 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 
 	var names []string
 	var errs []ValidationError
+	var scanBuf []byte
 	for _, entry := range entries {
 		entryPath := filepath.Join(projectsDir, entry.Name())
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -527,6 +559,14 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 				})
 				continue
 			}
+			if !docInfo.Mode().IsRegular() {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("%s must be a regular file", doc),
+				})
+				continue
+			}
 			if docInfo.Size() > MaxMarkdownBytes {
 				errs = append(errs, ValidationError{
 					File:    docPath,
@@ -535,7 +575,13 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 				})
 				continue
 			}
-			docData, readErr := os.ReadFile(docPath)
+			if !scanContent {
+				continue
+			}
+			if scanBuf == nil {
+				scanBuf = make([]byte, markerScanChunkSize)
+			}
+			hasMarker, readErr := fileContainsRelicMarker(docPath, scanBuf)
 			if readErr != nil {
 				errs = append(errs, ValidationError{
 					File:    docPath,
@@ -544,7 +590,7 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 				})
 				continue
 			}
-			if containsRelicMarker(string(docData)) {
+			if hasMarker {
 				errs = append(errs, ValidationError{
 					File:    docPath,
 					Field:   "projects",
@@ -555,4 +601,43 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 		names = append(names, name)
 	}
 	return names, errs
+}
+
+func fileContainsRelicMarker(path string, buf []byte) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	overlap := len(relicStartMarkerBytes) - 1
+	if endOverlap := len(relicEndMarkerBytes) - 1; endOverlap > overlap {
+		overlap = endOverlap
+	}
+	if len(buf) <= overlap {
+		buf = make([]byte, markerScanChunkSize)
+	}
+
+	carry := 0
+	for {
+		n, readErr := f.Read(buf[carry:])
+		if n > 0 {
+			window := buf[:carry+n]
+			if bytes.Contains(window, relicStartMarkerBytes) || bytes.Contains(window, relicEndMarkerBytes) {
+				return true, nil
+			}
+			if len(window) > overlap {
+				copy(buf[:overlap], window[len(window)-overlap:])
+				carry = overlap
+			} else {
+				carry = len(window)
+			}
+		}
+		if readErr == io.EOF {
+			return false, nil
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+	}
 }
