@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: engine/go.mod
+          go-version-file-latest-patch: true
           cache-dependency-path: engine/go.sum
 
       - name: Vet
