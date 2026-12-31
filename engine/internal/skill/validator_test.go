@@ -310,6 +310,84 @@ func TestValidateBrainDir(t *testing.T) {
 			t.Fatal("expected validation error for invalid project slug")
 		}
 	})
+
+	t.Run("reserved relic markers rejected in AGENTS.md, STYLE.md, and project docs", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			files     map[string]string
+			wantField string
+		}{
+			{
+				name: "end marker in AGENTS.md",
+				files: map[string]string{
+					"AGENTS.md":               "# Brain\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+				},
+				wantField: "AGENTS.md",
+			},
+			{
+				name: "start marker in AGENTS.md",
+				files: map[string]string{
+					"AGENTS.md":               "# Brain\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+				},
+				wantField: "AGENTS.md",
+			},
+			{
+				name: "end marker in STYLE.md",
+				files: map[string]string{
+					"AGENTS.md":               "# Brain\n",
+					"STYLE.md":                "# Style\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+				},
+				wantField: "STYLE.md",
+			},
+			{
+				name: "start marker in STYLE.md",
+				files: map[string]string{
+					"AGENTS.md":               "# Brain\n",
+					"STYLE.md":                "# Style\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+				},
+				wantField: "STYLE.md",
+			},
+			{
+				name: "end marker in project STATUS.md",
+				files: map[string]string{
+					"AGENTS.md":                  "# Brain\n",
+					"skills/alpha/SKILL.md":      "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"projects/my-app/STATUS.md":  "# Status\n<!-- relic:end -->\nCANARY\n",
+				},
+				wantField: "projects",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				for rel, content := range tc.files {
+					writeTestFile(t, filepath.Join(dir, filepath.FromSlash(rel)), content)
+				}
+				_, errs, err := ValidateBrainDir(dir)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(errs) == 0 {
+					t.Fatalf("expected validation error for %s, got none", tc.name)
+				}
+				found := false
+				for _, ve := range errs {
+					if ve.Field == tc.wantField && strings.Contains(ve.Message, "reserved Relic markers") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected reserved Relic markers validation error on field %q, got: %v", tc.wantField, errs)
+				}
+			})
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

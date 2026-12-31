@@ -17,7 +17,14 @@ const (
 	MaxDescriptionLength = 1024
 	// MaxMarkdownBytes caps individual brain Markdown files to prevent memory DoS.
 	MaxMarkdownBytes = 5 << 20 // 5 MiB
+
+	relicStartMarker = "<!-- relic:start -->"
+	relicEndMarker   = "<!-- relic:end -->"
 )
+
+func containsRelicMarker(content string) bool {
+	return strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker)
+}
 
 var (
 	skillNamePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
@@ -257,6 +264,12 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 					Field:   "AGENTS.md",
 					Message: "AGENTS.md must not be empty",
 				})
+			} else if containsRelicMarker(brain.AgentsMD) {
+				errs = append(errs, ValidationError{
+					File:    brain.AgentsPath,
+					Field:   "AGENTS.md",
+					Message: fmt.Sprintf("AGENTS.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+				})
 			}
 		}
 	}
@@ -290,6 +303,13 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 				})
 			} else {
 				brain.StyleMD = normalizeLineEndings(strings.TrimPrefix(string(styleData), "\uFEFF"))
+				if containsRelicMarker(brain.StyleMD) {
+					errs = append(errs, ValidationError{
+						File:    brain.StylePath,
+						Field:   "STYLE.md",
+						Message: fmt.Sprintf("STYLE.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+					})
+				}
 			}
 		}
 	} else if !os.IsNotExist(statErr) {
@@ -512,6 +532,23 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 					File:    docPath,
 					Field:   "projects",
 					Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", doc, MaxMarkdownBytes),
+				})
+				continue
+			}
+			docData, readErr := os.ReadFile(docPath)
+			if readErr != nil {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("cannot read %s: %v", doc, readErr),
+				})
+				continue
+			}
+			if containsRelicMarker(string(docData)) {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", doc, relicStartMarker, relicEndMarker),
 				})
 			}
 		}
