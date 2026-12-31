@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -693,6 +694,315 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
 	}
+}
+
+func TestSync_PrunesDeletedDisabledAndOutOfProfileSkills(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	t.Run("deleted and disabled skills are pruned and dropped from sync-state", func(t *testing.T) {
+		projectDir := t.TempDir()
+		brainV1 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                "# Brain\n",
+			"skills/keep/SKILL.md":     "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+			"skills/removed/SKILL.md":  "---\nname: removed\ndescription: Removed.\n---\n\n# Removed\n",
+			"skills/disabled/SKILL.md": "---\nname: disabled\ndescription: Disabled.\n---\n\n# Disabled\n",
+		})
+		if _, err := Sync(brainV1, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+			t.Fatalf("initial Sync() error: %v", err)
+		}
+
+		brainV2 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":                "# Brain\n",
+			"skills/keep/SKILL.md":     "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+			"skills/disabled/SKILL.md": "---\nname: disabled\ndescription: Disabled.\ndisable-model-invocation: true\n---\n\n# Disabled\n",
+		})
+
+		res, err := Sync(brainV2, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+		if err != nil {
+			t.Fatalf("second Sync() error: %v", err)
+		}
+
+		removedDir := filepath.Join(projectDir, ".claude", "skills", "removed")
+		disabledDir := filepath.Join(projectDir, ".claude", "skills", "disabled")
+		keepDir := filepath.Join(projectDir, ".claude", "skills", "keep")
+		wantPruned := []string{disabledDir, removedDir}
+		if !slices.Equal(res.PrunedDirs, wantPruned) {
+			t.Fatalf("PrunedDirs = %v, want %v", res.PrunedDirs, wantPruned)
+		}
+		for _, gone := range wantPruned {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("expected stale skill %q to be deleted, stat err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(keepDir, "SKILL.md")); err != nil {
+			t.Fatalf("expected active skill %q to remain: %v", keepDir, err)
+		}
+
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatalf("LoadSyncState() error: %v", err)
+		}
+		rec := state.Targets["project:"+filepath.Clean(projectDir)]
+		if !slices.Equal(rec.SkillDirs, []string{keepDir}) {
+			t.Fatalf("sync-state SkillDirs = %v, want [%s]", rec.SkillDirs, keepDir)
+		}
+	})
+
+	t.Run("switching profile prunes prior profile skills and updates git exclude", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":               "# Brain\n",
+			"skills/ui-kit/SKILL.md":  "---\nname: ui-kit\ndescription: UI.\nprofiles: [ui]\n---\n\n# UI\n",
+			"skills/sec-ops/SKILL.md": "---\nname: sec-ops\ndescription: Security.\nprofiles: [security]\n---\n\n# Security\n",
+		})
+
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Profile: "ui", Exclude: true}); err != nil {
+			t.Fatalf("Sync(ui) error: %v", err)
+		}
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Profile: "security", Exclude: true})
+		if err != nil {
+			t.Fatalf("Sync(security) error: %v", err)
+		}
+		if len(res.PrunedDirs) != 3 {
+			t.Fatalf("expected 3 pruned ui-kit dirs (agents/claude/cursor), got %v", res.PrunedDirs)
+		}
+		for _, root := range []string{".agents", ".claude", ".cursor"} {
+			if _, err := os.Stat(filepath.Join(projectDir, root, "skills", "ui-kit")); !os.IsNotExist(err) {
+				t.Errorf("expected %s/skills/ui-kit to be pruned", root)
+			}
+			if _, err := os.Stat(filepath.Join(projectDir, root, "skills", "sec-ops", "SKILL.md")); err != nil {
+				t.Errorf("expected %s/skills/sec-ops to exist: %v", root, err)
+			}
+		}
+
+		excludeData, err := os.ReadFile(res.ExcludeFile)
+		if err != nil {
+			t.Fatalf("read exclude file: %v", err)
+		}
+		excludeText := string(excludeData)
+		if strings.Contains(excludeText, "ui-kit") {
+			t.Fatalf("pruned ui-kit skill must be removed from .git/info/exclude:\n%s", excludeText)
+		}
+		if !strings.Contains(excludeText, ".claude/skills/sec-ops/") {
+			t.Fatalf("active sec-ops skill must be present in .git/info/exclude:\n%s", excludeText)
+		}
+	})
+
+	t.Run("NoPrune preserves previously synced skills and sync-state entries", func(t *testing.T) {
+		projectDir := t.TempDir()
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":               "# Brain\n",
+			"skills/ui-kit/SKILL.md":  "---\nname: ui-kit\ndescription: UI.\nprofiles: [ui]\n---\n\n# UI\n",
+			"skills/sec-ops/SKILL.md": "---\nname: sec-ops\ndescription: Security.\nprofiles: [security]\n---\n\n# Security\n",
+		})
+
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Profile: "ui"}); err != nil {
+			t.Fatalf("Sync(ui) error: %v", err)
+		}
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Profile: "security", NoPrune: true})
+		if err != nil {
+			t.Fatalf("Sync(security, NoPrune) error: %v", err)
+		}
+		if len(res.PrunedDirs) != 0 {
+			t.Fatalf("expected no pruned dirs with NoPrune=true, got %v", res.PrunedDirs)
+		}
+		uiDir := filepath.Join(projectDir, ".claude", "skills", "ui-kit")
+		secDir := filepath.Join(projectDir, ".claude", "skills", "sec-ops")
+		if _, err := os.Stat(filepath.Join(uiDir, "SKILL.md")); err != nil {
+			t.Fatalf("expected ui-kit to remain with NoPrune=true: %v", err)
+		}
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatalf("LoadSyncState() error: %v", err)
+		}
+		rec := state.Targets["project:"+filepath.Clean(projectDir)]
+		if !slices.Contains(rec.SkillDirs, uiDir) || !slices.Contains(rec.SkillDirs, secDir) {
+			t.Fatalf("expected both ui-kit and sec-ops in sync-state, got %v", rec.SkillDirs)
+		}
+	})
+
+	t.Run("partial --agents prunes only targeted agent roots and preserves others", func(t *testing.T) {
+		projectDir := t.TempDir()
+		brainV1 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":            "# Brain\n",
+			"skills/keep/SKILL.md": "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+			"skills/old/SKILL.md":  "---\nname: old\ndescription: Old.\n---\n\n# Old\n",
+		})
+		if _, err := Sync(brainV1, Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+			t.Fatalf("initial Sync() error: %v", err)
+		}
+
+		brainV2 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":            "# Brain\n",
+			"skills/keep/SKILL.md": "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+		})
+		res, err := Sync(brainV2, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+		if err != nil {
+			t.Fatalf("partial Sync(claude) error: %v", err)
+		}
+
+		claudeOld := filepath.Join(projectDir, ".claude", "skills", "old")
+		cursorOld := filepath.Join(projectDir, ".cursor", "skills", "old")
+		agentsOld := filepath.Join(projectDir, ".agents", "skills", "old")
+		if !slices.Equal(res.PrunedDirs, []string{claudeOld}) {
+			t.Fatalf("PrunedDirs = %v, want [%s]", res.PrunedDirs, claudeOld)
+		}
+		if _, err := os.Stat(claudeOld); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be pruned", claudeOld)
+		}
+		if _, err := os.Stat(filepath.Join(cursorOld, "SKILL.md")); err != nil {
+			t.Fatalf("expected cursor skill %q to remain intact: %v", cursorOld, err)
+		}
+		if _, err := os.Stat(filepath.Join(agentsOld, "SKILL.md")); err != nil {
+			t.Fatalf("expected agents skill %q to remain intact: %v", agentsOld, err)
+		}
+
+		state, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatalf("LoadSyncState() error: %v", err)
+		}
+		rec := state.Targets["project:"+filepath.Clean(projectDir)]
+		if slices.Contains(rec.SkillDirs, claudeOld) {
+			t.Fatalf("pruned claude skill must not remain in sync-state: %v", rec.SkillDirs)
+		}
+		if !slices.Contains(rec.SkillDirs, cursorOld) || !slices.Contains(rec.SkillDirs, agentsOld) {
+			t.Fatalf("unrequested agent skills must remain tracked in sync-state: %v", rec.SkillDirs)
+		}
+	})
+
+	t.Run("unmanaged stale dir and symlink are skipped with warning even with Force", func(t *testing.T) {
+		projectDir := t.TempDir()
+		brainV1 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":               "# Brain\n",
+			"skills/keep/SKILL.md":    "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+			"skills/unmarked/SKILL.md": "---\nname: unmarked\ndescription: Unmarked.\n---\n\n# Unmarked\n",
+			"skills/linked/SKILL.md":  "---\nname: linked\ndescription: Linked.\n---\n\n# Linked\n",
+		})
+		if _, err := Sync(brainV1, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+			t.Fatalf("initial Sync() error: %v", err)
+		}
+
+		unmarkedDir := filepath.Join(projectDir, ".claude", "skills", "unmarked")
+		if err := os.Remove(filepath.Join(unmarkedDir, ManagedMarkerFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		linkedDir := filepath.Join(projectDir, ".claude", "skills", "linked")
+		externalDir := t.TempDir()
+		writeTestFile(t, filepath.Join(externalDir, ManagedMarkerFile), managedMarkerContent)
+		writeTestFile(t, filepath.Join(externalDir, "keep.txt"), "external")
+		if err := os.RemoveAll(linkedDir); err != nil {
+			t.Fatal(err)
+		}
+		symlinkCreated := true
+		if err := os.Symlink(externalDir, linkedDir); err != nil {
+			symlinkCreated = false
+		}
+
+		brainV2 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":            "# Brain\n",
+			"skills/keep/SKILL.md": "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+		})
+		res, err := Sync(brainV2, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Force: true})
+		if err != nil {
+			t.Fatalf("Sync(Force) error: %v", err)
+		}
+		if len(res.PrunedDirs) != 0 {
+			t.Fatalf("expected no pruned dirs for unmarked/symlink targets, got %v", res.PrunedDirs)
+		}
+		if _, err := os.Stat(filepath.Join(unmarkedDir, "SKILL.md")); err != nil {
+			t.Fatalf("unmarked stale dir must never be deleted even with Force: %v", err)
+		}
+		foundUnmarkedWarn := false
+		foundSymlinkWarn := false
+		for _, w := range res.SkippedPruneDirs {
+			if strings.Contains(w, unmarkedDir) && strings.Contains(w, ManagedMarkerFile) {
+				foundUnmarkedWarn = true
+			}
+			if strings.Contains(w, linkedDir) && strings.Contains(w, "symlink") {
+				foundSymlinkWarn = true
+			}
+		}
+		if !foundUnmarkedWarn {
+			t.Fatalf("expected SkippedPruneDirs warning for unmarked dir, got %v", res.SkippedPruneDirs)
+		}
+		if symlinkCreated {
+			if !foundSymlinkWarn {
+				t.Fatalf("expected SkippedPruneDirs warning for symlink, got %v", res.SkippedPruneDirs)
+			}
+			if _, err := os.Stat(filepath.Join(externalDir, "keep.txt")); err != nil {
+				t.Fatalf("symlink target contents must never be deleted: %v", err)
+			}
+		}
+	})
+
+	t.Run("dry-run reports exact prune candidates without modifying disk, exclude, or sync-state", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+		brainV1 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":            "# Brain\n",
+			"skills/keep/SKILL.md": "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+			"skills/old/SKILL.md":  "---\nname: old\ndescription: Old.\n---\n\n# Old\n",
+		})
+		initRes, err := Sync(brainV1, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Exclude: true})
+		if err != nil {
+			t.Fatalf("initial Sync() error: %v", err)
+		}
+
+		statePath, err := config.SyncStatePath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stateBefore, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		excludeBefore, err := os.ReadFile(initRes.ExcludeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		brainV2 := loadTestBrain(t, map[string]string{
+			"AGENTS.md":            "# Brain\n",
+			"skills/keep/SKILL.md": "---\nname: keep\ndescription: Keep.\n---\n\n# Keep\n",
+		})
+		dryRes, err := Sync(brainV2, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, Exclude: true, DryRun: true})
+		if err != nil {
+			t.Fatalf("Sync(DryRun) error: %v", err)
+		}
+
+		oldDir := filepath.Join(projectDir, ".claude", "skills", "old")
+		if !slices.Equal(dryRes.PrunedDirs, []string{oldDir}) {
+			t.Fatalf("dry-run PrunedDirs = %v, want [%s]", dryRes.PrunedDirs, oldDir)
+		}
+		if slices.Contains(dryRes.ExcludeEntries, ".claude/skills/old/") {
+			t.Fatalf("dry-run ExcludeEntries should omit pruned skill, got %v", dryRes.ExcludeEntries)
+		}
+		if _, err := os.Stat(filepath.Join(oldDir, "SKILL.md")); err != nil {
+			t.Fatalf("dry-run must not delete %q: %v", oldDir, err)
+		}
+		stateAfter, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(stateAfter) != string(stateBefore) {
+			t.Fatalf("dry-run modified sync-state.json:\nbefore:\n%s\nafter:\n%s", stateBefore, stateAfter)
+		}
+		excludeAfter, err := os.ReadFile(initRes.ExcludeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(excludeAfter) != string(excludeBefore) {
+			t.Fatalf("dry-run modified .git/info/exclude:\nbefore:\n%s\nafter:\n%s", excludeBefore, excludeAfter)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

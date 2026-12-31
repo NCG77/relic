@@ -105,6 +105,7 @@ type Options struct {
 	Exclude         bool
 	Force           bool
 	AllowScripts    bool
+	NoPrune         bool
 	DryRun          bool
 }
 
@@ -112,7 +113,9 @@ type Options struct {
 type Result struct {
 	InstructionFiles []string
 	SkillDirs        []string
+	PrunedDirs       []string
 	SkippedSkills    []string
+	SkippedPruneDirs []string
 	SkippedScripts   []string
 	SkillsSynced     int
 	ExcludeFile      string
@@ -272,8 +275,10 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
 // Existing skill directories not marked with .relic-managed are preserved unless Force is true.
-// scripts/ folders and executable/script files are skipped unless AllowScripts is true.
-// When DryRun is true, no files, directories, exclude blocks, or state records are modified.
+// Stale .relic-managed skill directories within targeted agent skill roots are pruned by default
+// unless NoPrune is true. scripts/ folders and executable/script files are skipped unless
+// AllowScripts is true. When DryRun is true, no files, directories, exclude blocks, or state
+// records are modified.
 func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
@@ -335,6 +340,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	res := &Result{DryRun: opts.DryRun}
 	syncedSkillNames := make(map[string]bool)
+	skippedActiveDirs := make(map[string]bool)
 	newFileHashes := make(map[string]string)
 
 	for _, target := range instrTargets {
@@ -375,6 +381,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 			}
 			if !canReplace {
 				res.SkippedSkills = append(res.SkippedSkills, fmt.Sprintf("%s (%s)", dstDir, skipReason))
+				skippedActiveDirs[filepath.Clean(dstDir)] = true
 				continue
 			}
 
@@ -396,16 +403,82 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	res.SkillsSynced = len(syncedSkillNames)
 	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
+
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev := syncState.Targets[stateKey]
+	mergedInstr := dedupeStrings(append(slices.Clone(prev.InstructionFiles), res.InstructionFiles...))
+
+	var reconciledSkills []string
+	if opts.NoPrune {
+		reconciledSkills = dedupeStrings(append(slices.Clone(prev.SkillDirs), res.SkillDirs...))
+	} else {
+		activeSet := make(map[string]bool, len(res.SkillDirs))
+		for _, d := range res.SkillDirs {
+			activeSet[filepath.Clean(d)] = true
+		}
+
+		var keptPrev []string
+		for _, prevDir := range dedupeStrings(prev.SkillDirs) {
+			cleanDir := filepath.Clean(prevDir)
+			matchedRoot, inScope := matchingSkillRoot(cleanDir, skillRoots)
+			if !inScope {
+				keptPrev = append(keptPrev, cleanDir)
+				continue
+			}
+			if activeSet[cleanDir] || skippedActiveDirs[cleanDir] {
+				continue
+			}
+
+			if rootInfo, rootErr := os.Lstat(matchedRoot); rootErr == nil && rootInfo.Mode()&os.ModeSymlink != 0 {
+				res.SkippedPruneDirs = append(res.SkippedPruneDirs, fmt.Sprintf("%s (skill root is a symlink)", cleanDir))
+				continue
+			}
+
+			info, statErr := os.Lstat(cleanDir)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					continue
+				}
+				return nil, fmt.Errorf("inspect stale skill %q: %w", cleanDir, statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				res.SkippedPruneDirs = append(res.SkippedPruneDirs, fmt.Sprintf("%s (destination is a symlink)", cleanDir))
+				continue
+			}
+			if !info.IsDir() {
+				res.SkippedPruneDirs = append(res.SkippedPruneDirs, fmt.Sprintf("%s (not a directory)", cleanDir))
+				continue
+			}
+			if !hasManagedMarker(cleanDir) {
+				res.SkippedPruneDirs = append(res.SkippedPruneDirs, fmt.Sprintf("%s (missing %s marker)", cleanDir, ManagedMarkerFile))
+				continue
+			}
+			if !opts.DryRun {
+				if err := os.RemoveAll(cleanDir); err != nil {
+					return nil, fmt.Errorf("prune stale skill %q: %w", cleanDir, err)
+				}
+			}
+			res.PrunedDirs = append(res.PrunedDirs, cleanDir)
+		}
+		reconciledSkills = dedupeStrings(append(keptPrev, res.SkillDirs...))
+	}
+
+	sort.Strings(reconciledSkills)
 	sort.Strings(res.InstructionFiles)
 	sort.Strings(res.SkillDirs)
+	sort.Strings(res.PrunedDirs)
 	sort.Strings(res.SkippedSkills)
+	sort.Strings(res.SkippedPruneDirs)
 	sort.Strings(res.SkippedScripts)
 
 	if opts.DryRun {
 		if opts.Exclude && scope == ScopeProject {
 			targetDir := strings.TrimPrefix(stateKey, "project:")
 			if gitops.IsGitRepo(targetDir) {
-				excludeFile, patterns, exErr := computeGitExclude(targetDir, res.InstructionFiles, res.SkillDirs)
+				excludeFile, patterns, exErr := computeGitExclude(targetDir, mergedInstr, reconciledSkills)
 				if exErr != nil {
 					return nil, exErr
 				}
@@ -416,13 +489,6 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	syncState, stateErr := config.LoadSyncState()
-	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
-	}
-	prev := syncState.Targets[stateKey]
-	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
-	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
 	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
 	for k, v := range prev.FileHashes {
 		mergedHashes[k] = v
@@ -432,7 +498,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	}
 	syncState.Targets[stateKey] = config.SyncRecord{
 		InstructionFiles: mergedInstr,
-		SkillDirs:        mergedSkills,
+		SkillDirs:        reconciledSkills,
 		FileHashes:       mergedHashes,
 		Excluded:         prev.Excluded || opts.Exclude,
 	}
@@ -443,7 +509,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if opts.Exclude && scope == ScopeProject {
 		targetDir := strings.TrimPrefix(stateKey, "project:")
 		if gitops.IsGitRepo(targetDir) {
-			excludeFile, patterns, exErr := applyGitExclude(targetDir, mergedInstr, mergedSkills)
+			excludeFile, patterns, exErr := applyGitExclude(targetDir, mergedInstr, reconciledSkills)
 			if exErr != nil {
 				return nil, exErr
 			}
@@ -583,6 +649,16 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	sort.Strings(res.RemovedDirs)
 	sort.Strings(res.SkippedDirs)
 	return res, nil
+}
+
+func matchingSkillRoot(cleanDir string, skillRoots []string) (string, bool) {
+	for _, root := range skillRoots {
+		cleanRoot := filepath.Clean(root)
+		if config.IsWithinDir(cleanRoot, cleanDir) && cleanDir != cleanRoot {
+			return cleanRoot, true
+		}
+	}
+	return "", false
 }
 
 func checkDestinationOwnership(dstDir string, force bool) (canReplace bool, skipReason string, err error) {

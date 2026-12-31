@@ -11,7 +11,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--no-prune] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all`; prunes stale `.relic-managed` skills by default |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
@@ -108,7 +108,7 @@ relic push             # Push local STYLE.md commits to origin
 ## Agent Sync & Cleanup
 
 ### `relic sync`
-Writes merged `AGENTS.md` + `STYLE.md` + active `skills/` (skipping `disable-model-invocation: true` skills) to coding agent directories.
+Writes merged `AGENTS.md` + `STYLE.md` + active `skills/` (skipping `disable-model-invocation: true` skills) to coding agent directories. By default, `relic sync` prunes stale `.relic-managed` skill folders (deleted, disabled, or out-of-profile) within the targeted agents' skill roots and reconciles `sync-state.json` and `.git/info/exclude` (pass `--no-prune` to keep previously synced skill folders). Unmanaged directories lacking `.relic-managed` and symlinks are never pruned.
 
 ```bash
 # Sync into current project (Claude Code, Cursor, Codex, Antigravity)
@@ -131,7 +131,10 @@ relic sync --project --exclude --profile planning
 relic sync --project --exclude --profile security
 relic sync --project --exclude --profile review
 
-# Preview exact sync writes, skips, and exclude entries without modifying disk
+# Keep previously synced skill folders instead of pruning stale .relic-managed skills
+relic sync --project --no-prune
+
+# Preview exact sync writes, stale skill prunes, skips, and exclude entries without modifying disk
 relic sync --project --exclude --dry-run
 
 # Explicitly overwrite existing unmanaged skill dirs with the same name

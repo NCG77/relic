@@ -1071,3 +1071,96 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_SyncPrunesStaleSkillsAndSupportsNoPrune(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --help exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "--no-prune") {
+		t.Fatalf("expected --no-prune in sync --help output, got:\n%s", stdout.String())
+	}
+
+	brainDir := filepath.Join(t.TempDir(), "prune-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "ui-kit", "SKILL.md"), "---\nname: ui-kit\ndescription: UI.\nprofiles: [ui]\n---\n\n# UI\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "sec-ops", "SKILL.md"), "---\nname: sec-ops\ndescription: Security.\nprofiles: [security]\n---\n\n# Security\n")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--profile", "ui"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial sync failed: %s", stderr.String())
+	}
+
+	// --no-prune keeps ui-kit when syncing security profile.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--profile", "security", "--no-prune"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --no-prune failed: %s", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Pruned") {
+		t.Fatalf("did not expect pruning output with --no-prune, got:\n%s", stdout.String())
+	}
+	uiSkillDir := filepath.Join(projectDir, ".claude", "skills", "ui-kit")
+	if _, err := os.Stat(filepath.Join(uiSkillDir, "SKILL.md")); err != nil {
+		t.Fatalf("expected ui-kit to remain after --no-prune: %v", err)
+	}
+
+	// --dry-run reports ui-kit as a prune candidate without deleting it.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--profile", "security", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --dry-run failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Would prune stale skill directorie(s):") || !strings.Contains(stdout.String(), uiSkillDir) {
+		t.Fatalf("expected dry-run prune output for %s, got:\n%s", uiSkillDir, stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(uiSkillDir, "SKILL.md")); err != nil {
+		t.Fatalf("dry-run must not delete ui-kit: %v", err)
+	}
+
+	// Default sync prunes ui-kit and prints it.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--profile", "security"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("default sync failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Pruned stale skill directorie(s):") || !strings.Contains(stdout.String(), uiSkillDir) {
+		t.Fatalf("expected prune output for %s, got:\n%s", uiSkillDir, stdout.String())
+	}
+	if _, err := os.Stat(uiSkillDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ui-kit to be deleted on default sync")
+	}
+
+	// Removing .relic-managed from sec-ops and switching back to ui emits a warning and preserves sec-ops.
+	secSkillDir := filepath.Join(projectDir, ".claude", "skills", "sec-ops")
+	if err := os.Remove(filepath.Join(secSkillDir, ".relic-managed")); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--profile", "ui"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync with unmarked stale skill failed: %s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning: skipped stale skill directorie(s) not managed by Relic:") || !strings.Contains(stderr.String(), secSkillDir) {
+		t.Fatalf("expected unmanaged stale skill warning on stderr, got:\n%s", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(secSkillDir, "SKILL.md")); err != nil {
+		t.Fatalf("unmarked stale skill must not be deleted: %v", err)
+	}
+}
