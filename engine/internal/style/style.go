@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/NCG77/relic/engine/internal/guardrail"
 )
 
 const (
@@ -24,6 +26,12 @@ const (
 type Rule struct {
 	Section string
 	Text    string
+}
+
+// WriteOptions controls safety checks performed before mutating STYLE.md.
+type WriteOptions struct {
+	// AllowSecrets bypasses the local secret/PII guardrail when true.
+	AllowSecrets bool
 }
 
 func sanitizeRule(rule string) (string, error) {
@@ -121,7 +129,12 @@ func writeStyleAtomic(stylePath, content string) error {
 // AppendRule adds a bullet rule under section in stylePath (creating STYLE.md if absent).
 // It returns added=false when an equivalent rule already exists in the file.
 func AppendRule(stylePath, section, rule string) (added bool, err error) {
-	count, _, err := AppendRules(stylePath, section, []string{rule})
+	return AppendRuleWithOptions(stylePath, section, rule, WriteOptions{})
+}
+
+// AppendRuleWithOptions behaves like AppendRule with explicit WriteOptions.
+func AppendRuleWithOptions(stylePath, section, rule string, opts WriteOptions) (added bool, err error) {
+	count, _, err := AppendRulesWithOptions(stylePath, section, []string{rule}, defaultHeader, opts)
 	return count > 0, err
 }
 
@@ -134,6 +147,11 @@ func AppendRules(stylePath, section string, rules []string) (added int, content 
 
 // AppendRulesWithHeader behaves like AppendRules but uses header when initializing a missing or empty file.
 func AppendRulesWithHeader(stylePath, section string, rules []string, header string) (added int, content string, err error) {
+	return AppendRulesWithOptions(stylePath, section, rules, header, WriteOptions{})
+}
+
+// AppendRulesWithOptions behaves like AppendRulesWithHeader with explicit WriteOptions.
+func AppendRulesWithOptions(stylePath, section string, rules []string, header string, opts WriteOptions) (added int, content string, err error) {
 	cleanSection, err := sanitizeSection(section)
 	if err != nil {
 		return 0, "", err
@@ -148,6 +166,15 @@ func AppendRulesWithHeader(stylePath, section string, rules []string, header str
 			return 0, "", err
 		}
 		cleanedRules[i] = c
+	}
+
+	if !opts.AllowSecrets {
+		toScan := make([]string, 0, len(cleanedRules)+1)
+		toScan = append(toScan, cleanSection)
+		toScan = append(toScan, cleanedRules...)
+		if err := guardrail.CheckTexts(toScan...); err != nil {
+			return 0, "", err
+		}
 	}
 
 	if header == "" {
@@ -218,6 +245,11 @@ func ForgetRule(stylePath, match string) (removedRule string, err error) {
 // ReplaceRule replaces a single matching bullet rule with newRule.
 // When section is empty, the rule is replaced in place; otherwise it moves to section.
 func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, err error) {
+	return ReplaceRuleWithOptions(stylePath, oldMatch, newRule, section, WriteOptions{})
+}
+
+// ReplaceRuleWithOptions behaves like ReplaceRule with explicit WriteOptions.
+func ReplaceRuleWithOptions(stylePath, oldMatch, newRule, section string, opts WriteOptions) (oldText string, err error) {
 	cleanNew, err := sanitizeRule(newRule)
 	if err != nil {
 		return "", err
@@ -227,6 +259,12 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 	if hasSection {
 		cleanSection, err = sanitizeSection(section)
 		if err != nil {
+			return "", err
+		}
+	}
+
+	if !opts.AllowSecrets {
+		if err := guardrail.CheckTexts(cleanSection, cleanNew); err != nil {
 			return "", err
 		}
 	}

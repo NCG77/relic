@@ -352,6 +352,39 @@ func TestAppendStyleRules_BatchBehaviorAndAtomicity(t *testing.T) {
 	})
 }
 
+func TestProjectGuardrail_BlocksSecretsAcrossAllWriters(t *testing.T) {
+	brainDir := t.TempDir()
+	slug := "guarded-app"
+	secretPayload := "SyDaBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
+	googleKey := "AIza" + secretPayload
+
+	if _, err := SaveStatus(brainDir, slug, memory.Entry{Goal: "Use " + googleKey}, ""); err == nil {
+		t.Fatal("expected SaveStatus to block Google API key")
+	} else if strings.Contains(err.Error(), secretPayload) {
+		t.Fatalf("SaveStatus error leaked secret: %v", err)
+	}
+	if _, err := AppendStatusNote(brainDir, slug, "next", "Use "+googleKey, "claude", ""); err == nil {
+		t.Fatal("expected AppendStatusNote to block Google API key")
+	}
+	if _, err := SavePlan(brainDir, slug, "Connect via postgres://admin:S3cr3tDbP@ss!@db.internal:5432/app", false); err == nil {
+		t.Fatal("expected SavePlan to block connection string password")
+	}
+	if _, _, err := AppendDecision(brainDir, slug, "Authorization: Bearer mF_9.B5f-4.1JqM8kL2pQ5rT8vW1xY", "claude"); err == nil {
+		t.Fatal("expected AppendDecision to block Bearer header")
+	}
+	if _, _, err := AppendStyleRule(brainDir, slug, "Auth", "Never paste -----BEGIN "+"RSA PRIVATE KEY-----"); err == nil {
+		t.Fatal("expected AppendStyleRule to block PEM private key header")
+	}
+
+	// Ensure AllowSecrets override works and subsequent clean appends succeed.
+	if _, err := SavePlanWithOptions(brainDir, slug, "Override: "+googleKey, false, WriteOptions{AllowSecrets: true}); err != nil {
+		t.Fatalf("expected SavePlanWithOptions AllowSecrets to succeed: %v", err)
+	}
+	if _, err := SavePlan(brainDir, slug, "## Next Milestone\n- Ship guardrail", true); err != nil {
+		t.Fatalf("expected clean append to plan with prior overridden secret to succeed: %v", err)
+	}
+}
+
 func BenchmarkAppendDecisions_50(b *testing.B) {
 	items := make([]string, 50)
 	for i := range items {

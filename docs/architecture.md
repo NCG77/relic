@@ -17,6 +17,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
     ├── internal/config   ──► ~/.relic/config.json, sync-state.json (0600), branch cache
     ├── internal/gitops   ──► Hardened git clone/pinned pull-with-diff/switch/commit/push/exclude
     ├── internal/skill    ──► Parse & ValidateBrainDir (symlink & 5 MiB size guards)
+    ├── internal/guardrail ──► Local secret & PII scanner (well-known tokens, Shannon entropy, redaction)
     ├── internal/style    ──► AppendRule, ForgetRule, ReplaceRule, CheckBudget (atomic writes)
     ├── internal/memory   ──► Local cross-agent handoff state (.relic/memory.md, 0600, git exclude)
     ├── internal/project  ──► Brain-backed shared project memory (projects/<slug>/, slug detect, export)
@@ -57,9 +58,16 @@ Wraps the local `git` CLI with:
 ### 4. Personal Coding Style Store (`engine/internal/style`)
 
 - Rejects control characters, newlines (`\r`/`\n`), and rules exceeding `MaxRuleLength` (`500` chars).
+- Scans incoming rules/sections through `internal/guardrail` before writing (overridable via `WriteOptions{AllowSecrets: true}` / `--allow-secrets`).
 - Writes atomically via temp file + rename and refuses symlinks.
 - Provides `AppendRule`, `ForgetRule`, `ReplaceRule`, `ListRules`, `CountRules`, and `CheckBudget` (`MaxRecommendedRules = 40`, `MaxRecommendedLines = 100`).
 - Ambiguous substring matches in `ForgetRule` and `ReplaceRule` return an error listing candidates rather than modifying unintended rules.
+
+### 4b. Local Secret & PII Guardrail (`engine/internal/guardrail`)
+
+- Zero-dependency local scanner invoked by default before writes in `internal/style`, `internal/memory`, `internal/project`, and MCP write handlers (`save_style_rule`, `replace_style_rule`, `save_project_memory`, `save_project_context`).
+- Detects well-known credential prefixes (GitHub, AWS, OpenAI, Anthropic, Slack, Google, Stripe), private key PEM headers, Bearer/Basic auth headers, connection strings with embedded passwords, JWTs, high-entropy secret key/value assignments (Shannon entropy + character-class thresholds), and high-confidence PII (Luhn-validated payment cards, context-labeled SSNs).
+- Blocks writes by default with safely redacted snippets (never echoing raw secrets) and allows explicit CLI override via `--allow-secrets`.
 
 ### 5. Multi-Agent Syncer (`engine/internal/syncer`)
 
@@ -114,6 +122,7 @@ Wraps the local `git` CLI with:
 - [CLI & Stdio MCP](../engine/cmd/relic/main.go)
 - [Brain Config](../engine/internal/config/config.go)
 - [Git Operations](../engine/internal/gitops/gitops.go)
+- [Secret & PII Guardrail](../engine/internal/guardrail/guardrail.go)
 - [Style Store](../engine/internal/style/style.go)
 - [Project Memory](../engine/internal/memory/memory.go)
 - [Shared Project Memory](../engine/internal/project/project.go)

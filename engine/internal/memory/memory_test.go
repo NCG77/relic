@@ -99,6 +99,37 @@ func TestValidationAndSymlinkRejection(t *testing.T) {
 	}
 }
 
+func TestMemoryGuardrail_BlocksSecretsAndAllowsOverride(t *testing.T) {
+	dir := t.TempDir()
+	secretPayload := "51AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+	secretKey := "sk_live_" + secretPayload
+
+	if _, err := Save(dir, Entry{Goal: "Debug billing with " + secretKey}); err == nil {
+		t.Fatal("expected Save to block Stripe live key by default")
+	} else if strings.Contains(err.Error(), secretPayload) {
+		t.Fatalf("Save error leaked secret payload: %v", err)
+	}
+	if _, exists, err := Read(dir); err != nil || exists {
+		t.Fatalf("expected no memory.md written when blocked: exists=%v err=%v", exists, err)
+	}
+
+	if _, err := SaveWithOptions(dir, Entry{Goal: "Debug billing with " + secretKey}, WriteOptions{AllowSecrets: true}); err != nil {
+		t.Fatalf("expected SaveWithOptions AllowSecrets to succeed: %v", err)
+	}
+
+	// Clean AppendNote succeeds even though existing memory.md has an overridden secret.
+	if _, err := AppendNote(dir, "next", "Verify webhook signature handling", "claude"); err != nil {
+		t.Fatalf("expected clean AppendNote to succeed: %v", err)
+	}
+
+	if _, err := AppendNote(dir, "blockers", "db_password=Tr0ub4dor&3xK9mQ2vZ8", "claude"); err == nil {
+		t.Fatal("expected AppendNote to block high-entropy password assignment")
+	}
+	if _, err := AppendNoteWithOptions(dir, "blockers", "db_password=Tr0ub4dor&3xK9mQ2vZ8", "claude", WriteOptions{AllowSecrets: true}); err != nil {
+		t.Fatalf("expected AppendNoteWithOptions AllowSecrets to succeed: %v", err)
+	}
+}
+
 func initGit(t *testing.T, dir string) {
 	t.Helper()
 	cmd := exec.Command("git", "-C", dir, "init")

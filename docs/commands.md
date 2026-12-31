@@ -15,8 +15,8 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
-| `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
-| `replace` | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place |
+| `learn` | `relic learn [--section <name>] [--allow-secrets] "<rule>"` | `-s` alias for `--section` (default: `General`); `--allow-secrets` overrides guardrail |
+| `replace` | `relic replace [--section <name>] [--allow-secrets] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place; `--allow-secrets` overrides guardrail |
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
@@ -186,13 +186,14 @@ relic handoff save \
   [--agent <name>] \
   [--dir <path>] \
   [--track] \
-  [--sync]
+  [--sync] \
+  [--allow-secrets]
 
 # Quick goal shorthand (positional text used as goal when --goal is omitted)
 relic handoff save "Finish OAuth callback refactor"
 
 # Append a single-line bullet to a section (-s defaults to "Next Steps")
-relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"
+relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] [--allow-secrets] "<text>"
 
 # Print absolute path to <project>/.relic/memory.md
 relic handoff path [--dir <path>]
@@ -218,11 +219,11 @@ relic project list [--dir <path>]
 relic project init [--project <name>] [--dir <path>] [--push]
 relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]
 relic project path [--project <name>] [--dir <path>]
-relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]
-relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"
-relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"
-relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]
-relic project style [list|add|replace|forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...
+relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push] [--allow-secrets]
+relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] [--allow-secrets] "<text>"
+relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] [--allow-secrets] "<text>"
+relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] [--allow-secrets] ["<text>"]
+relic project style [list|add|replace|forget] [--project <name>] [--dir <path>] [--section <name>] [--push] [--allow-secrets] ...
 relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]
 ```
 
@@ -233,7 +234,7 @@ relic project export [--project <name>] [--dir <path>] [--project-only] [--out <
 
 ## Coding Style Memory (`STYLE.md`)
 
-All commands write atomically and create a local `git commit` when inside a Git repository. `relic learn` prints soft budget warnings above **40 rules** or **100 lines**.
+All commands write atomically and create a local `git commit` when inside a Git repository. `relic learn` prints soft budget warnings above **40 rules** or **100 lines**. Writes are scanned locally for accidental secrets and sensitive PII by default (pass `--allow-secrets` on CLI write commands to override a false positive).
 
 ```bash
 # Append a rule (defaults to ## General)

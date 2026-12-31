@@ -222,8 +222,8 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
 | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
-| `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |
-| `relic replace [--section <name>] "<old-match>" "<new-rule>"` | Replace a matching rule in `STYLE.md` and commit locally (`-s` moves to section) |
+| `relic learn [--section <name>] [--allow-secrets] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |
+| `relic replace [--section <name>] [--allow-secrets] "<old-match>" "<new-rule>"` | Replace a matching rule in `STYLE.md` and commit locally (`-s` moves to section) |
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |
 | `relic pull [--dry-run]` / `relic push` / `relic status` | Preview/apply remote diffs, push local commits, or inspect pinned commit & budget |
 | `relic validate [dir]` | Validate `AGENTS.md`, optional `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/*/` |
@@ -240,6 +240,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 - **Symlink & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
 - **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and `scripts/` plus executable/script files are skipped unless `--allow-scripts` is passed.
 - **Pinned remotes & read-only MCP default**: Remote brains never silently auto-pull (`relic pull --dry-run` previews commit and diff stat before applying), and `relic mcp` registers only the 7 read-only tools unless `--allow-writes` is explicitly passed (12 tools with `--allow-writes`).
+- **Local secret & PII guardrail**: Before writing to `STYLE.md`, `.relic/memory.md`, or `projects/<slug>/*`, Relic scans incoming content locally (zero external dependencies) for well-known API keys/tokens (GitHub, AWS, OpenAI, Anthropic, Slack, Google, Stripe), private key PEM headers, Bearer/Basic auth headers, connection strings with embedded passwords, JWTs, high-entropy secret assignments, and high-confidence PII. Matching writes are blocked by default with a safely redacted snippet (never echoing the full secret); pass `--allow-secrets` on CLI write commands to override intentional false positives.
 
 ---
 

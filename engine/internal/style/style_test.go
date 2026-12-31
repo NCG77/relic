@@ -261,6 +261,39 @@ func TestAppendRules_BatchBehaviorAndParity(t *testing.T) {
 	})
 }
 
+func TestStyleGuardrail_BlocksSecretsAndAllowsOverride(t *testing.T) {
+	dir := t.TempDir()
+	stylePath := filepath.Join(dir, "STYLE.md")
+	secretPayload := "9xK2mP4qR7sT1vW3yZ5bC8dF0gH2jL4nM6pQ"
+	secretRule := "Use token " + "ghp_" + secretPayload + " in CI."
+
+	if _, err := AppendRule(stylePath, "General", secretRule); err == nil {
+		t.Fatal("expected AppendRule to block GitHub token by default")
+	} else if strings.Contains(err.Error(), secretPayload) {
+		t.Fatalf("error leaked secret payload: %v", err)
+	}
+	if _, err := os.Lstat(stylePath); !os.IsNotExist(err) {
+		t.Fatalf("expected STYLE.md not to be written when blocked, stat err=%v", err)
+	}
+
+	if added, err := AppendRuleWithOptions(stylePath, "General", secretRule, WriteOptions{AllowSecrets: true}); err != nil || !added {
+		t.Fatalf("expected AllowSecrets override to succeed: added=%v err=%v", added, err)
+	}
+
+	// Appending a clean rule to a file that already contains an overridden secret must still succeed.
+	if added, err := AppendRule(stylePath, "General", "Prefer early returns."); err != nil || !added {
+		t.Fatalf("expected clean AppendRule on file with prior secret to succeed: added=%v err=%v", added, err)
+	}
+
+	// ReplaceRule blocks secrets by default and permits override.
+	if _, err := ReplaceRule(stylePath, "Prefer early returns.", "Auth with "+"AKIA"+"IOSFODNN7EXAMPLE", ""); err == nil {
+		t.Fatal("expected ReplaceRule to block AWS access key ID")
+	}
+	if _, err := ReplaceRuleWithOptions(stylePath, "Prefer early returns.", "Auth with "+"AKIA"+"IOSFODNN7EXAMPLE", "", WriteOptions{AllowSecrets: true}); err != nil {
+		t.Fatalf("expected ReplaceRuleWithOptions AllowSecrets to succeed: %v", err)
+	}
+}
+
 func BenchmarkAppendRules_50(b *testing.B) {
 	rules := make([]string, 50)
 	for i := range rules {

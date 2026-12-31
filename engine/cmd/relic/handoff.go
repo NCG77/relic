@@ -39,8 +39,8 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 func printHandoffUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, `  relic handoff [show] [--dir <path>]`)
-	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync]`)
-	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"`)
+	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync] [--allow-secrets]`)
+	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] [--allow-secrets] "<text>"`)
 	fmt.Fprintln(w, `  relic handoff clear [--dir <path>]`)
 	fmt.Fprintln(w, `  relic handoff path [--dir <path>]`)
 }
@@ -125,7 +125,7 @@ func runHandoffPath(args []string, stdout, stderr io.Writer) int {
 func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var dirArg string
-	var track, doSync bool
+	var track, doSync, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -138,6 +138,8 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 			track = true
 		case arg == "--sync":
 			doSync = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")
 			if err != nil {
@@ -212,7 +214,9 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := memory.Save(dir, entry)
+	savedPath, err := memory.SaveWithOptions(dir, entry, memory.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -224,7 +228,7 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var agent, dirArg string
-	var track, doSync bool
+	var track, doSync, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -237,6 +241,8 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 			track = true
 		case arg == "--sync":
 			doSync = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -282,7 +288,9 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := memory.AppendNote(dir, section, text, agent)
+	savedPath, err := memory.AppendNoteWithOptions(dir, section, text, agent, memory.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

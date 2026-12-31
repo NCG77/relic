@@ -16,6 +16,7 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/guardrail"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
@@ -445,6 +446,20 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 		var changedFiles []string
 		var styleWarnings []string
+
+		// Pre-scan all incoming fields before mutating any file so a finding in a
+		// later field (e.g. plan or style_rules) never leaves partial writes on disk.
+		toScan := make([]string, 0, 4+len(in.StatusDecisions)+len(in.Completed)+len(in.NextSteps)+len(in.Blockers)+len(in.Decisions)+len(in.StyleRules))
+		toScan = append(toScan, in.Goal, in.Plan, in.StyleSection, in.Agent)
+		toScan = append(toScan, in.StatusDecisions...)
+		toScan = append(toScan, in.Completed...)
+		toScan = append(toScan, in.NextSteps...)
+		toScan = append(toScan, in.Blockers...)
+		toScan = append(toScan, in.Decisions...)
+		toScan = append(toScan, in.StyleRules...)
+		if scanErr := guardrail.CheckTexts(toScan...); scanErr != nil {
+			return nil, nil, scanErr
+		}
 
 		hasStatus := strings.TrimSpace(in.Goal) != "" ||
 			len(in.StatusDecisions) > 0 ||

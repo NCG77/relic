@@ -1071,3 +1071,219 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_GuardrailBlocksSecretsAndAllowsOverride(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "guard-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	secretPayload := "9xK2mP4qR7sT1vW3yZ5bC8dF0gH2jL4nM6pQ"
+	ghToken := "ghp_" + secretPayload
+
+	// 1. relic learn blocks by default without leaking the full secret, and succeeds with --allow-secrets.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Use token " + ghToken}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected relic learn to block secret, stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "GitHub access token") || !strings.Contains(stderr.String(), "--allow-secrets") {
+		t.Fatalf("unexpected learn guardrail stderr: %s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), secretPayload) {
+		t.Fatalf("learn stderr leaked secret payload: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "--allow-secrets", "Use token " + ghToken}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected relic learn --allow-secrets to succeed: code=%d err=%s", code, stderr.String())
+	}
+
+	// 2. relic replace blocks by default and succeeds with --allow-secrets.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Original clean style rule."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("clean learn failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replace", "Original clean style rule.", "New rule with " + "AKIA" + "IOSFODNN7EXAMPLE"}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected relic replace to block AWS key")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replace", "--allow-secrets", "Original clean style rule.", "New rule with " + "AKIA" + "IOSFODNN7EXAMPLE"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected relic replace --allow-secrets to succeed: %s", stderr.String())
+	}
+
+	// 3. relic handoff save & note block by default and succeed with --allow-secrets.
+	projDir := filepath.Join(t.TempDir(), "guarded-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "Use " + ghToken}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected handoff save to block secret")
+	}
+	if strings.Contains(stderr.String(), secretPayload) {
+		t.Fatalf("handoff save stderr leaked secret payload: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--allow-secrets", "--goal", "Use " + ghToken}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected handoff save --allow-secrets to succeed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "note", "--dir", projDir, "api_key=aB3dE5fG7hI9jK1lM3nO5pQ7"}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected handoff note to block high-entropy api_key")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "note", "--dir", projDir, "--allow-secrets", "api_key=aB3dE5fG7hI9jK1lM3nO5pQ7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("expected handoff note --allow-secrets to succeed: %s", stderr.String())
+	}
+
+	// 4. relic project status, note, decide, plan, style block by default and succeed with --allow-secrets.
+	for _, tc := range []struct {
+		name         string
+		blockedArgs  []string
+		overrideArgs []string
+	}{
+		{
+			name:         "project status",
+			blockedArgs:  []string{"project", "status", "--dir", projDir, "--goal", "Token " + ghToken},
+			overrideArgs: []string{"project", "status", "--dir", projDir, "--allow-secrets", "--goal", "Token " + ghToken},
+		},
+		{
+			name:         "project note",
+			blockedArgs:  []string{"project", "note", "--dir", projDir, "Token " + ghToken},
+			overrideArgs: []string{"project", "note", "--dir", projDir, "--allow-secrets", "Token " + ghToken},
+		},
+		{
+			name:         "project decide",
+			blockedArgs:  []string{"project", "decide", "--dir", projDir, "Use " + ghToken},
+			overrideArgs: []string{"project", "decide", "--dir", projDir, "--allow-secrets", "Use " + ghToken},
+		},
+		{
+			name:         "project plan",
+			blockedArgs:  []string{"project", "plan", "--dir", projDir, "Connect postgres://admin:S3cr3tDbP@ss!@db.internal:5432/app"},
+			overrideArgs: []string{"project", "plan", "--dir", projDir, "--allow-secrets", "Connect postgres://admin:S3cr3tDbP@ss!@db.internal:5432/app"},
+		},
+		{
+			name:         "project style add",
+			blockedArgs:  []string{"project", "style", "add", "--dir", projDir, "Never commit " + ghToken},
+			overrideArgs: []string{"project", "style", "add", "--dir", projDir, "--allow-secrets", "Never commit " + ghToken},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(tc.blockedArgs, &stdout, &stderr); code == 0 {
+				t.Fatalf("expected %s to block secret", tc.name)
+			}
+			if strings.Contains(stderr.String(), secretPayload) {
+				t.Fatalf("%s stderr leaked secret payload: %s", tc.name, stderr.String())
+			}
+			stdout.Reset()
+			stderr.Reset()
+			if code := run(tc.overrideArgs, &stdout, &stderr); code != 0 {
+				t.Fatalf("expected %s --allow-secrets to succeed: code=%d err=%s", tc.name, code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestMCP_GuardrailBlocksSecretWritesAtomically(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "mcp-guard-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	secretPayload := "XyZ9876543210aBcDeFgHiJkLmNoPqRsTuVw"
+	openaiKey := "sk-proj-" + secretPayload
+
+	// save_style_rule must block secrets.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_style_rule",
+		Arguments: map[string]any{
+			"rule": "Use " + openaiKey,
+		},
+	})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected save_style_rule to reject secret, got res=%+v", res)
+	}
+	if err != nil && strings.Contains(err.Error(), secretPayload) {
+		t.Fatalf("save_style_rule error leaked secret: %v", err)
+	}
+	if res != nil && strings.Contains(firstMCPText(res), secretPayload) {
+		t.Fatalf("save_style_rule response leaked secret: %s", firstMCPText(res))
+	}
+
+	// save_project_memory must block secrets.
+	projDir := t.TempDir()
+	memRes, memErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_memory",
+		Arguments: map[string]any{
+			"project_dir": projDir,
+			"goal":        "Use " + openaiKey,
+		},
+	})
+	if memErr == nil && (memRes == nil || !memRes.IsError) {
+		t.Fatalf("expected save_project_memory to reject secret, got res=%+v", memRes)
+	}
+	if _, statErr := os.Lstat(filepath.Join(projDir, ".relic", "memory.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .relic/memory.md not to be created on blocked MCP write")
+	}
+
+	// save_project_context must pre-scan all fields atomically: clean goal + secret plan must not write STATUS.md.
+	ctxRes, ctxErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":     "atomic-guard",
+			"project_dir": projDir,
+			"goal":        "Clean goal that should not be partially written",
+			"plan":        "Use " + openaiKey + " in production",
+		},
+	})
+	if ctxErr == nil && (ctxRes == nil || !ctxRes.IsError) {
+		t.Fatalf("expected save_project_context to reject secret in plan, got res=%+v", ctxRes)
+	}
+	if _, statErr := os.Lstat(filepath.Join(brainDir, "projects", "atomic-guard", "STATUS.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected STATUS.md not to be partially written when plan contains a secret")
+	}
+
+	cancel()
+	<-serverErr
+}

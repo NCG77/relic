@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/guardrail"
 )
 
 const (
@@ -53,6 +54,12 @@ type Entry struct {
 	UpdatedAt time.Time
 }
 
+// WriteOptions controls safety checks performed before mutating .relic/memory.md.
+type WriteOptions struct {
+	// AllowSecrets bypasses the local secret/PII guardrail when true.
+	AllowSecrets bool
+}
+
 // Path returns <projectDir>/.relic/memory.md.
 func Path(projectDir string) string {
 	return filepath.Join(filepath.Clean(projectDir), DirName, FileName)
@@ -87,6 +94,11 @@ func Read(projectDir string) (string, bool, error) {
 
 // Save atomically writes a structured handoff snapshot to <projectDir>/.relic/memory.md.
 func Save(projectDir string, entry Entry) (string, error) {
+	return SaveWithOptions(projectDir, entry, WriteOptions{})
+}
+
+// SaveWithOptions behaves like Save with explicit WriteOptions.
+func SaveWithOptions(projectDir string, entry Entry, opts WriteOptions) (string, error) {
 	if err := checkNoSymlinks(projectDir); err != nil {
 		return "", err
 	}
@@ -102,6 +114,11 @@ func Save(projectDir string, entry Entry) (string, error) {
 		}
 	}
 	content := Render(entry)
+	if !opts.AllowSecrets {
+		if err := guardrail.Check(content); err != nil {
+			return "", err
+		}
+	}
 	if len(content) > MaxBytes {
 		return "", fmt.Errorf("project memory exceeds maximum size of %d bytes", MaxBytes)
 	}
@@ -111,11 +128,21 @@ func Save(projectDir string, entry Entry) (string, error) {
 // AppendNote adds a single-line bullet under section in .relic/memory.md,
 // creating the file if it does not yet exist.
 func AppendNote(projectDir, section, text, agent string) (string, error) {
+	return AppendNoteWithOptions(projectDir, section, text, agent, WriteOptions{})
+}
+
+// AppendNoteWithOptions behaves like AppendNote with explicit WriteOptions.
+func AppendNoteWithOptions(projectDir, section, text, agent string, opts WriteOptions) (string, error) {
 	cleaned, err := sanitizeLine(text)
 	if err != nil {
 		return "", err
 	}
 	canonicalSection := normalizeSection(section)
+	if !opts.AllowSecrets {
+		if err := guardrail.CheckTexts(canonicalSection, cleaned, agent); err != nil {
+			return "", err
+		}
+	}
 
 	existing, exists, err := Read(projectDir)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/guardrail"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/style"
 )
@@ -52,6 +53,12 @@ type Context struct {
 	Plan      string
 	Decisions string
 	Style     string
+}
+
+// WriteOptions controls safety checks performed before mutating projects/<slug>/*.
+type WriteOptions struct {
+	// AllowSecrets bypasses the local secret/PII guardrail when true.
+	AllowSecrets bool
 }
 
 // HasContent reports whether at least one project file contains non-whitespace text.
@@ -335,6 +342,11 @@ func Init(brainDir, slug string) ([]string, error) {
 
 // SaveStatus writes a structured live handoff snapshot to <brainDir>/projects/<slug>/STATUS.md.
 func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (string, error) {
+	return SaveStatusWithOptions(brainDir, slug, entry, projectDir, WriteOptions{})
+}
+
+// SaveStatusWithOptions behaves like SaveStatus with explicit WriteOptions.
+func SaveStatusWithOptions(brainDir, slug string, entry memory.Entry, projectDir string, opts WriteOptions) (string, error) {
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", err
 	}
@@ -373,6 +385,11 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 
 	rendered := memory.Render(entry)
 	rendered = strings.Replace(rendered, "# Project Memory & Handoff", "# Project Status: "+slug, 1)
+	if !opts.AllowSecrets {
+		if err := guardrail.Check(rendered); err != nil {
+			return "", err
+		}
+	}
 	if len(rendered) > MaxBytes {
 		return "", fmt.Errorf("project status exceeds maximum size of %d bytes", MaxBytes)
 	}
@@ -384,6 +401,11 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 
 // AppendStatusNote appends a single-line bullet under section in STATUS.md.
 func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (string, error) {
+	return AppendStatusNoteWithOptions(brainDir, slug, section, text, agent, projectDir, WriteOptions{})
+}
+
+// AppendStatusNoteWithOptions behaves like AppendStatusNote with explicit WriteOptions.
+func AppendStatusNoteWithOptions(brainDir, slug, section, text, agent, projectDir string, opts WriteOptions) (string, error) {
 	cleaned, err := sanitizeBullet(text)
 	if err != nil {
 		return "", err
@@ -396,6 +418,11 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 		return "", err
 	}
 	canonical := normalizeStatusSection(section)
+	if !opts.AllowSecrets {
+		if err := guardrail.CheckTexts(canonical, cleaned, agent); err != nil {
+			return "", err
+		}
+	}
 
 	existing, err := readOptionalFile(target)
 	if err != nil {
@@ -440,12 +467,22 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 
 // SavePlan writes or appends Markdown content to <brainDir>/projects/<slug>/PLAN.md.
 func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
+	return SavePlanWithOptions(brainDir, slug, content, appendMode, WriteOptions{})
+}
+
+// SavePlanWithOptions behaves like SavePlan with explicit WriteOptions.
+func SavePlanWithOptions(brainDir, slug, content string, appendMode bool, opts WriteOptions) (string, error) {
 	if strings.ContainsRune(content, '\x00') {
 		return "", errors.New("plan content must not contain NUL bytes")
 	}
 	cleaned := normalizeLineEndings(content)
 	if strings.TrimSpace(cleaned) == "" {
 		return "", errors.New("plan content must not be empty")
+	}
+	if !opts.AllowSecrets {
+		if err := guardrail.Check(cleaned); err != nil {
+			return "", err
+		}
 	}
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", err
@@ -487,7 +524,12 @@ func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 // AppendDecision adds a dated single-line bullet to <brainDir>/projects/<slug>/DECISIONS.md,
 // skipping case-insensitive duplicate decision text (ignoring date/agent suffix).
 func AppendDecision(brainDir, slug, text, agent string) (path string, added bool, err error) {
-	p, count, err := AppendDecisions(brainDir, slug, []string{text}, agent)
+	return AppendDecisionWithOptions(brainDir, slug, text, agent, WriteOptions{})
+}
+
+// AppendDecisionWithOptions behaves like AppendDecision with explicit WriteOptions.
+func AppendDecisionWithOptions(brainDir, slug, text, agent string, opts WriteOptions) (path string, added bool, err error) {
+	p, count, err := AppendDecisionsWithOptions(brainDir, slug, []string{text}, agent, opts)
 	return p, count > 0, err
 }
 
@@ -495,6 +537,11 @@ func AppendDecision(brainDir, slug, text, agent string) (path string, added bool
 // in a single read/deduplicate/write pass, skipping case-insensitive duplicates against existing
 // entries and earlier items in texts.
 func AppendDecisions(brainDir, slug string, texts []string, agent string) (path string, added int, err error) {
+	return AppendDecisionsWithOptions(brainDir, slug, texts, agent, WriteOptions{})
+}
+
+// AppendDecisionsWithOptions behaves like AppendDecisions with explicit WriteOptions.
+func AppendDecisionsWithOptions(brainDir, slug string, texts []string, agent string, opts WriteOptions) (path string, added int, err error) {
 	if len(texts) == 0 {
 		return "", 0, nil
 	}
@@ -505,6 +552,14 @@ func AppendDecisions(brainDir, slug string, texts []string, agent string) (path 
 			return "", 0, err
 		}
 		cleaned[i] = c
+	}
+	if !opts.AllowSecrets {
+		toScan := make([]string, 0, len(cleaned)+1)
+		toScan = append(toScan, cleaned...)
+		toScan = append(toScan, agent)
+		if err := guardrail.CheckTexts(toScan...); err != nil {
+			return "", 0, err
+		}
 	}
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", 0, err
@@ -573,13 +628,23 @@ func StylePath(brainDir, slug string) (string, error) {
 // AppendStyleRule adds a single-line rule to the project's STYLE.md via internal/style,
 // initializing the file with a project-scoped header if it does not yet exist.
 func AppendStyleRule(brainDir, slug, section, rule string) (path string, added bool, err error) {
-	p, count, _, err := AppendStyleRules(brainDir, slug, section, []string{rule})
+	return AppendStyleRuleWithOptions(brainDir, slug, section, rule, WriteOptions{})
+}
+
+// AppendStyleRuleWithOptions behaves like AppendStyleRule with explicit WriteOptions.
+func AppendStyleRuleWithOptions(brainDir, slug, section, rule string, opts WriteOptions) (path string, added bool, err error) {
+	p, count, _, err := AppendStyleRulesWithOptions(brainDir, slug, section, []string{rule}, opts)
 	return p, count > 0, err
 }
 
 // AppendStyleRules adds one or more single-line rules to the project's STYLE.md in a single
 // symlink-checked read/deduplicate/write pass, returning the final STYLE.md content.
 func AppendStyleRules(brainDir, slug, section string, rules []string) (path string, added int, content string, err error) {
+	return AppendStyleRulesWithOptions(brainDir, slug, section, rules, WriteOptions{})
+}
+
+// AppendStyleRulesWithOptions behaves like AppendStyleRules with explicit WriteOptions.
+func AppendStyleRulesWithOptions(brainDir, slug, section string, rules []string, opts WriteOptions) (path string, added int, content string, err error) {
 	if len(rules) == 0 {
 		return "", 0, "", nil
 	}
@@ -588,7 +653,9 @@ func AppendStyleRules(brainDir, slug, section string, rules []string) (path stri
 		return "", 0, "", err
 	}
 	header := fmt.Sprintf("# Project Code Style: %s\n", slug)
-	added, content, err = style.AppendRulesWithHeader(p, section, rules, header)
+	added, content, err = style.AppendRulesWithOptions(p, section, rules, header, style.WriteOptions{
+		AllowSecrets: opts.AllowSecrets,
+	})
 	if err != nil {
 		return "", 0, "", err
 	}

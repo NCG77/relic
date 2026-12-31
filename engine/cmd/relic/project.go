@@ -59,11 +59,11 @@ func printProjectUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
 	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
 	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
-	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
-	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]`)
-	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...`)
+	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push] [--allow-secrets]`)
+	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] [--allow-secrets] "<text>"`)
+	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] [--allow-secrets] "<text>"`)
+	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] [--allow-secrets] ["<text>"]`)
+	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] [--allow-secrets] ...`)
 	fmt.Fprintln(w, "  relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]")
 }
 
@@ -299,7 +299,7 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var projectArg, dirArg string
-	var push bool
+	var push, allowSecrets bool
 	hasWrite := false
 
 	for i := 0; i < len(args); i++ {
@@ -310,6 +310,8 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -405,7 +407,9 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SaveStatus(brain.Dir, slug, entry, dir)
+	savedPath, err := project.SaveStatusWithOptions(brain.Dir, slug, entry, dir, project.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -417,7 +421,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 func runProjectNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var projectArg, dirArg, agent string
-	var push bool
+	var push, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -428,6 +432,8 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -481,7 +487,9 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := project.AppendStatusNote(brain.Dir, slug, section, text, agent, dir)
+	savedPath, err := project.AppendStatusNoteWithOptions(brain.Dir, slug, section, text, agent, dir, project.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -492,7 +500,7 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 
 func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, agent string
-	var push bool
+	var push, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -503,6 +511,8 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -547,7 +557,9 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, added, err := project.AppendDecision(brain.Dir, slug, text, agent)
+	savedPath, added, err := project.AppendDecisionWithOptions(brain.Dir, slug, text, agent, project.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -562,7 +574,7 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 
 func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, fileArg string
-	var appendMode, push bool
+	var appendMode, push, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -575,6 +587,8 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 			appendMode = true
 		case arg == "--push":
 			push = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -639,7 +653,9 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SavePlan(brain.Dir, slug, content, appendMode)
+	savedPath, err := project.SavePlanWithOptions(brain.Dir, slug, content, appendMode, project.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -664,7 +680,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 
 	var projectArg, dirArg string
 	section := "General"
-	var push bool
+	var push, allowSecrets bool
 	var positional []string
 
 	for i := 0; i < len(rest); i++ {
@@ -675,6 +691,8 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(rest, i, "--project")
 			if err != nil {
@@ -739,7 +757,9 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, `Usage: relic project style add [--project <name>] [--section <name>] "<rule>"`)
 			return 2
 		}
-		_, added, addErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
+		_, added, addErr := project.AppendStyleRuleWithOptions(brain.Dir, slug, section, rule, project.WriteOptions{
+			AllowSecrets: allowSecrets,
+		})
 		if addErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", addErr)
 			return 1
@@ -762,7 +782,9 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		if !hasSectionFlag(rest) {
 			sectionArg = ""
 		}
-		oldText, repErr := style.ReplaceRule(stylePath, positional[0], positional[1], sectionArg)
+		oldText, repErr := style.ReplaceRuleWithOptions(stylePath, positional[0], positional[1], sectionArg, style.WriteOptions{
+			AllowSecrets: allowSecrets,
+		})
 		if repErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", repErr)
 			return 1

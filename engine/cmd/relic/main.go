@@ -473,14 +473,17 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
 	section := "General"
+	allowSecrets := false
 	var ruleParts []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] "<rule>"`)
+			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] [--allow-secrets] "<rule>"`)
 			return 0
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -500,7 +503,7 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 
 	rule := strings.TrimSpace(strings.Join(ruleParts, " "))
 	if rule == "" {
-		fmt.Fprintln(stderr, `Usage: relic learn [--section <name>] "<rule>"`)
+		fmt.Fprintln(stderr, `Usage: relic learn [--section <name>] [--allow-secrets] "<rule>"`)
 		return 2
 	}
 
@@ -510,7 +513,9 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	added, err := style.AppendRule(brain.StylePath, section, rule)
+	added, err := style.AppendRuleWithOptions(brain.StylePath, section, rule, style.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -556,14 +561,17 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 
 func runReplace(args []string, stdout, stderr io.Writer) int {
 	var section string
+	allowSecrets := false
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] [--allow-secrets] "<old-match>" "<new-rule>"`)
 			return 0
+		case arg == "--allow-secrets":
+			allowSecrets = true
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
 			val, nextIdx, err := readFlagValue(args, i, name)
@@ -582,7 +590,7 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(positional) != 2 {
-		fmt.Fprintln(stderr, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+		fmt.Fprintln(stderr, `Usage: relic replace [--section <name>] [--allow-secrets] "<old-match>" "<new-rule>"`)
 		return 2
 	}
 
@@ -592,7 +600,9 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	oldText, err := style.ReplaceRule(brain.StylePath, positional[0], positional[1], section)
+	oldText, err := style.ReplaceRuleWithOptions(brain.StylePath, positional[0], positional[1], section, style.WriteOptions{
+		AllowSecrets: allowSecrets,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -975,9 +985,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
-	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
+	fmt.Fprintln(w, `  relic learn [--section <name>] [--allow-secrets] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
-	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+	fmt.Fprintln(w, `  relic replace [--section <name>] [--allow-secrets] "<old-match>" "<new-rule>"`)
 	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
 	fmt.Fprintln(w, "  relic validate [dir]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
