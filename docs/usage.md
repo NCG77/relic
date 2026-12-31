@@ -408,7 +408,7 @@ git push origin v0.1.1
 
 ## Security Built-In
 
-- Accepts only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
+- Accepts `https://`, `ssh://`, SCP-style `<user>@<host>:<path>`, `owner/repo[@branch]` slugs, and local paths (`http://`, `file://`, `ftp://`, `git://`, `ext::`, `fd::`, and `git::` are rejected, and hostnames/path segments are strictly validated).
 - Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `submodule.recurse=false`, `--no-recurse-submodules` on `clone`/`fetch`, strict branch/subpath checks, and disabled `ext`/`fd` protocols in `runGit`.
 - Symlinks are rejected across brain validation, skill syncing, blueprint copying, project memory, and `load_skill`, with a `5 MiB` file-size cap on brain and project Markdown files.
 - `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force` is passed) and skips `scripts/` plus executable/script files (unless `--allow-scripts` is passed).

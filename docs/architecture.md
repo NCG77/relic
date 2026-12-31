@@ -37,13 +37,12 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
 
 - Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (including SHA-256 `FileHashes` for generated `.cursor/rules/relic.mdc`; defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
 - `ParseSource(raw, branchOverride)` accepts:
-  - `https://github.com/<owner>/<repo>[.git]`
-  - `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]` (`<branch>` is parsed as a single path segment; use `owner/repo@<branch>` or `--branch <branch>` for slash-containing branch names)
-  - `git@github.com:<owner>/<repo>[.git]` (normalized to `https://github.com/<owner>/<repo>.git` for cloning)
-  - `<owner>/<repo>[@<branch>]` slugs (when no matching relative local directory exists)
+  - `https://<host>[:<port>]/<path>[.git]` on any valid host, including GitHub `/tree/<branch>[/<subpath>]`, GitLab subgroups and `/-/tree/<branch>[/<subpath>]`, Bitbucket, Azure Repos `_git`, and self-hosted Git servers (`<branch>` is parsed as a single path segment; use `owner/repo@<branch>` or `--branch <branch>` for slash-containing branch names)
+  - `ssh://[<user>@]<host>[:<port>]/<path>[.git]` and SCP-style `<user>@<host>:<path>[.git]` (preserving the SSH clone URL so user SSH configuration is honored)
+  - `<owner>/<repo>[@<branch>]` GitHub slugs (when no matching relative local directory exists)
   - Local directory paths (resolved via `filepath.Abs`)
-- Rejects `http://`, non-`github.com` hosts, `ext::`/`fd::`/`git::` transports, leading `-`, `..` traversal, and invalid Git ref characters.
-- Remote repositories cache under `$RELIC_HOME/brains/<owner>/<repo>[@<sanitized-branch-key>]` (hashing non-alphanumeric branches like `feat/go` to prevent collisions or nested directories). Clones stay pinned at their current commit until updated explicitly via `relic pull` or `--refresh`.
+- Rejects `http://`, `file://`, `ftp://`, `git://`, `ext::`/`fd::`/`git::` transports, invalid hostnames/ports, leading `-`, `..` traversal, backslashes, and invalid Git ref characters.
+- Remote repositories cache under `$RELIC_HOME/brains/<owner>/<repo>[@<sanitized-branch-key>]` for `github.com` and under `$RELIC_HOME/brains/<sanitized-host>/<path>[@<sanitized-branch-key>]` for non-GitHub hosts (hashing non-alphanumeric branches like `feat/go` and ports/colons in hostnames to prevent collisions or invalid Windows paths). Clones stay pinned at their current commit until updated explicitly via `relic pull` or `--refresh`.
 - `ResolveBrainSubdir(repoRoot, explicitSubpath)` supports explicit subpaths (verified against symlink escapes via `filepath.EvalSymlinks` + `IsWithinDir`) and auto-detects `starter-brain/AGENTS.md` when root `AGENTS.md` is absent.
 
 ### 3. Hardened Git Operations (`engine/internal/gitops`)

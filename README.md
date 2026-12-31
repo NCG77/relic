@@ -235,7 +235,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 
 ## Security Notes
 
-- **Transport & URL restrictions**: Remote sources accept only `https://github.com/...` and `git@github.com:...` (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
+- **Transport & URL restrictions**: Remote sources accept `https://`, `ssh://`, SCP-style `<user>@<host>:<path>`, and GitHub `owner/repo[@branch]` slugs (`http://`, `file://`, `ftp://`, `git://`, `ext::`, `fd::`, and `git::` are rejected, and hostnames/path segments are strictly validated).
 - **Git hardening**: Every `git` call runs with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`; `clone` and `fetch` also pass `--no-recurse-submodules`, branch/subpath names are validated, and `clone`, `add`, and `diff --cached` pass `--` option terminators.
 - **Symlink & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
 - **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and `scripts/` plus executable/script files are skipped unless `--allow-scripts` is passed.

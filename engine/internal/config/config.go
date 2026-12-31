@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
-// BrainEntry describes a registered local or cloned GitHub brain repository.
+// BrainEntry describes a registered local or cloned remote brain repository.
 type BrainEntry struct {
 	Name         string    `json:"name"`
 	Source       string    `json:"source"`
@@ -54,7 +57,7 @@ type SyncState struct {
 	Targets map[string]SyncRecord `json:"targets"`
 }
 
-// ParsedSource describes a resolved GitHub URL/slug or local filesystem brain path.
+// ParsedSource describes a resolved remote Git URL, GitHub slug, or local filesystem brain path.
 type ParsedSource struct {
 	Name      string
 	Source    string
@@ -68,6 +71,9 @@ type ParsedSource struct {
 var (
 	githubPartPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	githubSlugPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(@.+)?$`)
+	repoPartPattern   = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
+	hostLabelPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	sshUserPattern    = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	safeCacheChars    = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 )
 
@@ -276,15 +282,15 @@ func ValidateSubpath(subpath string) error {
 	return nil
 }
 
-// ParseSource resolves a GitHub URL (with optional /tree/<branch>[/<subpath>]),
-// `owner/repo[@<branch>]` slug, or local directory path.
+// ParseSource resolves a remote Git URL (`https://`, `ssh://`, or SCP-style `<user>@<host>:<path>`),
+// a GitHub `owner/repo[@<branch>]` slug, or a local directory path.
 func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 	if strings.ContainsRune(raw, '\x00') || strings.ContainsAny(raw, "\r\n") {
 		return nil, fmt.Errorf("invalid source %q", raw)
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, errors.New("source path or GitHub URL must not be empty")
+		return nil, errors.New("source path or Git URL must not be empty")
 	}
 
 	branchOverride = strings.TrimSpace(branchOverride)
@@ -292,34 +298,36 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 		return nil, err
 	}
 
-	if strings.HasPrefix(trimmed, "git@github.com:") {
-		repoPath := strings.TrimPrefix(trimmed, "git@github.com:")
-		return parseGitHubRepoPath(trimmed, repoPath, branchOverride, "")
-	}
-
-	if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") {
-		u, err := url.Parse(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid URL %q: %w", trimmed, err)
-		}
-		if !strings.EqualFold(u.Host, "github.com") {
-			return nil, fmt.Errorf("unsupported git host %q (expected github.com)", u.Host)
-		}
-		if u.Scheme == "http" {
-			return nil, errors.New("insecure http:// GitHub URLs are not allowed; use https://")
-		}
-		return parseGitHubURLPath(trimmed, strings.TrimPrefix(u.Path, "/"), branchOverride)
-	}
-
-	if strings.Contains(trimmed, "://") {
-		return nil, fmt.Errorf("unsupported URL scheme in %q (only https://github.com or git@github.com: are allowed)", trimmed)
-	}
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "ext::") || strings.HasPrefix(lower, "fd::") || strings.HasPrefix(lower, "git::") {
 		return nil, fmt.Errorf("unsupported git transport %q", raw)
 	}
 	if strings.HasPrefix(trimmed, "-") {
 		return nil, fmt.Errorf("invalid source %q (prefix local paths starting with '-' using './')", raw)
+	}
+
+	if strings.Contains(trimmed, "://") {
+		if strings.ContainsRune(trimmed, '\\') {
+			return nil, fmt.Errorf("invalid URL %q: backslashes are not allowed", trimmed)
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid URL %q: %w", trimmed, err)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			return nil, errors.New("insecure http:// Git URLs are not allowed; use https:// or ssh://")
+		case "https":
+			return parseHTTPSURL(trimmed, u, branchOverride)
+		case "ssh":
+			return parseSSHURL(trimmed, u, branchOverride)
+		default:
+			return nil, fmt.Errorf("unsupported URL scheme in %q (only https://, ssh://, or SCP-style SSH are allowed)", trimmed)
+		}
+	}
+
+	if user, host, repoPath, ok := splitSCPSSH(trimmed); ok {
+		return parseSCPSSH(trimmed, user, host, repoPath, branchOverride)
 	}
 
 	// Treat `owner/repo[@branch]` as a GitHub slug unless that relative path already exists locally.
@@ -335,7 +343,7 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 			if branchOverride != "" {
 				effectiveBranch = branchOverride
 			}
-			return parseGitHubRepoPath(trimmed, slugOnly, effectiveBranch, "")
+			return parseGitHubSlug(trimmed, slugOnly, effectiveBranch)
 		}
 	}
 
@@ -360,46 +368,318 @@ func localBrainName(absPath, branch string) string {
 	return base
 }
 
-func parseGitHubURLPath(original, urlPath, branchOverride string) (*ParsedSource, error) {
-	cleaned := strings.Trim(urlPath, "/")
-	parts := strings.Split(cleaned, "/")
-	if len(parts) < 2 {
-		return nil, fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", original)
+func splitSCPSSH(raw string) (user, host, repoPath string, ok bool) {
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../") || strings.HasPrefix(raw, "~") {
+		return "", "", "", false
+	}
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", "", "", false
+	}
+	prefix := raw[:colon]
+	if strings.ContainsAny(prefix, `/\`) {
+		return "", "", "", false
+	}
+	at := strings.IndexByte(prefix, '@')
+	if at <= 0 {
+		return "", "", "", false
+	}
+	return prefix[:at], prefix[at+1:], raw[colon+1:], true
+}
+
+func validateSSHUser(user string) error {
+	if user == "" || strings.HasPrefix(user, "-") || !sshUserPattern.MatchString(user) {
+		return fmt.Errorf("invalid SSH username %q", user)
+	}
+	return nil
+}
+
+func validateHost(rawHost string, allowPort bool) (string, error) {
+	if rawHost == "" {
+		return "", errors.New("host must not be empty")
+	}
+	for _, r := range rawHost {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || strings.ContainsRune(`/\@?#%`, r) {
+			return "", fmt.Errorf("invalid host %q", rawHost)
+		}
 	}
 
-	owner := parts[0]
-	repo := strings.TrimSuffix(parts[1], ".git")
-	var branch, subpath string
+	hostname := rawHost
+	port := ""
+	isIPv6 := false
 
-	if len(parts) >= 4 && parts[2] == "tree" {
-		branch = parts[3]
-		if len(parts) > 4 {
-			subpath = strings.Join(parts[4:], "/")
+	if strings.HasPrefix(rawHost, "[") {
+		if !allowPort {
+			return "", fmt.Errorf("invalid host %q", rawHost)
 		}
-	} else if len(parts) > 2 {
-		return nil, fmt.Errorf("unsupported GitHub URL path %q (expected /owner/repo or /owner/repo/tree/<branch>[/<subpath>])", original)
+		end := strings.IndexByte(rawHost, ']')
+		if end <= 1 {
+			return "", fmt.Errorf("invalid host %q", rawHost)
+		}
+		hostname = rawHost[1:end]
+		rest := rawHost[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", fmt.Errorf("invalid host %q", rawHost)
+			}
+			port = rest[1:]
+			if port == "" {
+				return "", fmt.Errorf("invalid port in host %q", rawHost)
+			}
+		}
+		isIPv6 = true
+	} else if colon := strings.IndexByte(rawHost, ':'); colon >= 0 {
+		if !allowPort || strings.ContainsRune(rawHost[colon+1:], ':') {
+			return "", fmt.Errorf("invalid host %q", rawHost)
+		}
+		hostname = rawHost[:colon]
+		port = rawHost[colon+1:]
+		if hostname == "" || port == "" {
+			return "", fmt.Errorf("invalid host %q", rawHost)
+		}
+	}
+
+	if port != "" {
+		for _, r := range port {
+			if r < '0' || r > '9' {
+				return "", fmt.Errorf("invalid port %q in host %q", port, rawHost)
+			}
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("invalid port %q in host %q", port, rawHost)
+		}
+	}
+
+	if isIPv6 {
+		if ip := net.ParseIP(hostname); ip == nil || !strings.Contains(hostname, ":") {
+			return "", fmt.Errorf("invalid IPv6 host %q", rawHost)
+		}
+		lower := "[" + strings.ToLower(hostname) + "]"
+		if port != "" {
+			return lower + ":" + port, nil
+		}
+		return lower, nil
+	}
+
+	if hostname == "" || strings.HasPrefix(hostname, "-") || strings.HasPrefix(hostname, ".") || strings.HasSuffix(hostname, ".") || strings.Contains(hostname, "..") {
+		return "", fmt.Errorf("invalid host %q", rawHost)
+	}
+	for _, label := range strings.Split(hostname, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") || !hostLabelPattern.MatchString(label) {
+			return "", fmt.Errorf("invalid host %q", rawHost)
+		}
+	}
+
+	lower := strings.ToLower(hostname)
+	if port != "" {
+		return lower + ":" + port, nil
+	}
+	return lower, nil
+}
+
+func validateRepoParts(original string, parts []string, isGitHub bool) ([]string, error) {
+	if isGitHub {
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", original)
+		}
+	} else if len(parts) < 2 {
+		return nil, fmt.Errorf("invalid remote repository %q (expected at least namespace/repo)", original)
+	}
+
+	cleaned := make([]string, len(parts))
+	for i, seg := range parts {
+		if i == len(parts)-1 {
+			seg = strings.TrimSuffix(seg, ".git")
+		}
+		if seg == "" || seg == "." || strings.Contains(seg, "..") || strings.HasPrefix(seg, "-") {
+			return nil, fmt.Errorf("invalid repository path %q", original)
+		}
+		if isGitHub {
+			if !githubPartPattern.MatchString(seg) {
+				return nil, fmt.Errorf("invalid GitHub repository %q", original)
+			}
+		} else if !repoPartPattern.MatchString(seg) {
+			return nil, fmt.Errorf("invalid repository path %q", original)
+		}
+		cleaned[i] = seg
+	}
+	return cleaned, nil
+}
+
+func parseHTTPSURL(original string, u *url.URL, branchOverride string) (*ParsedSource, error) {
+	host, err := validateHost(u.Host, true)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL %q: %w", original, err)
+	}
+	if u.User != nil {
+		if user := u.User.Username(); user != "" {
+			if err := validateSSHUser(user); err != nil {
+				return nil, fmt.Errorf("invalid URL %q: %w", original, err)
+			}
+		}
+	}
+
+	cleanedPath := strings.Trim(u.Path, "/")
+	if cleanedPath == "" {
+		return nil, fmt.Errorf("invalid repository URL %q: missing repository path", original)
+	}
+	parts := strings.Split(cleanedPath, "/")
+	for _, seg := range parts {
+		if seg == "" {
+			return nil, fmt.Errorf("invalid repository URL %q: empty path segment", original)
+		}
+	}
+
+	var rawRepoParts []string
+	var branch, subpath string
+	isGitHub := host == "github.com"
+
+	if isGitHub {
+		if len(parts) < 2 {
+			return nil, fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", original)
+		}
+		rawRepoParts = parts[:2]
+		if len(parts) >= 4 && parts[2] == "tree" {
+			branch = parts[3]
+			if len(parts) > 4 {
+				subpath = strings.Join(parts[4:], "/")
+			}
+		} else if len(parts) > 2 {
+			return nil, fmt.Errorf("unsupported GitHub URL path %q (expected /owner/repo or /owner/repo/tree/<branch>[/<subpath>])", original)
+		}
+	} else {
+		sepIdx := -1
+		for i, seg := range parts {
+			if seg == "-" {
+				sepIdx = i
+				break
+			}
+		}
+		if sepIdx >= 0 {
+			rawRepoParts = parts[:sepIdx]
+			rest := parts[sepIdx+1:]
+			if len(rest) < 2 || rest[0] != "tree" {
+				return nil, fmt.Errorf("unsupported repository URL path %q (expected /-/tree/<branch>[/<subpath>])", original)
+			}
+			branch = rest[1]
+			if len(rest) > 2 {
+				subpath = strings.Join(rest[2:], "/")
+			}
+		} else {
+			rawRepoParts = parts
+		}
+	}
+
+	repoParts, err := validateRepoParts(original, rawRepoParts, isGitHub)
+	if err != nil {
+		return nil, err
 	}
 
 	if branchOverride != "" {
 		branch = branchOverride
 	}
 
-	return parseGitHubRepoPath(original, owner+"/"+repo, branch, subpath)
+	userPrefix := ""
+	if u.User != nil {
+		userPrefix = u.User.String() + "@"
+	}
+
+	var sourceURL, cloneURL string
+	if isGitHub {
+		slug := strings.Join(repoParts, "/")
+		sourceURL = fmt.Sprintf("https://github.com/%s", slug)
+		if branch != "" {
+			sourceURL = fmt.Sprintf("https://github.com/%s/tree/%s", slug, branch)
+			if subpath != "" {
+				sourceURL = fmt.Sprintf("https://github.com/%s/tree/%s/%s", slug, branch, subpath)
+			}
+		}
+		cloneURL = fmt.Sprintf("https://github.com/%s.git", slug)
+	} else {
+		rawRepoPath := strings.Join(rawRepoParts, "/")
+		cloneURL = fmt.Sprintf("https://%s%s/%s", userPrefix, host, rawRepoPath)
+		sourceURL = cloneURL
+		if branch != "" && subpath != "" {
+			sourceURL = fmt.Sprintf("https://%s%s/%s/-/tree/%s/%s", userPrefix, host, strings.Join(repoParts, "/"), branch, subpath)
+		}
+	}
+
+	return buildRemoteSource(host, sourceURL, cloneURL, repoParts, branch, subpath)
 }
 
-func parseGitHubRepoPath(original, repoPath, branch, subpath string) (*ParsedSource, error) {
-	cleaned := strings.Trim(repoPath, "/")
-	cleaned = strings.TrimSuffix(cleaned, ".git")
+func parseSSHURL(original string, u *url.URL, branchOverride string) (*ParsedSource, error) {
+	host, err := validateHost(u.Host, true)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SSH URL %q: %w", original, err)
+	}
+	userPrefix := ""
+	if u.User != nil {
+		if user := u.User.Username(); user != "" {
+			if err := validateSSHUser(user); err != nil {
+				return nil, fmt.Errorf("invalid SSH URL %q: %w", original, err)
+			}
+			userPrefix = u.User.String() + "@"
+		}
+	}
+
+	cleanedPath := strings.Trim(u.Path, "/")
+	if cleanedPath == "" {
+		return nil, fmt.Errorf("invalid SSH repository %q: missing repository path", original)
+	}
+	parts := strings.Split(cleanedPath, "/")
+	isGitHub := host == "github.com"
+	repoParts, err := validateRepoParts(original, parts, isGitHub)
+	if err != nil {
+		return nil, err
+	}
+
+	cloneURL := fmt.Sprintf("ssh://%s%s/%s", userPrefix, host, strings.Join(parts, "/"))
+	return buildRemoteSource(host, cloneURL, cloneURL, repoParts, branchOverride, "")
+}
+
+func parseSCPSSH(original, user, rawHost, rawRepoPath, branchOverride string) (*ParsedSource, error) {
+	if err := validateSSHUser(user); err != nil {
+		return nil, fmt.Errorf("invalid SSH source %q: %w", original, err)
+	}
+	host, err := validateHost(rawHost, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid SSH source %q: %w", original, err)
+	}
+	if strings.ContainsRune(rawRepoPath, '\\') {
+		return nil, fmt.Errorf("invalid SSH repository %q: backslashes are not allowed", original)
+	}
+	cleanedPath := strings.Trim(rawRepoPath, "/")
+	if cleanedPath == "" {
+		return nil, fmt.Errorf("invalid SSH repository %q: missing repository path", original)
+	}
+	parts := strings.Split(cleanedPath, "/")
+	isGitHub := host == "github.com"
+	repoParts, err := validateRepoParts(original, parts, isGitHub)
+	if err != nil {
+		return nil, err
+	}
+
+	return buildRemoteSource(host, original, original, repoParts, branchOverride, "")
+}
+
+func parseGitHubSlug(original, slugOnly, branch string) (*ParsedSource, error) {
+	cleaned := strings.Trim(slugOnly, "/")
 	parts := strings.Split(cleaned, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return nil, fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", original)
+	repoParts, err := validateRepoParts(original, parts, true)
+	if err != nil {
+		return nil, err
 	}
-	owner, repo := parts[0], parts[1]
-	if !githubPartPattern.MatchString(owner) || !githubPartPattern.MatchString(repo) ||
-		strings.Contains(owner, "..") || strings.Contains(repo, "..") ||
-		strings.HasPrefix(owner, "-") || strings.HasPrefix(repo, "-") {
-		return nil, fmt.Errorf("invalid GitHub repository %q", original)
+	slug := strings.Join(repoParts, "/")
+	sourceURL := fmt.Sprintf("https://github.com/%s", slug)
+	if branch != "" {
+		sourceURL = fmt.Sprintf("https://github.com/%s/tree/%s", slug, branch)
 	}
+	cloneURL := fmt.Sprintf("https://github.com/%s.git", slug)
+	return buildRemoteSource("github.com", sourceURL, cloneURL, repoParts, branch, "")
+}
+
+func buildRemoteSource(host, sourceURL, cloneURL string, repoParts []string, branch, subpath string) (*ParsedSource, error) {
 	if err := ValidateBranch(branch); err != nil {
 		return nil, err
 	}
@@ -412,34 +692,57 @@ func parseGitHubRepoPath(original, repoPath, branch, subpath string) (*ParsedSou
 		return nil, err
 	}
 
-	slug := owner + "/" + repo
-	name := slug
-	source := fmt.Sprintf("https://github.com/%s", slug)
-	repoDirName := repo
+	isGitHub := host == "github.com"
+	repoSlug := strings.Join(repoParts, "/")
+	repoDirName := repoParts[len(repoParts)-1]
 	if branch != "" {
-		name = slug + "@" + branch
-		source = fmt.Sprintf("https://github.com/%s/tree/%s", slug, branch)
-		repoDirName = repo + "@" + sanitizeBranchKey(branch)
+		repoDirName = repoDirName + "@" + sanitizeBranchKey(branch)
+	}
+
+	var name string
+	var localPath string
+	if isGitHub {
+		name = repoSlug
+		localPath = filepath.Join(home, "brains", repoParts[0], repoDirName)
+	} else {
+		name = host + "/" + repoSlug
+		pathElems := make([]string, 0, 2+len(repoParts))
+		pathElems = append(pathElems, home, "brains", sanitizeHostKey(host))
+		pathElems = append(pathElems, repoParts[:len(repoParts)-1]...)
+		pathElems = append(pathElems, repoDirName)
+		localPath = filepath.Join(pathElems...)
+	}
+
+	if branch != "" {
+		name = name + "@" + branch
 	}
 	if subpath != "" {
 		name = name + "/" + subpath
-		if branch != "" {
-			source = fmt.Sprintf("https://github.com/%s/tree/%s/%s", slug, branch, subpath)
-		}
 	}
-
-	cloneURL := fmt.Sprintf("https://github.com/%s.git", slug)
-	localPath := filepath.Join(home, "brains", owner, repoDirName)
 
 	return &ParsedSource{
 		Name:      name,
-		Source:    source,
+		Source:    sourceURL,
 		CloneURL:  cloneURL,
 		LocalPath: localPath,
 		Branch:    branch,
 		Subpath:   subpath,
 		IsRemote:  true,
 	}, nil
+}
+
+func sanitizeHostKey(host string) string {
+	lower := strings.ToLower(host)
+	sanitized := safeCacheChars.ReplaceAllString(lower, "-")
+	sanitized = strings.Trim(sanitized, "-.")
+	if sanitized == "" {
+		sanitized = "host"
+	}
+	if sanitized == lower {
+		return sanitized
+	}
+	sum := sha256.Sum256([]byte(lower))
+	return sanitized + "-" + hex.EncodeToString(sum[:4])
 }
 
 func sanitizeBranchKey(branch string) string {

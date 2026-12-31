@@ -66,31 +66,37 @@ relic init work-brain --from owner/my-brain -b work
 ```
 
 ### `relic use`
-Register a local clone or clone a public GitHub repo (**stays pinned** at the cloned commit — no silent auto-pull).
+Register a local clone or clone a remote Git repository (**stays pinned** at the cloned commit — no silent auto-pull).
 
 ```bash
 # Local brain repo
 relic use ./my-brain
 relic use ./my-brain --branch work
 
-# Public GitHub repo (auto-detects starter-brain/ when root has no AGENTS.md)
+# GitHub repo (auto-detects starter-brain/ when root has no AGENTS.md)
 relic use https://github.com/NCG77/relic
 
-# Specific branch (inline or flag)
+# GitHub shorthand with branch (inline or flag)
 relic use NCG77/relic@personal
 relic use NCG77/relic --branch personal
 
-# Specific branch + subpath inside a repo
+# Specific branch + subpath inside a repo (GitHub or GitLab)
 relic use https://github.com/owner/repo/tree/work/my-brain
+relic use https://gitlab.com/group/subgroup/my-brain/-/tree/work/my-brain
 
-# SSH URL
+# GitLab, Bitbucket, Azure Repos, and self-hosted HTTPS / SSH URLs
+relic use https://gitlab.com/group/subgroup/my-brain.git
+relic use https://bitbucket.org/workspace/my-brain.git
+relic use https://dev.azure.com/org/project/_git/my-brain
 relic use git@github.com:owner/my-brain.git
+relic use git@gitlab.com:group/subgroup/my-brain.git
+relic use ssh://git@git.example.com:2222/team/my-brain.git
 
 # Explicitly pull latest updates from origin
 relic use NCG77/relic@personal --refresh
 ```
 
-**Supported source formats:** `https://github.com/<owner>/<repo>[.git]`, `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]`, `git@github.com:<owner>/<repo>[.git]`, `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected.)
+**Supported source formats:** `https://<host>/<path>[.git]` (including GitHub `/tree/<branch>[/<subpath>]`, GitLab subgroups and `/-/tree/<branch>[/<subpath>]`, Bitbucket, Azure Repos `_git`, and self-hosted servers with optional port), `ssh://[<user>@]<host>[:<port>]/<path>[.git]`, SCP-style SSH `<user>@<host>:<path>[.git]`, GitHub shorthand `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `file://`, `ftp://`, `git://`, `ext::`, `fd::`, and `git::` are rejected.)
 
 ### `relic status` / `relic pull` / `relic push`
 

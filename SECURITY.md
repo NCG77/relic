@@ -29,7 +29,7 @@ Include as much detail as possible:
 ## Threat Model Highlights
 
 Relic is designed to be safe by default when consuming external GitHub skill repositories:
-- Remote sources allow only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
+- Remote sources allow `https://`, `ssh://`, SCP-style `<user>@<host>:<path>`, `owner/repo[@branch]` slugs, and local paths (`http://`, `file://`, `ftp://`, `git://`, `ext::`, `fd::`, and `git::` are rejected, and hostnames/path segments are strictly validated).
 - Git commands run through a single hardened command builder with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=` and `--no-ext-diff`), `core.askPass=`, `core.editor=`, `core.pager=cat`, disabled `ext`/`fd` protocols, `submodule.recurse=false`, and rejection of executable repo-local Git config entries (`core.sshCommand`, `credential.helper`, clean/smudge filters, etc.).
 - `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force`), skips `scripts/` and executables (unless `--allow-scripts`), stages copies atomically, and rejects symlinks.
 - Remote brains stay pinned until you explicitly run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`.
