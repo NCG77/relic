@@ -36,10 +36,11 @@ go test -v -count=1 ./...
 go run ./cmd/relic validate ../starter-brain
 ```
 
-On Linux/macOS, also run with the race detector:
+On Linux, macOS, and Windows (with MinGW GCC on `PATH` and `CGO_ENABLED=1`), also run with the race detector and check that statement coverage meets the CI floor (65.0%):
 
 ```bash
-go test -race -count=1 ./...
+go test -race -covermode=atomic -coverprofile=coverage.out -count=1 ./...
+go tool cover -func=coverage.out
 ```
 
 ## Commit Style

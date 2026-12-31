@@ -4,6 +4,7 @@
 /relic
 /engine/relic
 *.exe
+coverage.out
 
 # Environment files
 .env

@@ -32,15 +32,60 @@ jobs:
 
       - name: Test (Unix with -race)
         if: runner.os != 'Windows'
-        run: go test -v -race -count=1 ./...
+        run: go test -v -race -covermode=atomic -coverprofile=coverage.out -count=1 ./...
 
       - name: Vulnerability check (govulncheck)
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-      - name: Test (Windows)
+      - name: Test (Windows with -race)
         if: runner.os == 'Windows'
-        run: go test -v -count=1 ./...
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            Write-Error "MinGW gcc is required on PATH for Go -race on Windows, but was not found."
+            exit 1
+          }
+          gcc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CGO_ENABLED = "1"
+          $cgo = (go env CGO_ENABLED).Trim()
+          if ($cgo -ne "1") {
+            Write-Error "Expected CGO_ENABLED=1 for Go -race on Windows, got '$cgo'."
+            exit 1
+          }
+          go test -v -race -covermode=atomic -coverprofile=coverage.out -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Coverage summary & floor check
+        shell: bash
+        env:
+          MIN_COVERAGE: "65.0"
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          coverage_output="$(go tool cover -func=coverage.out)"
+          echo "$coverage_output"
+
+          {
+            echo "### Go Test Coverage (${MATRIX_OS})"
+            echo ""
+            echo '```text'
+            echo "$coverage_output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          total_pct="$(printf '%s\n' "$coverage_output" | LC_ALL=C awk '/^total:/ { val = $NF; gsub(/[%[:space:]]/, "", val); print val }')"
+          if [ -z "$total_pct" ]; then
+            echo "::error::Failed to parse total coverage percentage from go tool cover output."
+            exit 1
+          fi
+
+          echo "Total statement coverage: ${total_pct}% (minimum required: ${MIN_COVERAGE}%)"
+          if ! LC_ALL=C awk -v total="$total_pct" -v min="$MIN_COVERAGE" 'BEGIN { exit !(total + 0 >= min + 0) }'; then
+            echo "::error::Total coverage ${total_pct}% is below the minimum floor of ${MIN_COVERAGE}%."
+            exit 1
+          fi
 
       - name: Build & validate starter-brain (Unix)
         if: runner.os != 'Windows'
