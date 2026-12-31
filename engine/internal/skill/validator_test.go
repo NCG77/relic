@@ -320,43 +320,43 @@ func TestValidateBrainDir(t *testing.T) {
 			{
 				name: "end marker in AGENTS.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n<!-- relic:end -->\nCANARY\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "AGENTS.md",
 			},
 			{
 				name: "start marker in AGENTS.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n<!-- relic:start -->\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "AGENTS.md",
 			},
 			{
 				name: "end marker in STYLE.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n",
-					"STYLE.md":                "# Style\n<!-- relic:end -->\nCANARY\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n",
+					"STYLE.md":              "# Style\n<!-- relic:end -->\nCANARY\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "STYLE.md",
 			},
 			{
 				name: "start marker in STYLE.md",
 				files: map[string]string{
-					"AGENTS.md":               "# Brain\n",
-					"STYLE.md":                "# Style\n<!-- relic:start -->\n",
-					"skills/alpha/SKILL.md":   "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"AGENTS.md":             "# Brain\n",
+					"STYLE.md":              "# Style\n<!-- relic:start -->\n",
+					"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
 				},
 				wantField: "STYLE.md",
 			},
 			{
 				name: "end marker in project STATUS.md",
 				files: map[string]string{
-					"AGENTS.md":                  "# Brain\n",
-					"skills/alpha/SKILL.md":      "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
-					"projects/my-app/STATUS.md":  "# Status\n<!-- relic:end -->\nCANARY\n",
+					"AGENTS.md":                 "# Brain\n",
+					"skills/alpha/SKILL.md":     "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+					"projects/my-app/STATUS.md": "# Status\n<!-- relic:end -->\nCANARY\n",
 				},
 				wantField: "projects",
 			},

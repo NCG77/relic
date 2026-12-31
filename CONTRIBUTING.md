@@ -11,9 +11,13 @@ Thanks for your interest in contributing to Relic! Bug reports, security fixes, 
 
 ```bash
 git clone https://github.com/NCG77/relic.git
-cd relic/engine
+cd relic
+make install-hooks   # or: git config core.hooksPath .githooks
+cd engine
 go build -o relic ./cmd/relic
 ```
+
+The tracked `.githooks/pre-commit` hook checks staged Go files with `gofmt -l`, runs `go vet ./...` when Go files change, and validates `starter-brain/` when `engine/` or `starter-brain/` changes. On Windows without GNU Make, run `git config core.hooksPath .githooks` in Git Bash.
 
 ## Making Changes
 
@@ -28,18 +32,32 @@ go build -o relic ./cmd/relic
 
 ## Verification
 
-Run these from `engine/` before opening a pull request:
+Run the full local check from the repository root before opening a pull request:
 
 ```bash
+make check
+```
+
+`make check` runs `fmt-check`, `vet`, `test`, and `validate`. To auto-format Go files, run `make fmt`. On Linux/macOS, also run with the race detector:
+
+```bash
+make test-race
+```
+
+Or run the equivalent commands directly from `engine/` (e.g., on Windows without GNU Make):
+
+```bash
+gofmt -l .                 # must produce no output (use 'gofmt -w .' to fix)
 go vet ./...
 go test -v -count=1 ./...
 go run ./cmd/relic validate ../starter-brain
 ```
 
-On Linux/macOS, also run with the race detector:
+On Linux/macOS, also run with the race detector (and optionally `govulncheck` to match CI):
 
 ```bash
 go test -race -count=1 ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
 
 ## Commit Style

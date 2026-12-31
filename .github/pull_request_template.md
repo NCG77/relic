@@ -12,9 +12,9 @@
 
 ## Verification
 
-- [ ] `go vet ./...`
-- [ ] `go test -v -count=1 ./...` (and `-race` on Linux/macOS)
-- [ ] `go run ./cmd/relic validate ../starter-brain`
+- [ ] Installed local hooks (`make install-hooks` or `git config core.hooksPath .githooks`)
+- [ ] `make check` (or manually from `engine/`: `gofmt -l .`, `go vet ./...`, `go test -v -count=1 ./...`, `go run ./cmd/relic validate ../starter-brain`)
+- [ ] `make test-race` / `go test -v -race -count=1 ./...` (on Linux/macOS)
 - [ ] Updated docs (`README.md`, `docs/`) if flags, defaults, or workflows changed
 - [ ] Added/updated tests covering the changed behavior
 

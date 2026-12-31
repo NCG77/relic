@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+staged_go_files="$(git diff --cached --name-only --diff-filter=ACMR -- 'engine/*.go')"
+changed_go_files="$(git diff --cached --name-only -- 'engine/*.go')"
+changed_engine_or_brain="$(git diff --cached --name-only -- 'engine' 'starter-brain')"
+
+if [ -n "$staged_go_files" ]; then
+	if ! command -v gofmt >/dev/null 2>&1; then
+		echo "pre-commit: gofmt not found in PATH. Install Go 1.25+." >&2
+		exit 1
+	fi
+
+	unformatted="$(
+		printf '%s\n' "$staged_go_files" | while IFS= read -r file; do
+			[ -n "$file" ] || continue
+			gofmt -l "$file"
+		done
+	)"
+
+	if [ -n "$unformatted" ]; then
+		echo "pre-commit: unformatted Go files detected:" >&2
+		printf '%s\n' "$unformatted" >&2
+		echo "Run 'make fmt' (or 'cd engine && gofmt -w .') and re-stage your changes." >&2
+		exit 1
+	fi
+fi
+
+if [ -n "$changed_go_files" ]; then
+	if ! command -v go >/dev/null 2>&1; then
+		echo "pre-commit: go not found in PATH. Install Go 1.25+." >&2
+		exit 1
+	fi
+
+	echo "pre-commit: running go vet ./..."
+	(cd engine && go vet ./...)
+fi
+
+if [ -n "$changed_engine_or_brain" ]; then
+	if ! command -v go >/dev/null 2>&1; then
+		echo "pre-commit: go not found in PATH. Install Go 1.25+." >&2
+		exit 1
+	fi
+
+	echo "pre-commit: validating starter-brain..."
+	(cd engine && go run ./cmd/relic validate ../starter-brain)
+fi
