@@ -32,10 +32,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
-	case "-h", "--help", "help":
+	case "-h", "--help":
 		printUsage(stdout)
 		return 0
-	case "-v", "--version", "version":
+	case "help":
+		return runHelp(args[1:], stdout, stderr)
+	case "-v", "--version":
+		fmt.Fprintf(stdout, "relic %s\n", version)
+		return 0
+	case "version":
+		if len(args) == 2 && isHelpFlag(args[1]) {
+			printVersionHelp(stdout)
+			return 0
+		}
 		fmt.Fprintf(stdout, "relic %s\n", version)
 		return 0
 	case "init":
@@ -69,7 +78,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "compile":
 		return runCompile(args[1:], stdout, stderr)
 	case "mcp":
-		return runMCP(args[1:], stderr)
+		return runMCP(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -86,7 +95,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+			printInitHelp(stdout)
 			return 0
 		case arg == "--from" || strings.HasPrefix(arg, "--from="):
 			val, nextIdx, err := readFlagValue(args, i, "--from")
@@ -161,7 +170,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+			printUseHelp(stdout)
 			return 0
 		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
 			name := flagBaseName(arg, "--branch", "-b")
@@ -212,7 +221,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 
 func runList(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic list")
+		printListHelp(stdout)
 		return 0
 	}
 	if len(args) > 0 {
@@ -257,7 +266,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		printSyncHelp(stdout)
 		return 0
 	}
 	if err != nil {
@@ -289,7 +298,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  - %s\n", d)
 	}
 	if len(res.SkippedSkills) > 0 {
-		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
+		fmt.Fprintln(stderr, "warning: skipped existing skill directories not managed by Relic:")
 		for _, s := range res.SkippedSkills {
 			fmt.Fprintf(stderr, "  - %s\n", s)
 		}
@@ -321,7 +330,7 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+			printUnsyncHelp(stdout)
 			return 0
 		case arg == "--project":
 			opts.Scope = syncer.ScopeProject
@@ -383,7 +392,7 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(res.SkippedDirs) > 0 {
-		fmt.Fprintln(stderr, "warning: preserved unmanaged skill directorie(s):")
+		fmt.Fprintln(stderr, "warning: preserved unmanaged skill directories:")
 		for _, d := range res.SkippedDirs {
 			fmt.Fprintf(stderr, "  - %s\n", d)
 		}
@@ -479,7 +488,7 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] "<rule>"`)
+			printLearnHelp(stdout)
 			return 0
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
@@ -529,7 +538,7 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 
 func runForget(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, `Usage: relic forget "<rule-or-match>"`)
+		printForgetHelp(stdout)
 		return 0
 	}
 	query := strings.TrimSpace(strings.Join(args, " "))
@@ -562,7 +571,7 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+			printReplaceHelp(stdout)
 			return 0
 		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
 			name := flagBaseName(arg, "--section", "-s")
@@ -637,7 +646,7 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 	for _, arg := range args {
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic pull [--dry-run]")
+			printPullHelp(stdout)
 			return 0
 		case arg == "--dry-run":
 			dryRun = true
@@ -710,7 +719,7 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 
 func runPush(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic push")
+		printPushHelp(stdout)
 		return 0
 	}
 	if len(args) > 0 {
@@ -742,7 +751,7 @@ func runPush(args []string, stdout, stderr io.Writer) int {
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic status")
+		printStatusHelp(stdout)
 		return 0
 	}
 	if len(args) > 0 {
@@ -779,6 +788,9 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Style rules:  %d (%s)\n", style.CountRules(brain.StyleMD), brain.StylePath)
 	printBudgetWarnings(stdout, brain.StyleMD)
 	fmt.Fprintf(stdout, "Skills (%d):\n", len(brain.Skills))
+	if len(brain.Skills) == 0 {
+		fmt.Fprintf(stdout, "  (none yet — add %s/<name>/SKILL.md and run `relic validate`)\n", filepath.Join(brain.Dir, "skills"))
+	}
 	for _, s := range brain.Skills {
 		if len(s.Profiles) > 0 {
 			fmt.Fprintf(stdout, "  - %s [%s]\n", s.Name, strings.Join(s.Profiles, ", "))
@@ -797,7 +809,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic validate [dir]")
+		printValidateHelp(stdout)
 		return 0
 	}
 	if len(args) > 1 {
@@ -844,7 +856,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 func runCompile(args []string, stdout, stderr io.Writer) int {
 	dir, outDir, helpRequested, err := parseCompileArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic compile [dir] [--out <out-dir>]")
+		printCompileHelp(stdout)
 		return 0
 	}
 	if err != nil {
@@ -962,25 +974,4 @@ func readFlagValue(args []string, idx int, flagName string) (string, int, error)
 
 func isHelpFlag(arg string) bool {
 	return arg == "-h" || arg == "--help"
-}
-
-func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "relic — Git-first personal AI engineering brain & skill manager")
-	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
-	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
-	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
-	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
-	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
-	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
-	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
-	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
-	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
-	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
-	fmt.Fprintln(w, "  relic validate [dir]")
-	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
-	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
-	fmt.Fprintln(w, "  relic version")
 }

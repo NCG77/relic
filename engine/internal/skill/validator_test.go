@@ -274,6 +274,30 @@ func TestValidateBrainDir(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for non-existent directory")
 		}
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "cannot access brain directory") {
+			t.Fatalf("expected plain-language cannot access message, got: %v", err)
+		}
+		if strings.Contains(msg, "stat ") || strings.Contains(msg, "lstat") {
+			t.Fatalf("error must not expose raw stat/lstat syscall jargon: %v", err)
+		}
+	})
+
+	t.Run("missing AGENTS.md and skills dir use plain language", func(t *testing.T) {
+		dir := t.TempDir()
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation errors for empty brain dir")
+		}
+		for _, ve := range errs {
+			msg := strings.ToLower(ve.Message)
+			if strings.Contains(msg, "stat ") || strings.Contains(msg, "lstat") {
+				t.Fatalf("validation error must not expose raw stat/lstat jargon: %s", ve.Message)
+			}
+		}
 	})
 
 	t.Run("valid projects directory accepted", func(t *testing.T) {

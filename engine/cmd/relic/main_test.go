@@ -762,12 +762,13 @@ func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
 		t.Fatal("expected readSafeSkillFile to reject oversized SKILL.md")
 	}
 
-	var stderr bytes.Buffer
-	if code := runMCP([]string{"--help"}, &stderr); code != 0 || !strings.Contains(stderr.String(), "--allow-writes") {
-		t.Fatalf("mcp --help failed: code=%d err=%q", code, stderr.String())
+	var stdout, stderr bytes.Buffer
+	if code := runMCP([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "--allow-writes") || stderr.Len() != 0 {
+		t.Fatalf("mcp --help failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
+	stdout.Reset()
 	stderr.Reset()
-	if code := runMCP([]string{"--unknown"}, &stderr); code != 2 {
+	if code := runMCP([]string{"--unknown"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("mcp unknown flag want exit 2, got %d", code)
 	}
 }
@@ -1064,10 +1065,301 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 			"style_rules":   manyRules,
 		},
 	})
-	if err != nil || !strings.Contains(firstMCPText(budgetRes), "Budget warning:") {
-		t.Fatalf("expected budget warning on >40 rules: err=%v text=%q", err, firstMCPText(budgetRes))
+	budgetText := firstMCPText(budgetRes)
+	if err != nil || !strings.Contains(budgetText, "Budget warning:") {
+		t.Fatalf("expected budget warning on >40 rules: err=%v text=%q", err, budgetText)
+	}
+	if !strings.Contains(budgetText, "relic project style forget --project batch-api") {
+		t.Fatalf("expected project-scoped forget command in MCP budget warning, got: %q", budgetText)
+	}
+	if strings.Contains(budgetText, "`relic forget`") {
+		t.Fatalf("MCP project budget warning must not suggest global relic forget: %q", budgetText)
 	}
 
 	cancel()
 	<-serverErr
+}
+
+func TestCLI_HelpRoutingParityAndFormatting(t *testing.T) {
+	topCmds := []string{
+		"init", "use", "list", "ls", "sync", "unsync",
+		"handoff", "memory", "project", "proj",
+		"learn", "forget", "replace",
+		"pull", "push", "status", "validate", "compile", "mcp", "version",
+	}
+
+	checkLineWidths := func(t *testing.T, label, out string) {
+		t.Helper()
+		for i, line := range strings.Split(out, "\n") {
+			if len([]rune(line)) > 100 {
+				t.Errorf("%s line %d exceeds 100 columns (%d chars): %q", label, i+1, len([]rune(line)), line)
+			}
+		}
+	}
+
+	// Top-level help.
+	var topOut, topErr bytes.Buffer
+	if code := run([]string{"--help"}, &topOut, &topErr); code != 0 || topErr.Len() != 0 {
+		t.Fatalf("--help failed: code=%d err=%q", code, topErr.String())
+	}
+	checkLineWidths(t, "relic --help", topOut.String())
+	if !strings.Contains(topOut.String(), "relic help <command>") {
+		t.Fatalf("top-level usage should direct users to relic help <command>:\n%s", topOut.String())
+	}
+
+	var bareHelpOut, bareHelpErr bytes.Buffer
+	if code := run([]string{"help"}, &bareHelpOut, &bareHelpErr); code != 0 || bareHelpOut.String() != topOut.String() {
+		t.Fatalf("relic help mismatch: code=%d err=%q", code, bareHelpErr.String())
+	}
+
+	// Every top-level command: `relic help <cmd>` == `relic <cmd> --help` on stdout, exit 0.
+	for _, cmd := range topCmds {
+		var helpOut, helpErr, flagOut, flagErr bytes.Buffer
+		if code := run([]string{"help", cmd}, &helpOut, &helpErr); code != 0 {
+			t.Fatalf("relic help %s exit=%d stderr=%q", cmd, code, helpErr.String())
+		}
+		if helpErr.Len() != 0 {
+			t.Fatalf("relic help %s wrote to stderr: %q", cmd, helpErr.String())
+		}
+		if code := run([]string{cmd, "--help"}, &flagOut, &flagErr); code != 0 {
+			t.Fatalf("relic %s --help exit=%d stderr=%q", cmd, code, flagErr.String())
+		}
+		if flagErr.Len() != 0 {
+			t.Fatalf("relic %s --help wrote to stderr: %q", cmd, flagErr.String())
+		}
+		if helpOut.String() != flagOut.String() {
+			t.Fatalf("help mismatch for %s:\n--- help ---\n%s\n--- --help ---\n%s", cmd, helpOut.String(), flagOut.String())
+		}
+		checkLineWidths(t, "relic help "+cmd, helpOut.String())
+	}
+
+	// Nested subcommand help parity for handoff and project.
+	handoffSubs := []string{"show", "save", "note", "clear", "path"}
+	for _, sub := range handoffSubs {
+		var a, b, c, errBuf bytes.Buffer
+		if code := run([]string{"help", "handoff", sub}, &a, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("help handoff %s failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if code := run([]string{"handoff", sub, "--help"}, &b, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("handoff %s --help failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if code := run([]string{"handoff", "help", sub}, &c, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("handoff help %s failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if a.String() != b.String() || a.String() != c.String() {
+			t.Fatalf("handoff %s help outputs differ", sub)
+		}
+		checkLineWidths(t, "relic help handoff "+sub, a.String())
+	}
+
+	projectSubs := []string{"list", "init", "show", "path", "status", "note", "decide", "plan", "style", "export"}
+	for _, sub := range projectSubs {
+		var a, b, c, errBuf bytes.Buffer
+		if code := run([]string{"help", "project", sub}, &a, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("help project %s failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if code := run([]string{"project", sub, "--help"}, &b, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("project %s --help failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if code := run([]string{"project", "help", sub}, &c, &errBuf); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("project help %s failed: code=%d err=%q", sub, code, errBuf.String())
+		}
+		if a.String() != b.String() || a.String() != c.String() {
+			t.Fatalf("project %s help outputs differ", sub)
+		}
+		checkLineWidths(t, "relic help project "+sub, a.String())
+	}
+
+	// Verify shorthands, enum aliases, and full project style syntax without trailing "...".
+	var syncOut, styleOut, showOut, noteOut, planOut, compileOut, errBuf bytes.Buffer
+	_ = run([]string{"help", "sync"}, &syncOut, &errBuf)
+	for _, want := range []string{"-g, --global", "-b, --branch", "all", "gemini"} {
+		if !strings.Contains(syncOut.String(), want) {
+			t.Errorf("sync help missing %q:\n%s", want, syncOut.String())
+		}
+	}
+
+	_ = run([]string{"help", "project", "style"}, &styleOut, &errBuf)
+	for _, want := range []string{"list", "add", "replace", "forget", "-s, --section"} {
+		if !strings.Contains(styleOut.String(), want) {
+			t.Errorf("project style help missing %q:\n%s", want, styleOut.String())
+		}
+	}
+	if strings.Contains(styleOut.String(), "...") {
+		t.Errorf("project style help should not contain trailing '...':\n%s", styleOut.String())
+	}
+
+	_ = run([]string{"help", "project", "show"}, &showOut, &errBuf)
+	for _, want := range []string{"status", "plan", "decisions", "decision", "style"} {
+		if !strings.Contains(showOut.String(), want) {
+			t.Errorf("project show help missing %q:\n%s", want, showOut.String())
+		}
+	}
+
+	_ = run([]string{"help", "handoff", "note"}, &noteOut, &errBuf)
+	for _, want := range []string{"-s, --section", "todo", "completed", "context", "blockers"} {
+		if !strings.Contains(noteOut.String(), want) {
+			t.Errorf("handoff note help missing %q:\n%s", want, noteOut.String())
+		}
+	}
+
+	_ = run([]string{"help", "project", "plan"}, &planOut, &errBuf)
+	if !strings.Contains(planOut.String(), "-f, --file") {
+		t.Errorf("project plan help missing -f, --file:\n%s", planOut.String())
+	}
+
+	_ = run([]string{"help", "compile"}, &compileOut, &errBuf)
+	if !strings.Contains(compileOut.String(), "-o, --out") {
+		t.Errorf("compile help missing -o, --out:\n%s", compileOut.String())
+	}
+
+	// Invalid help topics return exit code 2.
+	for _, bad := range [][]string{{"help", "bogus"}, {"help", "handoff", "bogus"}, {"help", "project", "bogus"}} {
+		var out, errOut bytes.Buffer
+		if code := run(bad, &out, &errOut); code != 2 {
+			t.Fatalf("%v want exit 2, got %d (stderr=%q)", bad, code, errOut.String())
+		}
+	}
+}
+
+func TestCLI_ScopedStyleBudgetMissingStyleAndEmptyStates(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	// Create a minimal brain with zero skills and no STYLE.md.
+	brainDir := filepath.Join(t.TempDir(), "fresh-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Fresh Brain\n")
+	if err := os.MkdirAll(filepath.Join(brainDir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, brainDir)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// 1. Empty state in `relic status` with 0 skills includes next-step command.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Skills (0):") || !strings.Contains(stdout.String(), "relic validate") {
+		t.Fatalf("expected empty-state next command in status, got:\n%s", stdout.String())
+	}
+
+	// 2. Missing global STYLE.md on `relic forget` and `relic replace` gives actionable message with no lstat.
+	for _, args := range [][]string{{"forget", "something"}, {"replace", "old", "new"}} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Fatalf("%v want exit 1, got %d", args, code)
+		}
+		errMsg := stderr.String()
+		if strings.Contains(strings.ToLower(errMsg), "lstat") {
+			t.Fatalf("%v must not expose raw lstat: %q", args, errMsg)
+		}
+		if !strings.Contains(errMsg, "relic learn") {
+			t.Fatalf("%v should suggest relic learn: %q", args, errMsg)
+		}
+	}
+
+	// 3. Empty states in `relic project status`, `plan`, and `style` include concrete next commands.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"project", "status", "--project", "demo-app"}, "relic project status --project demo-app"},
+		{[]string{"project", "plan", "--project", "demo-app"}, "relic project plan --project demo-app"},
+		{[]string{"project", "style", "--project", "demo-app"}, "relic project style add --project demo-app"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(tc.args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v failed: code=%d err=%q", tc.args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), tc.want) {
+			t.Fatalf("%v empty state missing %q:\n%s", tc.args, tc.want, stdout.String())
+		}
+	}
+
+	// 4. Missing project STYLE.md on `project style forget` and `replace` suggests `relic project style add` with no lstat.
+	for _, args := range [][]string{
+		{"project", "style", "forget", "--project", "demo-app", "something"},
+		{"project", "style", "replace", "--project", "demo-app", "old", "new"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 1 {
+			t.Fatalf("%v want exit 1, got %d", args, code)
+		}
+		errMsg := stderr.String()
+		if strings.Contains(strings.ToLower(errMsg), "lstat") {
+			t.Fatalf("%v must not expose raw lstat: %q", args, errMsg)
+		}
+		if !strings.Contains(errMsg, "relic project style add --project demo-app") {
+			t.Fatalf("%v should suggest project style add: %q", args, errMsg)
+		}
+	}
+
+	// 5. Exceeding style budget in projects/demo-app/STYLE.md warns with scoped command, never `relic forget`.
+	var manyRules strings.Builder
+	manyRules.WriteString("# Project Style: demo-app\n\n## General\n\n")
+	for i := 1; i <= 41; i++ {
+		fmt.Fprintf(&manyRules, "- Project rule number %02d.\n", i)
+	}
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "demo-app", "STYLE.md"), manyRules.String())
+
+	for _, args := range [][]string{
+		{"project", "style", "list", "--project", "demo-app"},
+		{"project", "style", "add", "--project", "demo-app", "Extra rule 42."},
+		{"project", "style", "replace", "--project", "demo-app", "Extra rule 42.", "Updated rule 42."},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v failed: code=%d err=%q", args, code, stderr.String())
+		}
+		warn := stderr.String()
+		if !strings.Contains(warn, "relic project style forget --project demo-app") {
+			t.Fatalf("%v missing scoped budget warning, stderr=%q", args, warn)
+		}
+		if strings.Contains(warn, "`relic forget`") {
+			t.Fatalf("%v must not suggest global relic forget, stderr=%q", args, warn)
+		}
+	}
+}
+
+func TestCLI_SyncUnsyncNoDirectorieTypo(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "typo-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Custom.\n---\n\n# Custom\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	writeCLIFile(t, filepath.Join(projectDir, ".claude", "skills", "custom", "SKILL.md"), "# User skill\n")
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync failed: %s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "directorie(s)") {
+		t.Fatalf("sync warning still contains directorie(s) typo:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "directories") {
+		t.Fatalf("expected 'directories' in sync warning:\n%s", stderr.String())
+	}
 }

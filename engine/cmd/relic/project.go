@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,9 +24,11 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		return runProjectShow(nil, stdout, stderr)
 	}
 	switch args[0] {
-	case "-h", "--help", "help":
-		printProjectUsage(stdout)
+	case "-h", "--help":
+		printProjectHelp(stdout)
 		return 0
+	case "help":
+		return runProjectHelp(args[1:], stdout, stderr)
 	case "list", "ls":
 		return runProjectList(args[1:], stdout, stderr)
 	case "init":
@@ -47,24 +50,10 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 	case "export":
 		return runProjectExport(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "error: unknown project subcommand %q\n", args[0])
-		printProjectUsage(stderr)
+		fmt.Fprintf(stderr, "error: unknown project subcommand %q\n\n", args[0])
+		printProjectHelp(stderr)
 		return 2
 	}
-}
-
-func printProjectUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  relic project list")
-	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
-	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
-	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
-	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
-	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]`)
-	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...`)
-	fmt.Fprintln(w, "  relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]")
 }
 
 func runProjectList(args []string, stdout, stderr io.Writer) int {
@@ -73,7 +62,7 @@ func runProjectList(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectListHelp(stdout)
 			return 0
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")
@@ -124,7 +113,7 @@ func runProjectInit(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectInitHelp(stdout)
 			return 0
 		case arg == "--push":
 			push = true
@@ -182,7 +171,7 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectShowHelp(stdout)
 			return 0
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
@@ -258,7 +247,7 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectPathHelp(stdout)
 			return 0
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
@@ -306,7 +295,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectStatusHelp(stdout)
 			return 0
 		case arg == "--push":
 			push = true
@@ -398,7 +387,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if !exists || strings.TrimSpace(ctx.Status) == "" {
-			fmt.Fprintf(stdout, "No STATUS.md saved for project %q.\n", slug)
+			fmt.Fprintf(stdout, "No STATUS.md saved for project %q.\nRun `relic project status --project %s --goal \"...\" --next \"...\"` to create one.\n", slug, slug)
 			return 0
 		}
 		fmt.Fprint(stdout, strings.TrimRight(ctx.Status, "\n")+"\n")
@@ -424,7 +413,7 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectNoteHelp(stdout)
 			return 0
 		case arg == "--push":
 			push = true
@@ -499,7 +488,7 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectDecideHelp(stdout)
 			return 0
 		case arg == "--push":
 			push = true
@@ -569,7 +558,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectPlanHelp(stdout)
 			return 0
 		case arg == "--append":
 			appendMode = true
@@ -632,7 +621,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if !exists || strings.TrimSpace(ctx.Plan) == "" {
-			fmt.Fprintf(stdout, "No PLAN.md saved for project %q.\n", slug)
+			fmt.Fprintf(stdout, "No PLAN.md saved for project %q.\nRun `relic project plan --project %s \"<plan>\"` or `--file <path>` to save one.\n", slug, slug)
 			return 0
 		}
 		fmt.Fprint(stdout, strings.TrimRight(ctx.Plan, "\n")+"\n")
@@ -661,6 +650,10 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		sub = strings.ToLower(args[0])
 		rest = args[1:]
 	}
+	if sub == "help" {
+		printProjectStyleHelp(stdout)
+		return 0
+	}
 
 	var projectArg, dirArg string
 	section := "General"
@@ -671,7 +664,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		arg := rest[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectStyleHelp(stdout)
 			return 0
 		case arg == "--push":
 			push = true
@@ -727,11 +720,11 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if !exists || strings.TrimSpace(ctx.Style) == "" {
-			fmt.Fprintf(stdout, "No project style rules saved for %q.\n", slug)
+			fmt.Fprintf(stdout, "No project style rules saved for %q.\nRun `relic project style add --project %s \"<rule>\"` to add one.\n", slug, slug)
 			return 0
 		}
 		fmt.Fprint(stdout, strings.TrimRight(ctx.Style, "\n")+"\n")
-		printBudgetWarnings(stderr, ctx.Style)
+		printProjectBudgetWarnings(stderr, slug, ctx.Style)
 		return 0
 	case "add", "learn":
 		rule := strings.TrimSpace(strings.Join(positional, " "))
@@ -750,7 +743,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): style "+rule, fmt.Sprintf("Saved rule to %s under %q", stylePath, section), push, stdout, stderr)
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
-			printBudgetWarnings(stderr, string(updated))
+			printProjectBudgetWarnings(stderr, slug, string(updated))
 		}
 		return 0
 	case "replace":
@@ -764,12 +757,16 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 		oldText, repErr := style.ReplaceRule(stylePath, positional[0], positional[1], sectionArg)
 		if repErr != nil {
+			if errors.Is(repErr, style.ErrNoStyleFile) {
+				fmt.Fprintf(stderr, "error: no project style rules exist yet for %q; add one with `relic project style add --project %s \"<rule>\"`\n", slug, slug)
+				return 1
+			}
 			fmt.Fprintf(stderr, "error: %v\n", repErr)
 			return 1
 		}
 		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): update style "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], stylePath), push, stdout, stderr)
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
-			printBudgetWarnings(stderr, string(updated))
+			printProjectBudgetWarnings(stderr, slug, string(updated))
 		}
 		return 0
 	case "forget", "remove":
@@ -780,6 +777,10 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 		removed, rmErr := style.ForgetRule(stylePath, query)
 		if rmErr != nil {
+			if errors.Is(rmErr, style.ErrNoStyleFile) {
+				fmt.Fprintf(stderr, "error: no project style rules exist yet for %q; add one with `relic project style add --project %s \"<rule>\"`\n", slug, slug)
+				return 1
+			}
 			fmt.Fprintf(stderr, "error: %v\n", rmErr)
 			return 1
 		}
@@ -799,7 +800,7 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printProjectUsage(stdout)
+			printProjectExportHelp(stdout)
 			return 0
 		case arg == "--project-only":
 			projectOnly = true
@@ -875,6 +876,13 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, bundle)
 	}
 	return 0
+}
+
+func printProjectBudgetWarnings(w io.Writer, slug, styleMD string) {
+	forgetCmd := fmt.Sprintf("relic project style forget --project %s", slug)
+	for _, warning := range style.CheckBudgetFor(styleMD, forgetCmd) {
+		fmt.Fprintf(w, "warning: %s\n", warning)
+	}
 }
 
 func resolveBrainAndProject(projectArg, dirArg string) (*config.BrainEntry, *skill.Brain, string, string, error) {

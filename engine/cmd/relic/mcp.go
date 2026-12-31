@@ -98,14 +98,14 @@ type saveProjectContextInput struct {
 	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
 }
 
-func runMCP(args []string, stderr io.Writer) int {
+func runMCP(args []string, stdout, stderr io.Writer) int {
 	var defaultSource, defaultBranch string
 	allowWrites := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+			printMCPHelp(stdout)
 			return 0
 		case arg == "--allow-writes":
 			allowWrites = true
@@ -496,7 +496,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			if added > 0 {
 				changedFiles = append(changedFiles, p)
 			}
-			styleWarnings = style.CheckBudget(styleContent)
+			styleWarnings = style.CheckBudgetFor(styleContent, fmt.Sprintf("relic project style forget --project %s", slug))
 		}
 
 		if len(changedFiles) == 0 {

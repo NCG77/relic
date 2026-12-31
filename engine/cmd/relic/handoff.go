@@ -16,9 +16,11 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 		return runHandoffShow(nil, stdout, stderr)
 	}
 	switch args[0] {
-	case "-h", "--help", "help":
-		printHandoffUsage(stdout)
+	case "-h", "--help":
+		printHandoffHelp(stdout)
 		return 0
+	case "help":
+		return runHandoffHelp(args[1:], stdout, stderr)
 	case "show":
 		return runHandoffShow(args[1:], stdout, stderr)
 	case "save":
@@ -30,19 +32,10 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 	case "path":
 		return runHandoffPath(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "error: unknown handoff subcommand %q\n", args[0])
-		printHandoffUsage(stderr)
+		fmt.Fprintf(stderr, "error: unknown handoff subcommand %q\n\n", args[0])
+		printHandoffHelp(stderr)
 		return 2
 	}
-}
-
-func printHandoffUsage(w io.Writer) {
-	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, `  relic handoff [show] [--dir <path>]`)
-	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync]`)
-	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"`)
-	fmt.Fprintln(w, `  relic handoff clear [--dir <path>]`)
-	fmt.Fprintln(w, `  relic handoff path [--dir <path>]`)
 }
 
 func resolveProjectDir(raw string) (string, error) {
@@ -58,7 +51,7 @@ func runHandoffShow(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
+			printHandoffShowHelp(stdout)
 			return 0
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")
@@ -98,7 +91,7 @@ func runHandoffPath(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
+			printHandoffPathHelp(stdout)
 			return 0
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")
@@ -132,7 +125,7 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
+			printHandoffSaveHelp(stdout)
 			return 0
 		case arg == "--track":
 			track = true
@@ -231,7 +224,7 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
+			printHandoffNoteHelp(stdout)
 			return 0
 		case arg == "--track":
 			track = true
@@ -297,7 +290,7 @@ func runHandoffClear(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
+			printHandoffClearHelp(stdout)
 			return 0
 		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
 			val, nextIdx, err := readFlagValue(args, i, "--dir")

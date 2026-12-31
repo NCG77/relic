@@ -20,6 +20,9 @@ const (
 	MaxRuleLength = 500
 )
 
+// ErrNoStyleFile is returned when STYLE.md does not exist yet during forget or replace.
+var ErrNoStyleFile = errors.New("no style rules exist yet (STYLE.md not found)")
+
 // Rule represents a single coding-style bullet item and its parent Markdown section.
 type Rule struct {
 	Section string
@@ -61,13 +64,20 @@ func readStyleFile(stylePath string, createDefault bool) (string, error) {
 func readStyleFileWithDefault(stylePath string, createDefault bool, header string) (string, error) {
 	info, statErr := os.Lstat(stylePath)
 	if statErr != nil {
-		if os.IsNotExist(statErr) && createDefault {
-			if header == "" {
-				header = defaultHeader
+		if os.IsNotExist(statErr) {
+			if createDefault {
+				if header == "" {
+					header = defaultHeader
+				}
+				return header, nil
 			}
-			return header, nil
+			return "", ErrNoStyleFile
 		}
-		return "", statErr
+		var pe *os.PathError
+		if errors.As(statErr, &pe) {
+			return "", fmt.Errorf("cannot access %q: %w", stylePath, pe.Err)
+		}
+		return "", fmt.Errorf("cannot access %q: %w", stylePath, statErr)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return "", fmt.Errorf("refusing to follow symlink %q", stylePath)
@@ -198,6 +208,9 @@ func ForgetRule(stylePath, match string) (removedRule string, err error) {
 
 	raw, err := readStyleFile(stylePath, false)
 	if err != nil {
+		if errors.Is(err, ErrNoStyleFile) {
+			return "", fmt.Errorf("%w; add one with `relic learn \"<rule>\"`", ErrNoStyleFile)
+		}
 		return "", err
 	}
 
@@ -241,6 +254,9 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 
 	raw, err := readStyleFile(stylePath, false)
 	if err != nil {
+		if errors.Is(err, ErrNoStyleFile) {
+			return "", fmt.Errorf("%w; add one with `relic learn \"<rule>\"`", ErrNoStyleFile)
+		}
 		return "", err
 	}
 
@@ -331,10 +347,20 @@ func CountRules(styleMD string) int {
 
 // CheckBudget returns warning messages when STYLE.md exceeds recommended rule or line budgets.
 func CheckBudget(styleMD string) []string {
+	return CheckBudgetFor(styleMD, "relic forget")
+}
+
+// CheckBudgetFor returns warning messages when STYLE.md exceeds recommended rule or line budgets,
+// using forgetCmd in the pruning hint (defaults to "relic forget" when empty).
+func CheckBudgetFor(styleMD, forgetCmd string) []string {
+	cmd := strings.TrimSpace(forgetCmd)
+	if cmd == "" {
+		cmd = "relic forget"
+	}
 	var warnings []string
 	rules := CountRules(styleMD)
 	if rules > MaxRecommendedRules {
-		warnings = append(warnings, fmt.Sprintf("STYLE.md has %d rules (recommended <= %d); consider pruning with `relic forget`", rules, MaxRecommendedRules))
+		warnings = append(warnings, fmt.Sprintf("STYLE.md has %d rules (recommended <= %d); consider pruning with `%s`", rules, MaxRecommendedRules, cmd))
 	}
 	trimmed := strings.TrimSpace(strings.ReplaceAll(styleMD, "\r\n", "\n"))
 	if trimmed != "" {

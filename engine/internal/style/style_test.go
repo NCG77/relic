@@ -1,6 +1,7 @@
 package style
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,29 @@ func TestStyle_FullLifecycleAndSecurity(t *testing.T) {
 
 	if _, err := ForgetRule(stylePath, "anything"); err == nil {
 		t.Fatal("expected ForgetRule on missing STYLE.md to fail")
+	} else {
+		if !errors.Is(err, ErrNoStyleFile) {
+			t.Fatalf("expected ErrNoStyleFile from ForgetRule, got: %v", err)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "lstat") {
+			t.Fatalf("ForgetRule error must not expose raw lstat: %v", err)
+		}
+		if !strings.Contains(err.Error(), "relic learn") {
+			t.Fatalf("ForgetRule error should suggest relic learn, got: %v", err)
+		}
+	}
+	if _, err := ReplaceRule(stylePath, "old", "new", ""); err == nil {
+		t.Fatal("expected ReplaceRule on missing STYLE.md to fail")
+	} else {
+		if !errors.Is(err, ErrNoStyleFile) {
+			t.Fatalf("expected ErrNoStyleFile from ReplaceRule, got: %v", err)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "lstat") {
+			t.Fatalf("ReplaceRule error must not expose raw lstat: %v", err)
+		}
+		if !strings.Contains(err.Error(), "relic learn") {
+			t.Fatalf("ReplaceRule error should suggest relic learn, got: %v", err)
+		}
 	}
 	if _, err := AppendRule(stylePath, "General", "   -  "); err == nil {
 		t.Fatal("expected empty rule to be rejected")
@@ -100,6 +124,19 @@ func TestStyle_FullLifecycleAndSecurity(t *testing.T) {
 	}
 	if warnings := CheckBudget(bigRules.String()); len(warnings) == 0 {
 		t.Fatal("expected budget warnings when exceeding MaxRecommendedRules")
+	} else if !strings.Contains(warnings[0], "`relic forget`") {
+		t.Fatalf("expected global CheckBudget to suggest relic forget, got: %q", warnings[0])
+	}
+
+	scopedWarnings := CheckBudgetFor(bigRules.String(), "relic project style forget --project my-app")
+	if len(scopedWarnings) == 0 {
+		t.Fatal("expected scoped budget warnings when exceeding MaxRecommendedRules")
+	}
+	if !strings.Contains(scopedWarnings[0], "`relic project style forget --project my-app`") {
+		t.Fatalf("expected scoped forget command in warning, got: %q", scopedWarnings[0])
+	}
+	if strings.Contains(scopedWarnings[0], "`relic forget`") {
+		t.Fatalf("scoped warning must not suggest global relic forget, got: %q", scopedWarnings[0])
 	}
 
 	var bigLines strings.Builder

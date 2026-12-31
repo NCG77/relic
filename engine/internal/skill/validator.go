@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,6 +25,14 @@ const (
 
 func containsRelicMarker(content string) bool {
 	return strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker)
+}
+
+func unwrapPathErr(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return pe.Err
+	}
+	return err
 }
 
 var (
@@ -210,7 +219,7 @@ func validateProfiles(s *Skill) []ValidationError {
 func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("stat brain directory %q: %w", dir, err)
+		return nil, nil, fmt.Errorf("cannot access brain directory %q: %w", dir, unwrapPathErr(err))
 	}
 	if !info.IsDir() {
 		return nil, nil, fmt.Errorf("brain path %q is not a directory", dir)
@@ -228,7 +237,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		errs = append(errs, ValidationError{
 			File:    brain.AgentsPath,
 			Field:   "AGENTS.md",
-			Message: fmt.Sprintf("missing or unreadable AGENTS.md: %v", err),
+			Message: fmt.Sprintf("missing or unreadable AGENTS.md: %v", unwrapPathErr(err)),
 		})
 	} else if agentsInfo.Mode()&os.ModeSymlink != 0 {
 		errs = append(errs, ValidationError{
@@ -316,7 +325,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		errs = append(errs, ValidationError{
 			File:    brain.StylePath,
 			Field:   "STYLE.md",
-			Message: fmt.Sprintf("cannot stat STYLE.md: %v", statErr),
+			Message: fmt.Sprintf("cannot access STYLE.md: %v", unwrapPathErr(statErr)),
 		})
 	}
 
@@ -326,7 +335,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		errs = append(errs, ValidationError{
 			File:    skillsDir,
 			Field:   "skills",
-			Message: fmt.Sprintf("missing or unreadable skills directory: %v", err),
+			Message: fmt.Sprintf("missing or unreadable skills directory: %v", unwrapPathErr(err)),
 		})
 		return brain, errs, nil
 	}
@@ -443,7 +452,7 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 		return nil, []ValidationError{{
 			File:    projectsDir,
 			Field:   "projects",
-			Message: fmt.Sprintf("cannot stat projects directory: %v", err),
+			Message: fmt.Sprintf("cannot access projects directory: %v", unwrapPathErr(err)),
 		}}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
@@ -507,7 +516,7 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 				errs = append(errs, ValidationError{
 					File:    docPath,
 					Field:   "projects",
-					Message: fmt.Sprintf("cannot stat %s: %v", doc, statErr),
+					Message: fmt.Sprintf("cannot access %s: %v", doc, unwrapPathErr(statErr)),
 				})
 				continue
 			}
