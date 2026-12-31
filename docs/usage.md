@@ -402,7 +402,7 @@ git tag v0.1.1
 git push origin v0.1.1
 ```
 
-*(Ensure **Settings → Actions → General → Workflow permissions** allows read and write permissions for workflows on GitHub.)*
+*(Keep **Settings → Actions → General → Workflow permissions** set to **Read repository contents and packages permissions** (read-only); `.github/workflows/release.yml` runs the `build` job with `contents: read` and grants `contents: write` only to the `publish` job.)*
 
 ---
 

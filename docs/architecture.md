@@ -106,7 +106,7 @@ Wraps the local `git` CLI with:
 - `workflows/ci.yml`: Least-privilege (`contents: read`) cross-platform matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `go vet`, `go test -v -race -count=1 ./...` on Linux/macOS (`go test -v -count=1 ./...` on Windows), `govulncheck` on Linux, `go build`, and `validate ../starter-brain`.
 - `workflows/codeql.yml`: Custom CodeQL workflow (`security-extended` queries) scanning `go` and `actions` on push, PR, and weekly schedule.
 - `dependabot.yml`: Weekly update checks for Go modules (`/engine`) and GitHub Actions (`/`).
-- `workflows/release.yml`: Tag-triggered (`v*`, `contents: write`) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w -X main.version=${VERSION}"`, and SHA-256 `checksums.txt`.
+- `workflows/release.yml`: Tag-triggered (`v*`, top-level `contents: read` with `contents: write` scoped to the `publish` job) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w -X main.version=${VERSION}"`, and SHA-256 `checksums.txt`.
 
 ## References
 
