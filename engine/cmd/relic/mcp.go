@@ -464,12 +464,12 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			changedFiles = append(changedFiles, p)
 		}
 
-		for _, dec := range in.Decisions {
-			p, added, dErr := project.AppendDecision(brain.Dir, slug, dec, in.Agent)
+		if len(in.Decisions) > 0 {
+			p, added, dErr := project.AppendDecisions(brain.Dir, slug, in.Decisions, in.Agent)
 			if dErr != nil {
 				return nil, nil, dErr
 			}
-			if added {
+			if added > 0 {
 				changedFiles = append(changedFiles, p)
 			}
 		}
@@ -487,22 +487,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			if section == "" {
 				section = "General"
 			}
-			var lastStylePath string
-			for _, rule := range in.StyleRules {
-				p, added, rErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
-				if rErr != nil {
-					return nil, nil, rErr
-				}
-				lastStylePath = p
-				if added {
-					changedFiles = append(changedFiles, p)
-				}
+			p, added, styleContent, rErr := project.AppendStyleRules(brain.Dir, slug, section, in.StyleRules)
+			if rErr != nil {
+				return nil, nil, rErr
 			}
-			if lastStylePath != "" {
-				if updated, readErr := os.ReadFile(lastStylePath); readErr == nil {
-					styleWarnings = style.CheckBudget(string(updated))
-				}
+			if added > 0 {
+				changedFiles = append(changedFiles, p)
 			}
+			styleWarnings = style.CheckBudget(styleContent)
 		}
 
 		if len(changedFiles) == 0 {

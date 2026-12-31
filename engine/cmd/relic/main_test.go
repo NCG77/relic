@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -713,4 +714,104 @@ func TestCLI_ProjectLifecycleAndExport(t *testing.T) {
 	if strings.Contains(string(fileBytes), "Personal Coding Style") || !strings.Contains(string(fileBytes), "Build API") {
 		t.Fatalf("unexpected --project-only export:\n%s", string(fileBytes))
 	}
+}
+
+func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "batch-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	projDir := t.TempDir()
+	runTestGit(t, projDir, "init")
+
+	// Batched decisions and style rules including intra-batch duplicates.
+	saveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":       "batch-api",
+			"project_dir":   projDir,
+			"decisions":     []string{"Use gRPC for internal calls", "use grpc for internal calls", "Store sessions in Redis"},
+			"style_section": "Go",
+			"style_rules":   []string{"Wrap errors with %w.", "WRAP ERRORS WITH %W.", "Use context.Context as first parameter."},
+			"agent":         "claude",
+		},
+	})
+	if err != nil || !strings.Contains(firstMCPText(saveRes), "local git commit") {
+		t.Fatalf("batched save_project_context failed: err=%v text=%q", err, firstMCPText(saveRes))
+	}
+
+	decisionsData, err := os.ReadFile(filepath.Join(brainDir, "projects", "batch-api", "DECISIONS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(decisionsData), "Use gRPC for internal calls") != 1 || !strings.Contains(string(decisionsData), "Store sessions in Redis") {
+		t.Fatalf("unexpected DECISIONS.md:\n%s", string(decisionsData))
+	}
+
+	styleData, err := os.ReadFile(filepath.Join(brainDir, "projects", "batch-api", "STYLE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(styleData), "Wrap errors with %w.") != 1 || !strings.Contains(string(styleData), "Use context.Context as first parameter.") {
+		t.Fatalf("unexpected STYLE.md:\n%s", string(styleData))
+	}
+
+	// Re-submitting all duplicates should return a no-op message.
+	dupRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":       "batch-api",
+			"project_dir":   projDir,
+			"decisions":     []string{"Use gRPC for internal calls"},
+			"style_section": "Go",
+			"style_rules":   []string{"Wrap errors with %w."},
+		},
+	})
+	if err != nil || !strings.Contains(firstMCPText(dupRes), "No new changes needed") {
+		t.Fatalf("all-duplicate save_project_context: err=%v text=%q", err, firstMCPText(dupRes))
+	}
+
+	// Submitting >40 style rules triggers budget warning from returned content.
+	manyRules := make([]string, 42)
+	for i := range manyRules {
+		manyRules[i] = fmt.Sprintf("Follow project convention number %02d.", i+1)
+	}
+	budgetRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":       "batch-api",
+			"project_dir":   projDir,
+			"style_section": "Go",
+			"style_rules":   manyRules,
+		},
+	})
+	if err != nil || !strings.Contains(firstMCPText(budgetRes), "Budget warning:") {
+		t.Fatalf("expected budget warning on >40 rules: err=%v text=%q", err, firstMCPText(budgetRes))
+	}
+
+	cancel()
+	<-serverErr
 }
