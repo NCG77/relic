@@ -21,7 +21,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
 | `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
-| `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
+| `validate` | `relic validate [dir] [--strict]` | Defaults to active brain if `[dir]` omitted; `--strict` enforces file budgets, strict frontmatter, and relative links |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
 | `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
 | `version` | `relic version` | Aliases: `-v`, `--version` |
@@ -265,11 +265,20 @@ relic validate
 relic validate ./my-brain
 relic validate .
 
+# Run stricter brain linting (budgets, strict SKILL.md frontmatter, broken relative links)
+relic validate --strict
+relic validate --strict ./my-brain
+
 # Compile static bundles: brain-full.md, llms.txt (with ## Projects), profiles/*.md, projects/*.md
 relic compile
 relic compile ./my-brain --out dist
 relic compile ./my-brain -o build/brain
 ```
+
+When `--strict` is passed, `relic validate` enforces all baseline checks plus:
+- **Context budgets (lines & ~4-char estimated tokens)**: `AGENTS.md` (≤ 200 lines / 2,500 tokens), `STYLE.md` (≤ 100 lines / 40 rules / 1,500 tokens), each `skills/*/SKILL.md` (≤ 300 lines / 3,500 tokens), and each `projects/*/*.md` memory file (≤ 200 lines / 2,500 tokens).
+- **Strict `SKILL.md` frontmatter**: rejects unknown or duplicate YAML keys, non-mapping frontmatter, invalid scalar/list types, duplicate `profiles`, and descriptions outside 10–512 characters.
+- **Broken relative Markdown links**: resolves relative links and reference definitions across `AGENTS.md`, `STYLE.md`, `skills/*`, and `projects/*` (ignoring external URLs, `mailto:`, anchor-only `#...` links, fenced code blocks, and inline code spans) and flags missing or out-of-brain targets with file paths and line numbers.
 
 ---
 

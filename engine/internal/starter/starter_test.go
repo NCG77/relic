@@ -22,6 +22,9 @@ func TestCopyTo_ProducesValidBrain(t *testing.T) {
 	if err != nil || len(valErrs) > 0 {
 		t.Fatalf("embedded starter-brain failed validation: err=%v valErrs=%v", err, valErrs)
 	}
+	if _, strictErrs, strictErr := skill.ValidateBrainDirStrict(dest, skill.DefaultStrictOptions()); strictErr != nil || len(strictErrs) > 0 {
+		t.Fatalf("embedded starter-brain failed strict validation: err=%v valErrs=%v", strictErr, strictErrs)
+	}
 	if len(brain.Skills) != 3 {
 		t.Fatalf("expected 3 skills, got %d", len(brain.Skills))
 	}

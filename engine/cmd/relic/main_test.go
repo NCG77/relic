@@ -1071,3 +1071,77 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_ValidateStrictAndBackwardCompat(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	// 1. Valid starter-brain passes both default and --strict (flag before or after dir).
+	brainDir := filepath.Join(t.TempDir(), "starter-copy")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Valid brain:") {
+		t.Fatalf("unexpected default validate output: %q", stdout.String())
+	}
+
+	for _, args := range [][]string{
+		{"validate", "--strict", brainDir},
+		{"validate", brainDir, "--strict"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) failed: code=%d stderr=%s", args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Valid brain (strict):") {
+			t.Fatalf("run(%v) unexpected stdout: %q", args, stdout.String())
+		}
+	}
+
+	// 2. A brain with a broken link and unknown frontmatter key passes default validate
+	//    (backward-compatible) but fails --strict with clear diagnostics.
+	strictFailDir := filepath.Join(t.TempDir(), "strict-fail")
+	writeCLIFile(t, filepath.Join(strictFailDir, "AGENTS.md"), "# Brain\n\nSee [Missing](./missing.md).\n")
+	writeCLIFile(t, filepath.Join(strictFailDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Short.\nprofile: [core]\n---\n\n# Alpha\n")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", strictFailDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("default validate should remain backward-compatible, got code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", "--strict", strictFailDir}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected strict validate exit code 1, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	errOut := stderr.String()
+	for _, want := range []string{"./missing.md", `unknown frontmatter key "profile"`, "description is too short"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("expected %q in strict stderr, got:\n%s", want, errOut)
+		}
+	}
+
+	// 3. Help and unknown flags.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", "--help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate --help exit code = %d", code)
+	}
+	if !strings.Contains(stdout.String(), "--strict") {
+		t.Fatalf("expected --strict in validate --help output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate", "--bogus"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit code 2 for unknown flag, got %d", code)
+	}
+}

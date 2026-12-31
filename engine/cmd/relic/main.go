@@ -796,18 +796,19 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic validate [dir]")
+	dirArg, strict, helpRequested, err := parseValidateArgs(args)
+	if helpRequested {
+		fmt.Fprintln(stdout, "Usage: relic validate [dir] [--strict]")
 		return 0
 	}
-	if len(args) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic validate [dir]")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\nUsage: relic validate [dir] [--strict]\n", err)
 		return 2
 	}
 
 	var dir string
-	if len(args) == 1 {
-		resolved, err := config.ResolveBrainSubdir(args[0], "")
+	if dirArg != "" {
+		resolved, err := config.ResolveBrainSubdir(dirArg, "")
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -822,7 +823,15 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		dir = entry.EffectiveBrainDir()
 	}
 
-	brain, valErrs, err := skill.ValidateBrainDir(dir)
+	var (
+		brain   *skill.Brain
+		valErrs []skill.ValidationError
+	)
+	if strict {
+		brain, valErrs, err = skill.ValidateBrainDirStrict(dir, skill.DefaultStrictOptions())
+	} else {
+		brain, valErrs, err = skill.ValidateBrainDir(dir)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -836,9 +845,37 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if strict {
+		fmt.Fprintf(stdout, "Valid brain (strict): %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
+		return 0
+	}
+
 	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
 	printBudgetWarnings(stderr, brain.StyleMD)
 	return 0
+}
+
+func parseValidateArgs(args []string) (dir string, strict, help bool, err error) {
+	var positional []string
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			return "", false, true, nil
+		case arg == "--strict":
+			strict = true
+		case strings.HasPrefix(arg, "-"):
+			return "", false, false, fmt.Errorf("unknown flag %q", arg)
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) > 1 {
+		return "", false, false, fmt.Errorf("unexpected extra argument %q", positional[1])
+	}
+	if len(positional) == 1 {
+		dir = positional[0]
+	}
+	return dir, strict, false, nil
 }
 
 func runCompile(args []string, stdout, stderr io.Writer) int {
@@ -979,7 +1016,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
 	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
-	fmt.Fprintln(w, "  relic validate [dir]")
+	fmt.Fprintln(w, "  relic validate [dir] [--strict]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
 	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
 	fmt.Fprintln(w, "  relic version")

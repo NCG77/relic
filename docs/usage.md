@@ -387,6 +387,9 @@ relic sync --project --profile coding
 # Validate AGENTS.md, optional STYLE.md, skills/*/SKILL.md, and optional projects/*/
 relic validate ./my-brain
 
+# Run strict linting (token/line budgets, strict SKILL.md frontmatter, broken relative links)
+relic validate --strict ./my-brain
+
 # Compile portable Markdown bundles (brain-full.md, llms.txt with ## Projects, profiles/*.md, projects/*.md)
 relic compile ./my-brain --out dist
 ```

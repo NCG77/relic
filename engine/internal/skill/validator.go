@@ -33,19 +33,23 @@ var (
 	projectDocFiles    = []string{"STATUS.md", "PLAN.md", "DECISIONS.md", "STYLE.md"}
 )
 
-// ValidationError describes a single Agent Skills Spec violation for a skill or brain.
+// ValidationError describes a single Agent Skills Spec or strict lint violation for a skill or brain.
 type ValidationError struct {
 	Skill   string
 	File    string
+	Line    int
 	Field   string
 	Message string
 }
 
-// Error formats the validation failure with its file, skill, and field context.
+// Error formats the validation failure with its file, optional line number, skill, and field context.
 func (e ValidationError) Error() string {
 	location := e.File
 	if location == "" {
 		location = e.Skill
+	}
+	if location != "" && e.Line > 0 {
+		location = fmt.Sprintf("%s:%d", location, e.Line)
 	}
 	if location != "" && e.Field != "" {
 		return fmt.Sprintf("%s [%s]: %s", location, e.Field, e.Message)
