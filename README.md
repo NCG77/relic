@@ -20,6 +20,7 @@ Your Brain Repo (or NCG77/relic starter-brain blueprint)
   ├──► relic project init / status / plan / decide / style / export ──► brain-backed shared project memory (projects/<slug>/)
   ├──► relic learn / forget / replace                    ──► manages STYLE.md + local git commit
   ├──► relic pull [--dry-run] / relic push               ──► previews & pulls diffs or pushes to GitHub
+  ├──► relic doctor [--dir <path>] [--json]              ──► read-only integrity audit of $RELIC_HOME, brain git, & synced repos
   └──► relic mcp [--allow-writes]                        ──► local stdio MCP server (read-only by default)
 ```
 
@@ -227,6 +228,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |
 | `relic pull [--dry-run]` / `relic push` / `relic status` | Preview/apply remote diffs, push local commits, or inspect pinned commit & budget |
 | `relic validate [dir]` | Validate `AGENTS.md`, optional `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/*/` |
+| `relic doctor [--dir <path>] [--json]` | Read-only self-check & integrity audit of `$RELIC_HOME`, brain git health, symlinks, managed blocks, and `sync-state.json` |
 | `relic compile [dir] [--out <dir>]` | Compile `brain-full.md`, `llms.txt`, `profiles/*.md`, and `projects/*.md` (`-o`, default `dist`) |
 | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | Run the local stdio MCP server (read-only by default; `-b`) |
 | `relic version` | Print CLI version (`-v`, `--version`) |

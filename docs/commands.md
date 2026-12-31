@@ -22,6 +22,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `push` | `relic push` | Pushes local commits in active brain to remote |
 | `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
+| `doctor` | `relic doctor [--dir <path>] [--json]` | Strictly read-only integrity audit of `$RELIC_HOME`, brain git health, symlinks, managed blocks, and `sync-state.json` |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
 | `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
 | `version` | `relic version` | Aliases: `-v`, `--version` |
@@ -255,7 +256,7 @@ relic forget "Keep control flow flat"
 
 ---
 
-## Validate & Compile
+## Validate, Doctor & Compile
 
 ```bash
 # Validate active brain
@@ -265,11 +266,18 @@ relic validate
 relic validate ./my-brain
 relic validate .
 
+# Run a read-only self-check and integrity audit of $RELIC_HOME, active brain git health, and synced repos
+relic doctor
+relic doctor --dir ./my-project
+relic doctor --json
+
 # Compile static bundles: brain-full.md, llms.txt (with ## Projects), profiles/*.md, projects/*.md
 relic compile
 relic compile ./my-brain --out dist
 relic compile ./my-brain -o build/brain
 ```
+
+`relic doctor` is strictly read-only and exits non-zero (`1`) when critical integrity failures are found (such as broken/unexpected symlinks, tampered/unbalanced `<!-- relic:start -->` / `<!-- relic:end -->` blocks, malformed config/sync-state, or missing/unreadable brain paths). Warnings (such as dirty brain working trees, detached `HEAD`, or stale `sync-state.json` entries) are reported in the summary without failing the exit code.
 
 ---
 

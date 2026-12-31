@@ -176,6 +176,39 @@ func HeadCommit(dir string) string {
 	return out
 }
 
+// IsDetachedHEAD reports whether dir is in a detached HEAD state.
+// Unborn branches (fresh repositories with no commits yet) are not considered detached.
+func IsDetachedHEAD(dir string) (bool, error) {
+	out, err := runGit(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		// On an unborn branch (no commits yet), symbolic-ref still succeeds while rev-parse fails.
+		if _, symErr := runGit(dir, "symbolic-ref", "--short", "HEAD"); symErr == nil {
+			return false, nil
+		}
+		return false, err
+	}
+	return out == "HEAD", nil
+}
+
+// DirtyFiles returns non-empty porcelain status entries for uncommitted or untracked changes in dir.
+func DirtyFiles(dir string) ([]string, error) {
+	out, err := runGit(dir, "status", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		return nil, nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, nil
+}
+
 // CloneOrPull clones repoURL into destDir (with optional branch) when missing.
 // When already cloned, it stays pinned at the current commit unless forcePull is true.
 func CloneOrPull(repoURL, destDir, branch string, forcePull bool) (cloned, pulled bool, err error) {

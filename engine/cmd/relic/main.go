@@ -66,6 +66,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStatus(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(args[1:], stdout, stderr)
 	case "compile":
 		return runCompile(args[1:], stdout, stderr)
 	case "mcp":
@@ -980,6 +982,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
 	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
 	fmt.Fprintln(w, "  relic validate [dir]")
+	fmt.Fprintln(w, "  relic doctor [--dir <path>] [--json]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
 	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
 	fmt.Fprintln(w, "  relic version")

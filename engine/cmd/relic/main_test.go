@@ -1071,3 +1071,79 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_DoctorHealthyAndFailureAndJSON(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "doctor-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit=%d stderr=%s", code, stderr.String())
+	}
+	initGitRepo(t, brainDir)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use exit=%d stderr=%s", code, stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init project failed: %v\n%s", err, string(out))
+	}
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync exit=%d stderr=%s", code, stderr.String())
+	}
+
+	// Healthy text output
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor healthy exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Summary:") || !strings.Contains(stdout.String(), "0 failure(s)") {
+		t.Fatalf("unexpected doctor text output:\n%s", stdout.String())
+	}
+
+	// Healthy JSON output with --dir
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--dir", projectDir, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --json exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"fail": 0`) || !strings.Contains(stdout.String(), `"active_brain"`) {
+		t.Fatalf("unexpected doctor --json output:\n%s", stdout.String())
+	}
+
+	// Tamper managed block in AGENTS.md -> doctor must exit non-zero (1)
+	if err := os.WriteFile(filepath.Join(projectDir, "AGENTS.md"), []byte("<!-- relic:start -->\nbroken without end\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit code 1 on tampered managed block, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "[FAIL] managed-blocks") {
+		t.Fatalf("expected FAIL managed-blocks finding, got:\n%s", stdout.String())
+	}
+
+	// Help and unknown flag handling
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("doctor --help exit=%d", code)
+	}
+	if code := run([]string{"doctor", "--bogus"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("doctor --bogus exit=%d, want 2", code)
+	}
+}

@@ -315,6 +315,59 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 	})
 }
 
+func TestIsDetachedHEADAndDirtyFiles(t *testing.T) {
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	// Unborn branch should not be reported as detached.
+	detached, err := IsDetachedHEAD(repo)
+	if err != nil {
+		t.Fatalf("IsDetachedHEAD(unborn) error: %v", err)
+	}
+	if detached {
+		t.Fatal("expected unborn branch not to be detached")
+	}
+
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n")
+	dirty, err := DirtyFiles(repo)
+	if err != nil {
+		t.Fatalf("DirtyFiles(untracked) error: %v", err)
+	}
+	if len(dirty) != 1 {
+		t.Fatalf("expected 1 dirty file, got %v", dirty)
+	}
+
+	runTestGit(t, repo, "add", "AGENTS.md")
+	runTestGit(t, repo, "commit", "-m", "initial")
+
+	dirty, err = DirtyFiles(repo)
+	if err != nil {
+		t.Fatalf("DirtyFiles(clean) error: %v", err)
+	}
+	if len(dirty) != 0 {
+		t.Fatalf("expected clean working tree, got %v", dirty)
+	}
+
+	detached, err = IsDetachedHEAD(repo)
+	if err != nil {
+		t.Fatalf("IsDetachedHEAD(attached) error: %v", err)
+	}
+	if detached {
+		t.Fatal("expected attached branch not to be detached")
+	}
+
+	runTestGit(t, repo, "checkout", "--detach", "HEAD")
+	detached, err = IsDetachedHEAD(repo)
+	if err != nil {
+		t.Fatalf("IsDetachedHEAD(detached) error: %v", err)
+	}
+	if !detached {
+		t.Fatal("expected detached HEAD to be reported true")
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
