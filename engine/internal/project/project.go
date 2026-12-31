@@ -487,50 +487,79 @@ func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 // AppendDecision adds a dated single-line bullet to <brainDir>/projects/<slug>/DECISIONS.md,
 // skipping case-insensitive duplicate decision text (ignoring date/agent suffix).
 func AppendDecision(brainDir, slug, text, agent string) (path string, added bool, err error) {
-	cleaned, err := sanitizeBullet(text)
-	if err != nil {
-		return "", false, err
+	p, count, err := AppendDecisions(brainDir, slug, []string{text}, agent)
+	return p, count > 0, err
+}
+
+// AppendDecisions adds one or more dated single-line bullets to <brainDir>/projects/<slug>/DECISIONS.md
+// in a single read/deduplicate/write pass, skipping case-insensitive duplicates against existing
+// entries and earlier items in texts.
+func AppendDecisions(brainDir, slug string, texts []string, agent string) (path string, added int, err error) {
+	if len(texts) == 0 {
+		return "", 0, nil
+	}
+	cleaned := make([]string, len(texts))
+	for i, raw := range texts {
+		c, err := sanitizeBullet(raw)
+		if err != nil {
+			return "", 0, err
+		}
+		cleaned[i] = c
 	}
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
-		return "", false, err
+		return "", 0, err
 	}
 	target, err := FilePath(brainDir, slug, FileDecisions)
 	if err != nil {
-		return "", false, err
+		return "", 0, err
 	}
 
 	existing, err := readOptionalFile(target)
 	if err != nil {
-		return "", false, err
+		return "", 0, err
 	}
 	if strings.TrimSpace(existing) == "" {
 		existing = fmt.Sprintf("# Project Decisions: %s\n", slug)
 	}
 
-	lowerTarget := strings.ToLower(cleaned)
+	seen := make(map[string]struct{})
 	for _, line := range strings.Split(existing, "\n") {
-		if body, ok := extractDecisionBody(line); ok && strings.ToLower(body) == lowerTarget {
-			return target, false, nil
+		if body, ok := extractDecisionBody(line); ok {
+			seen[strings.ToLower(body)] = struct{}{}
 		}
 	}
 
 	datePrefix := time.Now().UTC().Format("2006-01-02")
-	entry := fmt.Sprintf("- [%s] %s", datePrefix, cleaned)
+	agentSuffix := ""
 	if a := sanitizeMeta(agent); a != "" {
-		entry += fmt.Sprintf(" (%s)", a)
+		agentSuffix = fmt.Sprintf(" (%s)", a)
 	}
 
-	updated := strings.TrimRight(existing, "\n") + "\n\n" + entry + "\n"
-	if strings.Contains(existing, "\n- ") {
-		updated = strings.TrimRight(existing, "\n") + "\n" + entry + "\n"
+	var entries []string
+	for _, c := range cleaned {
+		lower := strings.ToLower(c)
+		if _, exists := seen[lower]; exists {
+			continue
+		}
+		seen[lower] = struct{}{}
+		entries = append(entries, fmt.Sprintf("- [%s] %s%s", datePrefix, c, agentSuffix))
 	}
+	if len(entries) == 0 {
+		return target, 0, nil
+	}
+
+	sep := "\n\n"
+	if strings.Contains(existing, "\n- ") {
+		sep = "\n"
+	}
+	updated := strings.TrimRight(existing, "\n") + sep + strings.Join(entries, "\n") + "\n"
 	if len(updated) > MaxBytes {
-		return "", false, fmt.Errorf("project decisions exceed maximum size of %d bytes", MaxBytes)
+		return "", 0, fmt.Errorf("project decisions exceed maximum size of %d bytes", MaxBytes)
 	}
 	if err := writeAtomic(target, updated); err != nil {
-		return "", false, err
+		return "", 0, err
 	}
-	return target, true, nil
+	return target, len(entries), nil
 }
 
 // StylePath returns <brainDir>/projects/<slug>/STYLE.md after symlink validation.
@@ -544,22 +573,26 @@ func StylePath(brainDir, slug string) (string, error) {
 // AppendStyleRule adds a single-line rule to the project's STYLE.md via internal/style,
 // initializing the file with a project-scoped header if it does not yet exist.
 func AppendStyleRule(brainDir, slug, section, rule string) (path string, added bool, err error) {
+	p, count, _, err := AppendStyleRules(brainDir, slug, section, []string{rule})
+	return p, count > 0, err
+}
+
+// AppendStyleRules adds one or more single-line rules to the project's STYLE.md in a single
+// symlink-checked read/deduplicate/write pass, returning the final STYLE.md content.
+func AppendStyleRules(brainDir, slug, section string, rules []string) (path string, added int, content string, err error) {
+	if len(rules) == 0 {
+		return "", 0, "", nil
+	}
 	p, err := StylePath(brainDir, slug)
 	if err != nil {
-		return "", false, err
+		return "", 0, "", err
 	}
-	if _, statErr := os.Lstat(p); os.IsNotExist(statErr) {
-		if writeErr := writeAtomic(p, fmt.Sprintf("# Project Code Style: %s\n", slug)); writeErr != nil {
-			return "", false, writeErr
-		}
-	} else if statErr != nil {
-		return "", false, fmt.Errorf("stat %q: %w", p, statErr)
-	}
-	added, err = style.AppendRule(p, section, rule)
+	header := fmt.Sprintf("# Project Code Style: %s\n", slug)
+	added, content, err = style.AppendRulesWithHeader(p, section, rules, header)
 	if err != nil {
-		return "", false, err
+		return "", 0, "", err
 	}
-	return p, added, nil
+	return p, added, content, nil
 }
 
 // RenderProject formats the non-empty files of ctx as a cohesive Markdown section.

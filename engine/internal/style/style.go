@@ -55,10 +55,17 @@ func sanitizeSection(section string) (string, error) {
 }
 
 func readStyleFile(stylePath string, createDefault bool) (string, error) {
+	return readStyleFileWithDefault(stylePath, createDefault, defaultHeader)
+}
+
+func readStyleFileWithDefault(stylePath string, createDefault bool, header string) (string, error) {
 	info, statErr := os.Lstat(stylePath)
 	if statErr != nil {
 		if os.IsNotExist(statErr) && createDefault {
-			return defaultHeader, nil
+			if header == "" {
+				header = defaultHeader
+			}
+			return header, nil
 		}
 		return "", statErr
 	}
@@ -114,28 +121,68 @@ func writeStyleAtomic(stylePath, content string) error {
 // AppendRule adds a bullet rule under section in stylePath (creating STYLE.md if absent).
 // It returns added=false when an equivalent rule already exists in the file.
 func AppendRule(stylePath, section, rule string) (added bool, err error) {
-	cleanRule, err := sanitizeRule(rule)
-	if err != nil {
-		return false, err
-	}
+	count, _, err := AppendRules(stylePath, section, []string{rule})
+	return count > 0, err
+}
+
+// AppendRules adds bullet rules under section in stylePath (creating STYLE.md if absent).
+// Duplicate rules (case-insensitive against existing file content or earlier batch entries) are skipped.
+// It returns the number of rules added and the final STYLE.md content.
+func AppendRules(stylePath, section string, rules []string) (added int, content string, err error) {
+	return AppendRulesWithHeader(stylePath, section, rules, defaultHeader)
+}
+
+// AppendRulesWithHeader behaves like AppendRules but uses header when initializing a missing or empty file.
+func AppendRulesWithHeader(stylePath, section string, rules []string, header string) (added int, content string, err error) {
 	cleanSection, err := sanitizeSection(section)
 	if err != nil {
-		return false, err
+		return 0, "", err
+	}
+	if len(rules) == 0 {
+		return 0, "", nil
+	}
+	cleanedRules := make([]string, len(rules))
+	for i, r := range rules {
+		c, err := sanitizeRule(r)
+		if err != nil {
+			return 0, "", err
+		}
+		cleanedRules[i] = c
 	}
 
-	raw, err := readStyleFile(stylePath, true)
+	if header == "" {
+		header = defaultHeader
+	}
+	raw, err := readStyleFileWithDefault(stylePath, true, header)
 	if err != nil {
-		return false, err
-	}
-	if hasRule(raw, cleanRule) {
-		return false, nil
+		return 0, "", err
 	}
 
-	updated := insertRuleIntoSection(raw, cleanSection, cleanRule)
-	if err := writeStyleAtomic(stylePath, updated); err != nil {
-		return false, err
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(raw, "\n") {
+		if text, ok := extractBulletText(line); ok {
+			seen[strings.ToLower(text)] = struct{}{}
+		}
 	}
-	return true, nil
+
+	var toAdd []string
+	for _, c := range cleanedRules {
+		lower := strings.ToLower(c)
+		if _, exists := seen[lower]; exists {
+			continue
+		}
+		seen[lower] = struct{}{}
+		toAdd = append(toAdd, c)
+	}
+	if len(toAdd) == 0 {
+		return 0, raw, nil
+	}
+
+	updated := insertRulesIntoSection(raw, cleanSection, toAdd, header)
+	if err := writeStyleAtomic(stylePath, updated); err != nil {
+		return 0, "", err
+	}
+	return len(toAdd), updated, nil
 }
 
 // ForgetRule removes a single matching bullet rule from stylePath.
@@ -311,21 +358,20 @@ func extractBulletText(line string) (string, bool) {
 	}
 }
 
-func hasRule(doc, rule string) bool {
-	target := strings.ToLower(strings.TrimSpace(rule))
-	for _, line := range strings.Split(doc, "\n") {
-		text, ok := extractBulletText(line)
-		if ok && strings.ToLower(text) == target {
-			return true
-		}
-	}
-	return false
+func insertRuleIntoSection(doc, section, rule string) string {
+	return insertRulesIntoSection(doc, section, []string{rule}, defaultHeader)
 }
 
-func insertRuleIntoSection(doc, section, rule string) string {
+func insertRulesIntoSection(doc, section string, rules []string, header string) string {
+	if len(rules) == 0 {
+		return doc
+	}
+	if header == "" {
+		header = defaultHeader
+	}
 	trimmedDoc := strings.TrimRight(doc, "\n")
 	if trimmedDoc == "" {
-		trimmedDoc = strings.TrimRight(defaultHeader, "\n")
+		trimmedDoc = strings.TrimRight(header, "\n")
 	}
 	lines := strings.Split(trimmedDoc, "\n")
 
@@ -341,9 +387,14 @@ func insertRuleIntoSection(doc, section, rule string) string {
 		}
 	}
 
-	bullet := "- " + rule
+	bullets := make([]string, len(rules))
+	for i, r := range rules {
+		bullets[i] = "- " + r
+	}
+
 	if sectionIdx == -1 {
-		lines = append(lines, "", "## "+section, "", bullet)
+		lines = append(lines, "", "## "+section, "")
+		lines = append(lines, bullets...)
 		return strings.Join(lines, "\n") + "\n"
 	}
 
@@ -360,12 +411,12 @@ func insertRuleIntoSection(doc, section, rule string) string {
 		insertAt--
 	}
 
-	out := make([]string, 0, len(lines)+2)
+	out := make([]string, 0, len(lines)+len(bullets)+1)
 	out = append(out, lines[:insertAt]...)
 	if insertAt == sectionIdx+1 {
 		out = append(out, "")
 	}
-	out = append(out, bullet)
+	out = append(out, bullets...)
 	out = append(out, lines[insertAt:]...)
 
 	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
