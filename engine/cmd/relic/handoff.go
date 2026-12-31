@@ -39,10 +39,13 @@ func runHandoff(args []string, stdout, stderr io.Writer) int {
 func printHandoffUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, `  relic handoff [show] [--dir <path>]`)
-	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--track] [--sync]`)
+	fmt.Fprintln(w, `  relic handoff save [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--dir <path>] [--replace] [--track] [--sync]`)
 	fmt.Fprintln(w, `  relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"`)
 	fmt.Fprintln(w, `  relic handoff clear [--dir <path>]`)
 	fmt.Fprintln(w, `  relic handoff path [--dir <path>]`)
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Notes:")
+	fmt.Fprintln(w, "  `handoff save` merges supplied sections into existing .relic/memory.md by default; pass --replace to overwrite the full snapshot.")
 }
 
 func resolveProjectDir(raw string) (string, error) {
@@ -125,7 +128,7 @@ func runHandoffPath(args []string, stdout, stderr io.Writer) int {
 func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var dirArg string
-	var track, doSync bool
+	var replace, track, doSync bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -134,6 +137,8 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		case isHelpFlag(arg):
 			printHandoffUsage(stdout)
 			return 0
+		case arg == "--replace":
+			replace = true
 		case arg == "--track":
 			track = true
 		case arg == "--sync":
@@ -212,7 +217,7 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := memory.Save(dir, entry)
+	savedPath, err := memory.Save(dir, entry, memory.SaveOptions{Replace: replace})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

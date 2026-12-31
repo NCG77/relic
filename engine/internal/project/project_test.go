@@ -427,3 +427,142 @@ func runGit(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
+
+func TestSaveStatus_MergeByDefaultAndReplace(t *testing.T) {
+	brainDir := t.TempDir()
+	projDir := t.TempDir()
+	runGit(t, projDir, "init")
+
+	if _, err := SaveStatus(brainDir, "demo", memory.Entry{
+		Goal:      "Initial goal",
+		Decisions: []string{"Use SQLite"},
+		Completed: []string{"Built parser"},
+		NextSteps: []string{"Add tests"},
+		Blockers:  []string{"Waiting on CI"},
+		Agent:     "antigravity",
+	}, projDir); err != nil {
+		t.Fatalf("initial SaveStatus error: %v", err)
+	}
+
+	// Partial update with only NextSteps preserves all other sections.
+	if _, err := SaveStatus(brainDir, "demo", memory.Entry{
+		NextSteps: []string{"Ship PR"},
+		Agent:     "claude",
+	}, projDir); err != nil {
+		t.Fatalf("partial SaveStatus error: %v", err)
+	}
+
+	ctx, exists, err := Read(brainDir, "demo")
+	if err != nil || !exists {
+		t.Fatalf("Read error: exists=%v err=%v", exists, err)
+	}
+	for _, want := range []string{
+		"# Project Status: demo",
+		"Initial goal",
+		"Use SQLite",
+		"Built parser",
+		"Ship PR",
+		"Waiting on CI",
+		"Agent: claude",
+	} {
+		if !strings.Contains(ctx.Status, want) {
+			t.Fatalf("merged STATUS.md missing %q:\n%s", want, ctx.Status)
+		}
+	}
+	if strings.Contains(ctx.Status, "Add tests") {
+		t.Fatalf("expected old Next Steps item to be replaced:\n%s", ctx.Status)
+	}
+
+	// Explicit Replace clears omitted sections.
+	if _, err := SaveStatus(brainDir, "demo", memory.Entry{
+		Goal: "Fresh milestone",
+	}, projDir, memory.SaveOptions{Replace: true}); err != nil {
+		t.Fatalf("replace SaveStatus error: %v", err)
+	}
+
+	ctx2, exists, err := Read(brainDir, "demo")
+	if err != nil || !exists {
+		t.Fatalf("Read after replace error: exists=%v err=%v", exists, err)
+	}
+	if !strings.Contains(ctx2.Status, "Fresh milestone") {
+		t.Fatalf("replaced STATUS.md missing new goal:\n%s", ctx2.Status)
+	}
+	for _, unwanted := range []string{"Initial goal", "Use SQLite", "Built parser", "Ship PR", "Waiting on CI"} {
+		if strings.Contains(ctx2.Status, unwanted) {
+			t.Fatalf("replaced STATUS.md should not contain %q:\n%s", unwanted, ctx2.Status)
+		}
+	}
+}
+
+func TestSavePlan_GuardScaffoldAppendReplaceAndConflict(t *testing.T) {
+	brainDir := t.TempDir()
+	if _, err := Init(brainDir, "demo"); err != nil {
+		t.Fatalf("Init error: %v", err)
+	}
+
+	// First real write over Init's default PLAN.md scaffold succeeds without Replace.
+	planPath, err := SavePlan(brainDir, "demo", "## Phase 1\n\n- Build core\n", false)
+	if err != nil {
+		t.Fatalf("first SavePlan over default scaffold failed: %v", err)
+	}
+	beforeData, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unflagged write over populated PLAN.md must fail without modifying the file.
+	if _, err := SavePlan(brainDir, "demo", "## Phase 2\n\n- Overwrite attempt\n", false); err == nil {
+		t.Fatal("expected unflagged SavePlan on populated PLAN.md to fail")
+	} else if !strings.Contains(err.Error(), "--append") || !strings.Contains(err.Error(), "--replace") {
+		t.Fatalf("expected error mentioning --append and --replace, got: %v", err)
+	}
+	afterFailedData, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterFailedData) != string(beforeData) {
+		t.Fatalf("PLAN.md was modified on rejected write:\n%s", string(afterFailedData))
+	}
+
+	// Combining Append and Replace must fail.
+	if _, err := SavePlanWithOptions(brainDir, "demo", "Conflict", PlanOptions{Append: true, Replace: true}); err == nil {
+		t.Fatal("expected combining Append and Replace to fail")
+	}
+
+	// Append succeeds and retains prior content.
+	if _, err := SavePlanWithOptions(brainDir, "demo", "## Phase 2\n\n- Add tests\n", PlanOptions{Append: true}); err != nil {
+		t.Fatalf("SavePlanWithOptions Append error: %v", err)
+	}
+	appendedData, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(appendedData), "Build core") || !strings.Contains(string(appendedData), "Add tests") {
+		t.Fatalf("unexpected appended PLAN.md:\n%s", string(appendedData))
+	}
+
+	// Replace succeeds and overwrites prior content.
+	if _, err := SavePlanWithOptions(brainDir, "demo", "## New Plan\n\n- Clean start\n", PlanOptions{Replace: true}); err != nil {
+		t.Fatalf("SavePlanWithOptions Replace error: %v", err)
+	}
+	replacedData, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(replacedData), "Build core") || !strings.Contains(string(replacedData), "Clean start") {
+		t.Fatalf("unexpected replaced PLAN.md:\n%s", string(replacedData))
+	}
+
+	// A modified scaffold (non-empty content added under Architecture) is NOT treated as empty.
+	modifiedScaffold := "# Project Plan: demo2\n\n## Architecture\n\n- Modular Go engine\n\n## Roadmap\n"
+	plan2Path, err := FilePath(brainDir, "demo2", FilePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(plan2Path, modifiedScaffold); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SavePlan(brainDir, "demo2", "## Unflagged\n", false); err == nil {
+		t.Fatal("expected modified scaffold PLAN.md not to be treated as empty")
+	}
+}

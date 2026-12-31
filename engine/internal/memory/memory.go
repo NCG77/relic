@@ -53,6 +53,11 @@ type Entry struct {
 	UpdatedAt time.Time
 }
 
+// SaveOptions controls how Save writes to .relic/memory.md or STATUS.md.
+type SaveOptions struct {
+	Replace bool
+}
+
 // Path returns <projectDir>/.relic/memory.md.
 func Path(projectDir string) string {
 	return filepath.Join(filepath.Clean(projectDir), DirName, FileName)
@@ -85,8 +90,103 @@ func Read(projectDir string) (string, bool, error) {
 	return string(data), true, nil
 }
 
+// Parse extracts the five canonical handoff sections and optional metadata
+// from an existing .relic/memory.md or STATUS.md Markdown document.
+func Parse(content string) Entry {
+	var entry Entry
+	norm := strings.TrimPrefix(content, "\uFEFF")
+	norm = strings.ReplaceAll(norm, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+
+	lines := strings.Split(norm, "\n")
+	currentSection := ""
+	var goalLines []string
+
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+
+		if currentSection == "" && strings.HasPrefix(trimmed, "> ") {
+			parseMetaLine(strings.TrimPrefix(trimmed, "> "), &entry)
+			continue
+		}
+
+		if strings.HasPrefix(trimmed, "# ") && !strings.HasPrefix(trimmed, "## ") {
+			currentSection = ""
+			continue
+		}
+
+		if strings.HasPrefix(trimmed, "## ") {
+			heading := strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
+			currentSection = matchCanonicalSection(heading)
+			continue
+		}
+
+		switch currentSection {
+		case SectionGoal:
+			goalLines = append(goalLines, rawLine)
+		case SectionDecisions:
+			if item, ok := parseBulletLine(trimmed); ok {
+				entry.Decisions = append(entry.Decisions, item)
+			}
+		case SectionCompleted:
+			if item, ok := parseBulletLine(trimmed); ok {
+				entry.Completed = append(entry.Completed, item)
+			}
+		case SectionNext:
+			if item, ok := parseBulletLine(trimmed); ok {
+				entry.NextSteps = append(entry.NextSteps, item)
+			}
+		case SectionBlockers:
+			if item, ok := parseBulletLine(trimmed); ok {
+				entry.Blockers = append(entry.Blockers, item)
+			}
+		}
+	}
+
+	if len(goalLines) > 0 {
+		entry.Goal = strings.TrimSpace(strings.Join(goalLines, "\n"))
+	}
+	return entry
+}
+
+// Merge overlays non-empty sections from update onto base, preserving omitted
+// canonical sections from base while refreshing UpdatedAt.
+func Merge(base, update Entry) Entry {
+	merged := base
+
+	if strings.TrimSpace(update.Goal) != "" {
+		merged.Goal = update.Goal
+	}
+	if len(update.Decisions) > 0 {
+		merged.Decisions = update.Decisions
+	}
+	if len(update.Completed) > 0 {
+		merged.Completed = update.Completed
+	}
+	if len(update.NextSteps) > 0 {
+		merged.NextSteps = update.NextSteps
+	}
+	if len(update.Blockers) > 0 {
+		merged.Blockers = update.Blockers
+	}
+	if strings.TrimSpace(update.Agent) != "" {
+		merged.Agent = update.Agent
+	}
+	if strings.TrimSpace(update.Branch) != "" {
+		merged.Branch = update.Branch
+	}
+	if !update.UpdatedAt.IsZero() {
+		merged.UpdatedAt = update.UpdatedAt
+	} else {
+		merged.UpdatedAt = time.Now().UTC()
+	}
+	return merged
+}
+
 // Save atomically writes a structured handoff snapshot to <projectDir>/.relic/memory.md.
-func Save(projectDir string, entry Entry) (string, error) {
+// By default, supplied sections are merged into existing content; pass SaveOptions{Replace: true}
+// to overwrite the full file with only the supplied fields.
+func Save(projectDir string, entry Entry, opts ...SaveOptions) (string, error) {
 	if err := checkNoSymlinks(projectDir); err != nil {
 		return "", err
 	}
@@ -101,6 +201,23 @@ func Save(projectDir string, entry Entry) (string, error) {
 			entry.Branch = b
 		}
 	}
+
+	replace := false
+	for _, opt := range opts {
+		if opt.Replace {
+			replace = true
+		}
+	}
+	if !replace {
+		existing, exists, err := Read(projectDir)
+		if err != nil {
+			return "", err
+		}
+		if exists && strings.TrimSpace(existing) != "" {
+			entry = Merge(Parse(existing), entry)
+		}
+	}
+
 	content := Render(entry)
 	if len(content) > MaxBytes {
 		return "", fmt.Errorf("project memory exceeds maximum size of %d bytes", MaxBytes)
@@ -401,6 +518,47 @@ func normalizeSection(raw string) string {
 			}
 		}
 		return strings.TrimSpace(raw)
+	}
+}
+
+func matchCanonicalSection(heading string) string {
+	trimmed := strings.TrimSpace(heading)
+	for _, s := range orderedSections {
+		if strings.EqualFold(s, trimmed) {
+			return s
+		}
+	}
+	return ""
+}
+
+func parseBulletLine(trimmed string) (string, bool) {
+	if trimmed == "" {
+		return "", false
+	}
+	s := trimmed
+	if strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") {
+		s = strings.TrimSpace(s[2:])
+	}
+	if s == "" || s == "-" || s == "*" {
+		return "", false
+	}
+	return s, true
+}
+
+func parseMetaLine(meta string, entry *Entry) {
+	for _, part := range strings.Split(meta, "|") {
+		p := strings.TrimSpace(part)
+		switch {
+		case strings.HasPrefix(p, "Updated:"):
+			raw := strings.TrimSpace(strings.TrimPrefix(p, "Updated:"))
+			if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+				entry.UpdatedAt = ts
+			}
+		case strings.HasPrefix(p, "Agent:"):
+			entry.Agent = strings.TrimSpace(strings.TrimPrefix(p, "Agent:"))
+		case strings.HasPrefix(p, "Branch:"):
+			entry.Branch = strings.TrimSpace(strings.TrimPrefix(p, "Branch:"))
+		}
 	}
 }
 

@@ -59,12 +59,16 @@ func printProjectUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
 	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
 	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
-	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
+	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--replace] [--push]`)
 	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
 	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"`)
-	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]`)
+	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append | --replace] [--push] ["<text>"]`)
 	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...`)
 	fmt.Fprintln(w, "  relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Notes:")
+	fmt.Fprintln(w, "  `project status` merges supplied sections into existing STATUS.md by default; pass --replace to overwrite the full snapshot.")
+	fmt.Fprintln(w, "  `project plan` refuses to overwrite non-empty PLAN.md unless --append or --replace is passed.")
 }
 
 func runProjectList(args []string, stdout, stderr io.Writer) int {
@@ -299,7 +303,7 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var projectArg, dirArg string
-	var push bool
+	var replace, push bool
 	hasWrite := false
 
 	for i := 0; i < len(args); i++ {
@@ -308,6 +312,8 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		case isHelpFlag(arg):
 			printProjectUsage(stdout)
 			return 0
+		case arg == "--replace":
+			replace = true
 		case arg == "--push":
 			push = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
@@ -392,6 +398,10 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !hasWrite {
+		if replace {
+			fmt.Fprintln(stderr, "error: --replace requires at least one of --goal, --decision, --done, --next, or --blocker")
+			return 2
+		}
 		ctx, exists, readErr := project.Read(brain.Dir, slug)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
@@ -405,7 +415,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SaveStatus(brain.Dir, slug, entry, dir)
+	savedPath, err := project.SaveStatus(brain.Dir, slug, entry, dir, memory.SaveOptions{Replace: replace})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -562,7 +572,7 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 
 func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, fileArg string
-	var appendMode, push bool
+	var appendMode, replaceMode, push bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -573,6 +583,8 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--append":
 			appendMode = true
+		case arg == "--replace":
+			replaceMode = true
 		case arg == "--push":
 			push = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
@@ -608,6 +620,11 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if appendMode && replaceMode {
+		fmt.Fprintln(stderr, "error: cannot combine --append and --replace")
+		return 2
+	}
+
 	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -626,6 +643,10 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	case len(positional) > 0:
 		content = strings.Join(positional, " ")
 	default:
+		if appendMode || replaceMode {
+			fmt.Fprintln(stderr, "error: --append and --replace require plan text or --file")
+			return 2
+		}
 		ctx, exists, readErr := project.Read(brain.Dir, slug)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
@@ -639,7 +660,10 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SavePlan(brain.Dir, slug, content, appendMode)
+	savedPath, err := project.SavePlanWithOptions(brain.Dir, slug, content, project.PlanOptions{
+		Append:  appendMode,
+		Replace: replaceMode,
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

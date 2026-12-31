@@ -1071,3 +1071,439 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_HandoffAndProjectMergeReplaceAndPlanGuard(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "guard-svc")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	// Usage text documents merge-by-default and --replace.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "--replace") {
+		t.Fatalf("handoff --help missing --replace: code=%d out=%q", code, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "--replace") || !strings.Contains(stdout.String(), "PLAN.md") {
+		t.Fatalf("project --help missing expected notes: code=%d out=%q", code, stdout.String())
+	}
+
+	// 1. Handoff save merges partial updates by default and supports --replace.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{
+		"handoff", "save", "--dir", projDir,
+		"--goal", "Old goal",
+		"--decision", "Use Go",
+		"--done", "Scaffolded CLI",
+		"--next", "Add merge logic",
+		"--blocker", "Need fixtures",
+		"--agent", "antigravity",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial handoff save failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "New goal"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("partial handoff save failed: code=%d err=%s", code, stderr.String())
+	}
+
+	memData, err := os.ReadFile(filepath.Join(projDir, ".relic", "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"New goal", "Use Go", "Scaffolded CLI", "Add merge logic", "Need fixtures"} {
+		if !strings.Contains(string(memData), want) {
+			t.Fatalf("partial handoff save missing %q:\n%s", want, string(memData))
+		}
+	}
+	if strings.Contains(string(memData), "Old goal") {
+		t.Fatalf("expected Old goal to be replaced:\n%s", string(memData))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--replace", "--goal", "Clean slate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("replace handoff save failed: code=%d err=%s", code, stderr.String())
+	}
+	memData, err = os.ReadFile(filepath.Join(projDir, ".relic", "memory.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(memData), "Clean slate") || strings.Contains(string(memData), "Use Go") || strings.Contains(string(memData), "Need fixtures") {
+		t.Fatalf("handoff save --replace did not overwrite snapshot:\n%s", string(memData))
+	}
+
+	// 2. Project status merges partial updates by default and supports --replace.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "init", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project init failed: code=%d err=%s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{
+		"project", "status", "--dir", projDir,
+		"--goal", "Build parser",
+		"--decision", "Zero deps",
+		"--done", "Added lexer",
+		"--next", "Write parser",
+		"--blocker", "Edge cases",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial project status failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--next", "Ship PR"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("partial project status failed: code=%d err=%s", code, stderr.String())
+	}
+	statusPath := filepath.Join(brainDir, "projects", "guard-svc", "STATUS.md")
+	statusData, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Build parser", "Zero deps", "Added lexer", "Ship PR", "Edge cases"} {
+		if !strings.Contains(string(statusData), want) {
+			t.Fatalf("partial project status missing %q:\n%s", want, string(statusData))
+		}
+	}
+	if strings.Contains(string(statusData), "Write parser") {
+		t.Fatalf("expected old Next Steps to be replaced:\n%s", string(statusData))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--replace"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("project status --replace without fields want exit 2, got %d", code)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--replace", "--goal", "Fresh sprint"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("replace project status failed: code=%d err=%s", code, stderr.String())
+	}
+	statusData, err = os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statusData), "Fresh sprint") || strings.Contains(string(statusData), "Zero deps") {
+		t.Fatalf("project status --replace did not overwrite snapshot:\n%s", string(statusData))
+	}
+
+	// 3. Project plan allows first write over Init scaffold, then guards overwrites.
+	planPath := filepath.Join(brainDir, "projects", "guard-svc", "PLAN.md")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "## Phase 1\n\n- Initial roadmap"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("first project plan over Init scaffold failed: code=%d err=%s", code, stderr.String())
+	}
+	planBefore, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "Accidental overwrite"}, &stdout, &stderr); code == 0 {
+		t.Fatal("expected unflagged project plan on populated PLAN.md to fail")
+	}
+	if !strings.Contains(stderr.String(), "--append") || !strings.Contains(stderr.String(), "--replace") {
+		t.Fatalf("expected stderr to mention --append and --replace, got: %q", stderr.String())
+	}
+	planAfterFail, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(planAfterFail) != string(planBefore) {
+		t.Fatalf("PLAN.md was modified on rejected CLI overwrite:\n%s", string(planAfterFail))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "--append", "--replace", "Conflict"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("project plan --append --replace want exit 2, got %d (stderr=%q)", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "--append", "## Phase 2\n\n- Follow-up"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project plan --append failed: code=%d err=%s", code, stderr.String())
+	}
+	planAppended, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(planAppended), "Initial roadmap") || !strings.Contains(string(planAppended), "Follow-up") {
+		t.Fatalf("unexpected appended PLAN.md:\n%s", string(planAppended))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "--replace", "## New Plan\n\n- Replaced"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project plan --replace failed: code=%d err=%s", code, stderr.String())
+	}
+	planReplaced, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(planReplaced), "Initial roadmap") || !strings.Contains(string(planReplaced), "Replaced") {
+		t.Fatalf("unexpected replaced PLAN.md:\n%s", string(planReplaced))
+	}
+}
+
+func TestMCP_MergeStatusReplaceAndPlanGuard(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "mcp-guard-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	// Verify MCP tool schemas expose replace and plan_replace.
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools error: %v", err)
+	}
+	schemaHasProp := func(tool *mcp.Tool, prop string) bool {
+		m, ok := tool.InputSchema.(map[string]any)
+		if !ok {
+			return false
+		}
+		props, ok := m["properties"].(map[string]any)
+		if !ok {
+			return false
+		}
+		_, exists := props[prop]
+		return exists
+	}
+	checkedMem, checkedCtx := false, false
+	for _, tool := range listed.Tools {
+		if tool.Name == "save_project_memory" {
+			checkedMem = true
+			if !schemaHasProp(tool, "replace") {
+				t.Fatalf("save_project_memory schema missing 'replace' property: %#v", tool.InputSchema)
+			}
+		}
+		if tool.Name == "save_project_context" {
+			checkedCtx = true
+			if !schemaHasProp(tool, "replace") || !schemaHasProp(tool, "plan_replace") {
+				t.Fatalf("save_project_context schema missing 'replace' or 'plan_replace': %#v", tool.InputSchema)
+			}
+		}
+	}
+	if !checkedMem || !checkedCtx {
+		t.Fatalf("expected both save_project_memory and save_project_context tools, got mem=%v ctx=%v", checkedMem, checkedCtx)
+	}
+
+	projDir := t.TempDir()
+	runTestGit(t, projDir, "init")
+
+	// 1. save_project_memory merges by default and supports replace: true.
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_memory",
+		Arguments: map[string]any{
+			"project_dir": projDir,
+			"goal":        "Initial MCP goal",
+			"decisions":   []string{"Decision A"},
+			"completed":   []string{"Done A"},
+			"next_steps":  []string{"Next A"},
+			"blockers":    []string{"Blocker A"},
+			"agent":       "antigravity",
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("initial save_project_memory failed: err=%v text=%q", err, firstMCPText(res))
+	}
+
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_memory",
+		Arguments: map[string]any{
+			"project_dir": projDir,
+			"goal":        "Updated MCP goal",
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("partial save_project_memory failed: err=%v text=%q", err, firstMCPText(res))
+	}
+
+	getMem, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_memory",
+		Arguments: map[string]any{"project_dir": projDir},
+	})
+	if err != nil {
+		t.Fatalf("get_project_memory failed: %v", err)
+	}
+	memText := firstMCPText(getMem)
+	for _, want := range []string{"Updated MCP goal", "Decision A", "Done A", "Next A", "Blocker A"} {
+		if !strings.Contains(memText, want) {
+			t.Fatalf("merged project memory missing %q:\n%s", want, memText)
+		}
+	}
+
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_memory",
+		Arguments: map[string]any{
+			"project_dir": projDir,
+			"goal":        "Replaced MCP goal",
+			"replace":     true,
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("replace save_project_memory failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	getMem2, _ := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_memory",
+		Arguments: map[string]any{"project_dir": projDir},
+	})
+	memText2 := firstMCPText(getMem2)
+	if !strings.Contains(memText2, "Replaced MCP goal") || strings.Contains(memText2, "Decision A") {
+		t.Fatalf("replace=true did not overwrite project memory:\n%s", memText2)
+	}
+
+	// 2. save_project_context merges STATUS.md by default, supports replace: true, and guards PLAN.md.
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":          "mcp-svc",
+			"project_dir":      projDir,
+			"goal":             "Ship v1",
+			"status_decisions": []string{"Use HTTP/2"},
+			"completed":        []string{"Built handler"},
+			"next_steps":       []string{"Add metrics"},
+			"blockers":         []string{"None"},
+			"plan":             "## Phase 1\n\n- Initial plan",
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("initial save_project_context failed: err=%v text=%q", err, firstMCPText(res))
+	}
+
+	// Partial status update preserves other STATUS.md sections.
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":     "mcp-svc",
+			"project_dir": projDir,
+			"next_steps":  []string{"Ship PR"},
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("partial save_project_context failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	statusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "mcp-svc", "file": "status"},
+	})
+	if err != nil {
+		t.Fatalf("get_project_context status failed: %v", err)
+	}
+	statusText := firstMCPText(statusRes)
+	for _, want := range []string{"Ship v1", "Use HTTP/2", "Built handler", "Ship PR", "None"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("merged STATUS.md missing %q:\n%s", want, statusText)
+		}
+	}
+
+	// replace: true overwrites STATUS.md.
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":     "mcp-svc",
+			"project_dir": projDir,
+			"goal":        "Ship v2",
+			"replace":     true,
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("replace save_project_context failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	statusRes2, _ := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "mcp-svc", "file": "status"},
+	})
+	if !strings.Contains(firstMCPText(statusRes2), "Ship v2") || strings.Contains(firstMCPText(statusRes2), "Use HTTP/2") {
+		t.Fatalf("replace=true did not overwrite STATUS.md:\n%s", firstMCPText(statusRes2))
+	}
+
+	// Unflagged plan write on populated PLAN.md fails.
+	unflaggedPlanRes, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":     "mcp-svc",
+			"project_dir": projDir,
+			"plan":        "## Overwrite attempt",
+		},
+	})
+	if callErr == nil && (unflaggedPlanRes == nil || !unflaggedPlanRes.IsError) {
+		t.Fatalf("expected unflagged plan overwrite over MCP to fail, got: %q", firstMCPText(unflaggedPlanRes))
+	}
+
+	// Combining plan_append and plan_replace fails.
+	conflictPlanRes, conflictErr := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":      "mcp-svc",
+			"project_dir":  projDir,
+			"plan":         "## Conflict",
+			"plan_append":  true,
+			"plan_replace": true,
+		},
+	})
+	if conflictErr == nil && (conflictPlanRes == nil || !conflictPlanRes.IsError) {
+		t.Fatalf("expected plan_append + plan_replace conflict to fail, got: %q", firstMCPText(conflictPlanRes))
+	}
+
+	// plan_replace: true overwrites PLAN.md.
+	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":      "mcp-svc",
+			"project_dir":  projDir,
+			"plan":         "## Phase 2\n\n- Replaced via MCP",
+			"plan_replace": true,
+		},
+	}); err != nil || (res != nil && res.IsError) {
+		t.Fatalf("plan_replace=true failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	planRes, _ := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "mcp-svc", "file": "plan"},
+	})
+	if strings.Contains(firstMCPText(planRes), "Initial plan") || !strings.Contains(firstMCPText(planRes), "Replaced via MCP") {
+		t.Fatalf("unexpected PLAN.md after plan_replace=true:\n%s", firstMCPText(planRes))
+	}
+
+	cancel()
+	<-serverErr
+}

@@ -260,8 +260,8 @@ Read-only mode exposes **7** tools; `--allow-writes` exposes **12** tools.
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a rule to `STYLE.md` and creates a local `git commit`. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
-| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Saves a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
-| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` inside the active brain and commits locally. |
+| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `replace?`, `track?` | Merges supplied handoff sections into `.relic/memory.md` by default (`replace: true` overwrites; hidden in `.git/info/exclude` unless `track: true`). |
+| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `replace?`, `decisions?`, `plan?`, `plan_append?`, `plan_replace?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` inside the active brain (`STATUS.md` merges by default; non-empty `PLAN.md` requires `plan_append` or `plan_replace`) and commits locally. |
 
 ---
 

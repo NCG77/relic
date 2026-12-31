@@ -176,7 +176,7 @@ Stores structured handoff state in `<project>/.relic/memory.md` (`0600` atomic w
 relic handoff
 relic handoff show [--dir <path>]
 
-# Save a structured handoff snapshot (flags are repeatable for lists)
+# Save a structured handoff snapshot (merges supplied sections by default; pass --replace to overwrite)
 relic handoff save \
   [--goal "..."] \
   [--decision "..."] \
@@ -185,6 +185,7 @@ relic handoff save \
   [--blocker "..."] \
   [--agent <name>] \
   [--dir <path>] \
+  [--replace] \
   [--track] \
   [--sync]
 
@@ -218,10 +219,10 @@ relic project list [--dir <path>]
 relic project init [--project <name>] [--dir <path>] [--push]
 relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]
 relic project path [--project <name>] [--dir <path>]
-relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]
+relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--replace] [--push]
 relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"
 relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"
-relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]
+relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append | --replace] [--push] ["<text>"]
 relic project style [list|add|replace|forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...
 relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]
 ```
@@ -316,8 +317,8 @@ relic mcp --source ./my-brain -b work
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a single-line rule to `STYLE.md` and commits locally. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
-| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Saves a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
-| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` in the active brain and commits locally. |
+| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `replace?`, `track?` | Merges supplied handoff sections into `.relic/memory.md` by default (`replace: true` overwrites; hidden in `.git/info/exclude` unless `track: true`). |
+| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `replace?`, `decisions?`, `plan?`, `plan_append?`, `plan_replace?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` in the active brain (`STATUS.md` merges by default; non-empty `PLAN.md` requires `plan_append` or `plan_replace`) and commits locally. |
 
 *(Brain write tools — `save_style_rule`, `replace_style_rule`, `forget_style_rule`, and `save_project_context` — always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
 

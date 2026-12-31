@@ -312,7 +312,7 @@ func Init(brainDir, slug string) ([]string, error) {
 
 	defaults := map[string]string{
 		FileStatus:    fmt.Sprintf("# Project Status: %s\n\n> Updated: %s\n\n## %s\n\nInitial project memory created.\n", slug, time.Now().UTC().Format(time.RFC3339), memory.SectionGoal),
-		FilePlan:      fmt.Sprintf("# Project Plan: %s\n\n## Architecture\n\n## Roadmap\n", slug),
+		FilePlan:      defaultPlanTemplate(slug),
 		FileDecisions: fmt.Sprintf("# Project Decisions: %s\n", slug),
 		FileStyle:     fmt.Sprintf("# Project Code Style: %s\n", slug),
 	}
@@ -334,7 +334,9 @@ func Init(brainDir, slug string) ([]string, error) {
 }
 
 // SaveStatus writes a structured live handoff snapshot to <brainDir>/projects/<slug>/STATUS.md.
-func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (string, error) {
+// By default, supplied sections are merged into existing STATUS.md content; pass
+// memory.SaveOptions{Replace: true} to overwrite the full snapshot.
+func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string, opts ...memory.SaveOptions) (string, error) {
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", err
 	}
@@ -368,6 +370,22 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 	if strings.TrimSpace(entry.Branch) == "" && strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
 		if b := gitops.CurrentBranch(projectDir); b != "" {
 			entry.Branch = b
+		}
+	}
+
+	replace := false
+	for _, opt := range opts {
+		if opt.Replace {
+			replace = true
+		}
+	}
+	if !replace {
+		existing, readErr := readOptionalFile(target)
+		if readErr != nil {
+			return "", readErr
+		}
+		if strings.TrimSpace(existing) != "" {
+			entry = memory.Merge(memory.Parse(existing), entry)
 		}
 	}
 
@@ -438,8 +456,24 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	return target, nil
 }
 
+// PlanOptions controls how SavePlanWithOptions writes to PLAN.md.
+type PlanOptions struct {
+	Append  bool
+	Replace bool
+}
+
 // SavePlan writes or appends Markdown content to <brainDir>/projects/<slug>/PLAN.md.
+// When appendMode is false, it refuses to overwrite non-empty PLAN.md content (other than
+// the initial scaffold created by Init); use SavePlanWithOptions with Replace: true to overwrite.
 func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
+	return SavePlanWithOptions(brainDir, slug, content, PlanOptions{Append: appendMode})
+}
+
+// SavePlanWithOptions writes, appends, or replaces Markdown content in <brainDir>/projects/<slug>/PLAN.md.
+func SavePlanWithOptions(brainDir, slug, content string, opts PlanOptions) (string, error) {
+	if opts.Append && opts.Replace {
+		return "", errors.New("cannot combine append and replace options for PLAN.md")
+	}
 	if strings.ContainsRune(content, '\x00') {
 		return "", errors.New("plan content must not contain NUL bytes")
 	}
@@ -455,18 +489,22 @@ func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 		return "", err
 	}
 
+	existing, readErr := readOptionalFile(target)
+	if readErr != nil {
+		return "", readErr
+	}
+
 	var updated string
-	if appendMode {
-		existing, readErr := readOptionalFile(target)
-		if readErr != nil {
-			return "", readErr
-		}
+	if opts.Append {
 		if strings.TrimSpace(existing) == "" {
 			updated = fmt.Sprintf("# Project Plan: %s\n\n%s\n", slug, strings.TrimSpace(cleaned))
 		} else {
 			updated = strings.TrimRight(existing, "\n") + "\n\n" + strings.TrimSpace(cleaned) + "\n"
 		}
 	} else {
+		if !opts.Replace && !isEmptyOrDefaultPlan(existing, slug) {
+			return "", fmt.Errorf("PLAN.md for project %q already has content; pass --append (or plan_append: true) to append, or --replace (or plan_replace: true) to overwrite", slug)
+		}
 		trimmed := strings.TrimSpace(cleaned)
 		if !strings.HasPrefix(trimmed, "# ") {
 			updated = fmt.Sprintf("# Project Plan: %s\n\n%s\n", slug, trimmed)
@@ -482,6 +520,18 @@ func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 		return "", err
 	}
 	return target, nil
+}
+
+func defaultPlanTemplate(slug string) string {
+	return fmt.Sprintf("# Project Plan: %s\n\n## Architecture\n\n## Roadmap\n", slug)
+}
+
+func isEmptyOrDefaultPlan(existing, slug string) bool {
+	trimmed := strings.TrimSpace(normalizeLineEndings(existing))
+	if trimmed == "" {
+		return true
+	}
+	return trimmed == strings.TrimSpace(defaultPlanTemplate(slug))
 }
 
 // AppendDecision adds a dated single-line bullet to <brainDir>/projects/<slug>/DECISIONS.md,

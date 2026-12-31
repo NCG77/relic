@@ -69,6 +69,7 @@ type saveProjectMemoryInput struct {
 	NextSteps  []string `json:"next_steps,omitempty" jsonschema:"Concrete next steps to execute next"`
 	Blockers   []string `json:"blockers,omitempty" jsonschema:"Open blockers, failing tests, or edge cases to watch"`
 	Agent      string   `json:"agent,omitempty" jsonschema:"Agent saving this handoff (e.g. antigravity, claude, cursor, codex)"`
+	Replace    bool     `json:"replace,omitempty" jsonschema:"When true, overwrite the entire .relic/memory.md snapshot instead of merging supplied sections into existing content"`
 	Track      bool     `json:"track,omitempty" jsonschema:"If true, do not add .relic/memory.md to .git/info/exclude"`
 }
 
@@ -90,9 +91,11 @@ type saveProjectContextInput struct {
 	Completed       []string `json:"completed,omitempty" jsonschema:"Completed So Far bullets for STATUS.md"`
 	NextSteps       []string `json:"next_steps,omitempty" jsonschema:"Next Steps bullets for STATUS.md"`
 	Blockers        []string `json:"blockers,omitempty" jsonschema:"Blockers & Notes bullets for STATUS.md"`
+	Replace         bool     `json:"replace,omitempty" jsonschema:"When true, overwrite the entire STATUS.md snapshot instead of merging supplied sections into existing content"`
 	Decisions       []string `json:"decisions,omitempty" jsonschema:"Timestamped decisions to append to DECISIONS.md"`
-	Plan            string   `json:"plan,omitempty" jsonschema:"Markdown content for PLAN.md (replaces by default, or appends when plan_append is true)"`
+	Plan            string   `json:"plan,omitempty" jsonschema:"Markdown content for PLAN.md (refuses to overwrite non-empty PLAN.md unless plan_append or plan_replace is true)"`
 	PlanAppend      bool     `json:"plan_append,omitempty" jsonschema:"When true, append plan content to existing PLAN.md instead of replacing"`
+	PlanReplace     bool     `json:"plan_replace,omitempty" jsonschema:"When true, overwrite existing non-empty PLAN.md content (cannot be combined with plan_append)"`
 	StyleRules      []string `json:"style_rules,omitempty" jsonschema:"Single-line project-specific coding style rules to append to projects/<project>/STYLE.md"`
 	StyleSection    string   `json:"style_section,omitempty" jsonschema:"Optional section heading for style_rules (default General)"`
 	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
@@ -396,7 +399,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_memory",
-		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (hidden in .git/info/exclude by default) so another coding agent can resume seamlessly.",
+		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (merges supplied sections by default; set replace: true to overwrite; hidden in .git/info/exclude unless track: true).",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
@@ -409,7 +412,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			NextSteps: in.NextSteps,
 			Blockers:  in.Blockers,
 			Agent:     in.Agent,
-		})
+		}, memory.SaveOptions{Replace: in.Replace})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -428,8 +431,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_context",
-		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
+		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md merges supplied sections by default unless replace: true; PLAN.md requires plan_append or plan_replace to modify non-empty content) and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
+		if in.PlanAppend && in.PlanReplace {
+			return nil, nil, errors.New("cannot set both plan_append and plan_replace")
+		}
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
@@ -459,7 +465,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 				NextSteps: in.NextSteps,
 				Blockers:  in.Blockers,
 				Agent:     in.Agent,
-			}, dir)
+			}, dir, memory.SaveOptions{Replace: in.Replace})
 			if sErr != nil {
 				return nil, nil, sErr
 			}
@@ -477,7 +483,10 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		if strings.TrimSpace(in.Plan) != "" {
-			p, pErr := project.SavePlan(brain.Dir, slug, in.Plan, in.PlanAppend)
+			p, pErr := project.SavePlanWithOptions(brain.Dir, slug, in.Plan, project.PlanOptions{
+				Append:  in.PlanAppend,
+				Replace: in.PlanReplace,
+			})
 			if pErr != nil {
 				return nil, nil, pErr
 			}
