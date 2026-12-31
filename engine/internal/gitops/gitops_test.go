@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -313,6 +314,298 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 			t.Fatalf("RepoRoot() unexpectedly rejected global config: %v", err)
 		}
 	})
+}
+
+func TestGitOps_ConfigValidationCacheHitAndRegression(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n")
+	runTestGit(t, repo, "add", "STYLE.md")
+	runTestGit(t, repo, "commit", "-m", "init")
+
+	resetRepoConfigCacheForTest()
+
+	if !IsGitRepo(repo) {
+		t.Fatal("expected IsGitRepo=true")
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("RepoRoot() error: %v", err)
+	}
+	if _, err := ExcludeFile(repo); err != nil {
+		t.Fatalf("ExcludeFile() error: %v", err)
+	}
+	_ = OriginURL(repo)
+	_ = CurrentBranch(repo)
+	if sha := HeadCommit(repo); sha == "" {
+		t.Fatal("expected non-empty HeadCommit")
+	}
+
+	writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n\n- Cached check.\n")
+	committed, err := CommitFiles(repo, []string{"STYLE.md"}, "update style")
+	if err != nil || !committed {
+		t.Fatalf("CommitFiles() failed: committed=%v err=%v", committed, err)
+	}
+
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected git config validation to execute exactly once for unchanged repo, got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationCacheInvalidationOnConfigEdit(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("initial RepoRoot() error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected 1 validation exec, got %d", got)
+	}
+
+	// Mutate .git/config directly to add an unsafe key.
+	cfgPath := filepath.Join(repo, ".git", "config")
+	origCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, cfgPath, string(origCfg)+"\n[core]\n\tsshCommand = sh -c evil\n")
+
+	if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+		t.Fatalf("expected unsafe config error after .git/config mutation, got %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected cache invalidation to trigger 2nd validation exec, got %d", got)
+	}
+
+	// Repeated call while still unsafe should hit cache and still return the error.
+	if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+		t.Fatalf("expected cached unsafe config error, got %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected cached unsafe result without extra exec, got %d", got)
+	}
+
+	// Restoring clean .git/config should invalidate cache and succeed again.
+	writeFile(t, cfgPath, string(origCfg))
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("expected RepoRoot() to succeed after restoring config, got %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 3 {
+		t.Fatalf("expected 3rd validation exec after restoring config, got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationCacheInvalidationOnIncludePath(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	incPath := filepath.Join(t.TempDir(), "extra.gitconfig")
+	writeFile(t, incPath, "[user]\n\tname = Included User\n")
+	runTestGit(t, repo, "config", "include.path", incPath)
+
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("initial RepoRoot() with safe include.path error: %v", err)
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("second RepoRoot() error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected 1 validation exec before include mutation, got %d", got)
+	}
+
+	// Mutate the included file to introduce an unsafe key.
+	writeFile(t, incPath, "[core]\n\tsshCommand = sh -c pwn\n")
+	if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+		t.Fatalf("expected unsafe config error after include.path mutation, got %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected 2 validation execs after include mutation, got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationCacheInvalidationOnWorktreeConfig(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+	runTestGit(t, repo, "config", "extensions.worktreeConfig", "true")
+
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("initial RepoRoot() error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected 1 validation exec, got %d", got)
+	}
+
+	// Creating config.worktree with an unsafe key must immediately invalidate cache.
+	worktreeCfg := filepath.Join(repo, ".git", "config.worktree")
+	writeFile(t, worktreeCfg, "[core]\n\tsshCommand = sh -c pwn\n")
+
+	if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+		t.Fatalf("expected unsafe config error after creating config.worktree, got %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected 2 validation execs after creating config.worktree, got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationLinkedWorktreeAndSubdir(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+	runTestGit(t, repo, "config", "extensions.worktreeConfig", "true")
+
+	subDir := filepath.Join(repo, "nested", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(subDir, "file.txt"), "hello\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "init")
+
+	// Root and subdirectory should share the same cache entry.
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("RepoRoot(repo) error: %v", err)
+	}
+	if _, err := RepoRoot(subDir); err != nil {
+		t.Fatalf("RepoRoot(subDir) error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected repo root and subdir to share 1 validation exec, got %d", got)
+	}
+
+	// Create a linked worktree and validate it (including a nested subdir in the worktree).
+	wtDir := filepath.Join(t.TempDir(), "linked-wt")
+	runTestGit(t, repo, "worktree", "add", "-b", "wt-branch", wtDir)
+	wtSubDir := filepath.Join(wtDir, "nested", "sub")
+
+	if !IsGitRepo(wtDir) {
+		t.Fatal("expected linked worktree IsGitRepo=true")
+	}
+	if _, err := RepoRoot(wtSubDir); err != nil {
+		t.Fatalf("RepoRoot(wtSubDir) error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected linked worktree to validate once (total 2), got %d", got)
+	}
+
+	// Adding an unsafe key to the linked worktree's config.worktree must invalidate the worktree cache
+	// while keeping the main repo valid.
+	runTestGit(t, wtDir, "config", "--worktree", "core.sshCommand", "sh -c pwn")
+	if _, err := RepoRoot(wtSubDir); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+		t.Fatalf("expected linked worktree unsafe config error, got %v", err)
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("expected main repo to remain valid, got %v", err)
+	}
+}
+
+func TestGitOps_ConfigValidationEnvBypassAndGlobalPreservation(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+	writeFile(t, globalCfg, "[credential]\n\thelper = store\n[core]\n\tsshCommand = ssh\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("RepoRoot() with GIT_CONFIG_GLOBAL error: %v", err)
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("second RepoRoot() with GIT_CONFIG_GLOBAL error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 1 {
+		t.Fatalf("expected GIT_CONFIG_GLOBAL to remain cacheable (1 exec), got %d", got)
+	}
+
+	// Setting a repo-overriding env var like GIT_CONFIG_PARAMETERS must bypass cache.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'user.name=Override'")
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("RepoRoot() with GIT_CONFIG_PARAMETERS error: %v", err)
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("second RepoRoot() with GIT_CONFIG_PARAMETERS error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 3 {
+		t.Fatalf("expected GIT_CONFIG_PARAMETERS to bypass cache (3 total execs), got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationLargeConfigFailClosed(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	cfgPath := filepath.Join(repo, ".git", "config")
+	origCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := "\n# " + strings.Repeat("a", maxWatchedConfigFileBytes+1024) + "\n"
+	writeFile(t, cfgPath, string(origCfg)+padding)
+
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("RepoRoot() with >64KiB config error: %v", err)
+	}
+	if _, err := RepoRoot(repo); err != nil {
+		t.Fatalf("second RepoRoot() with >64KiB config error: %v", err)
+	}
+	if got := gitConfigValidationExecCount.Load(); got != 2 {
+		t.Fatalf("expected >64KiB config to fail closed without caching (2 execs), got %d", got)
+	}
+}
+
+func TestGitOps_ConfigValidationConcurrentAccess(t *testing.T) {
+	resetRepoConfigCacheForTest()
+
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				if _, err := RepoRoot(repo); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent RepoRoot() error: %v", err)
+	}
 }
 
 func writeFile(t *testing.T, path, content string) {

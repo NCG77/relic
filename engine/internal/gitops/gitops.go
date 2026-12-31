@@ -2,12 +2,70 @@ package gitops
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
+
+const maxWatchedConfigFileBytes = 64 * 1024
+
+var (
+	gitConfigFingerprintEnvVars = []string{
+		"GIT_DIR",
+		"GIT_COMMON_DIR",
+		"GIT_WORK_TREE",
+		"GIT_CONFIG",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+		"GIT_CONFIG_GLOBAL",
+	}
+	gitConfigBypassEnvVars = []string{
+		"GIT_DIR",
+		"GIT_COMMON_DIR",
+		"GIT_CONFIG",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+	}
+)
+
+type repoConfigCacheKey struct {
+	gitDir    string
+	commonDir string
+}
+
+type configFileSnapshot struct {
+	path    string
+	exists  bool
+	size    int64
+	modTime int64
+	sha256  [sha256.Size]byte
+}
+
+type repoConfigCacheEntry struct {
+	envFingerprint string
+	watched        []configFileSnapshot
+	err            error
+}
+
+var (
+	repoConfigCacheMu            sync.RWMutex
+	repoConfigCache              = make(map[repoConfigCacheKey]repoConfigCacheEntry)
+	gitConfigValidationExecCount atomic.Int64
+)
+
+func resetRepoConfigCacheForTest() {
+	repoConfigCacheMu.Lock()
+	repoConfigCache = make(map[repoConfigCacheKey]repoConfigCacheEntry)
+	repoConfigCacheMu.Unlock()
+	gitConfigValidationExecCount.Store(0)
+}
 
 var safeGitConfigArgs = []string{
 	"-c", "core.hooksPath=",
@@ -61,37 +119,343 @@ func isUnsafeRepoLocalConfigKey(key string) bool {
 	return false
 }
 
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func readSmallFile(path string, maxBytes int64) ([]byte, os.FileInfo, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, false
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, nil, false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(data)) > maxBytes || int64(len(data)) != info.Size() {
+		return nil, nil, false
+	}
+	return data, info, true
+}
+
+func resolveRepoGitDirs(dir string) (gitDir, commonDir string, ok bool) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", false
+	}
+	if resolved, err := filepath.EvalSymlinks(absDir); err == nil {
+		absDir = filepath.Clean(resolved)
+	} else {
+		absDir = filepath.Clean(absDir)
+	}
+	dirInfo, err := os.Stat(absDir)
+	if err != nil || !dirInfo.IsDir() {
+		return "", "", false
+	}
+
+	cur := absDir
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		info, statErr := os.Stat(dotGit)
+		if statErr == nil {
+			if info.IsDir() {
+				gitDir = canonicalPath(dotGit)
+				break
+			}
+			if info.Mode().IsRegular() {
+				data, _, readOK := readSmallFile(dotGit, maxWatchedConfigFileBytes)
+				if !readOK {
+					return "", "", false
+				}
+				firstLine, _, _ := strings.Cut(string(data), "\n")
+				firstLine = strings.TrimSpace(strings.TrimSuffix(firstLine, "\r"))
+				rawTarget, hasPrefix := strings.CutPrefix(firstLine, "gitdir:")
+				if !hasPrefix {
+					return "", "", false
+				}
+				target := filepath.FromSlash(strings.TrimSpace(rawTarget))
+				if target == "" {
+					return "", "", false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(cur, target)
+				}
+				targetInfo, targetErr := os.Stat(target)
+				if targetErr != nil || !targetInfo.IsDir() {
+					return "", "", false
+				}
+				gitDir = canonicalPath(target)
+				break
+			}
+			return "", "", false
+		}
+		if !os.IsNotExist(statErr) {
+			return "", "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", false
+		}
+		cur = parent
+	}
+
+	commonDir = gitDir
+	commonDirFile := filepath.Join(gitDir, "commondir")
+	cInfo, cErr := os.Stat(commonDirFile)
+	if cErr == nil {
+		if !cInfo.Mode().IsRegular() {
+			return "", "", false
+		}
+		data, _, readOK := readSmallFile(commonDirFile, maxWatchedConfigFileBytes)
+		if !readOK {
+			return "", "", false
+		}
+		rawCommon := strings.TrimSpace(string(data))
+		if rawCommon != "" {
+			p := filepath.FromSlash(rawCommon)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(gitDir, p)
+			}
+			commonDir = canonicalPath(p)
+		}
+	} else if !os.IsNotExist(cErr) {
+		return "", "", false
+	}
+
+	return gitDir, commonDir, true
+}
+
+func gitConfigEnvState() (fingerprint string, bypass bool) {
+	for _, name := range gitConfigBypassEnvVars {
+		if val, ok := os.LookupEnv(name); ok && val != "" {
+			return "", true
+		}
+	}
+	var b strings.Builder
+	for _, name := range gitConfigFingerprintEnvVars {
+		b.WriteString(name)
+		if val, ok := os.LookupEnv(name); ok {
+			b.WriteString("=1:")
+			b.WriteString(val)
+		} else {
+			b.WriteString("=0")
+		}
+		b.WriteByte(0)
+	}
+	return b.String(), false
+}
+
+func snapshotConfigFile(path string) (configFileSnapshot, bool) {
+	_, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return configFileSnapshot{path: path, exists: false}, true
+	}
+	if err != nil {
+		return configFileSnapshot{}, false
+	}
+	data, fInfo, ok := readSmallFile(path, maxWatchedConfigFileBytes)
+	if !ok {
+		return configFileSnapshot{}, false
+	}
+	return configFileSnapshot{
+		path:    path,
+		exists:  true,
+		size:    fInfo.Size(),
+		modTime: fInfo.ModTime().UnixNano(),
+		sha256:  sha256.Sum256(data),
+	}, true
+}
+
+func watchedSnapshotsMatch(snapshots []configFileSnapshot) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
+	for _, expected := range snapshots {
+		cur, ok := snapshotConfigFile(expected.path)
+		if !ok || cur.exists != expected.exists {
+			return false
+		}
+		if expected.exists && (cur.size != expected.size || cur.modTime != expected.modTime || cur.sha256 != expected.sha256) {
+			return false
+		}
+	}
+	return true
+}
+
+func isIncludePathConfigKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "include.path" {
+		return true
+	}
+	return strings.HasPrefix(k, "includeif.") && strings.HasSuffix(k, ".path")
+}
+
+func resolveIncludePath(originFile, rawTarget string) (string, bool) {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return "", false
+	}
+	if strings.HasPrefix(target, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", false
+		}
+		target = filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(target, "~/")))
+	} else {
+		target = filepath.FromSlash(target)
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(originFile), target)
+		}
+	}
+	return canonicalPath(target), true
+}
+
+func runGitConfigValidation(dir string) (validationErr error, watchedPaths []string, cacheable bool, cmdOK bool) {
+	gitConfigValidationExecCount.Add(1)
+	cmd := newGitCmd(dir, "config", "--show-scope", "--show-origin", "--null", "--list")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		// Non-existent dir or unreadable config will be surfaced by the actual git call.
+		return nil, nil, false, false
+	}
+
+	watchedSet := make(map[string]struct{})
+	cacheable = true
+
+	parts := bytes.Split(stdout.Bytes(), []byte{0})
+	for i := 0; i+2 < len(parts); i += 3 {
+		scope := string(parts[i])
+		if scope != "local" && scope != "worktree" {
+			continue
+		}
+		origin := string(parts[i+1])
+		var originFile string
+		if rawPath, ok := strings.CutPrefix(origin, "file:"); ok && rawPath != "" {
+			p := filepath.FromSlash(rawPath)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			originFile = canonicalPath(p)
+			watchedSet[originFile] = struct{}{}
+		} else {
+			cacheable = false
+		}
+
+		entry := string(parts[i+2])
+		key, val, hasVal := strings.Cut(entry, "\n")
+
+		if originFile != "" && hasVal && isIncludePathConfigKey(key) {
+			if incPath, ok := resolveIncludePath(originFile, val); ok {
+				watchedSet[incPath] = struct{}{}
+			} else {
+				cacheable = false
+			}
+		}
+
+		if validationErr == nil {
+			if hasVal && strings.TrimSpace(val) == "" {
+				continue
+			}
+			if isUnsafeRepoLocalConfigKey(key) {
+				validationErr = fmt.Errorf("unsafe repo-local git config key %q is not allowed", key)
+			}
+		}
+	}
+
+	if len(watchedSet) > 0 {
+		watchedPaths = make([]string, 0, len(watchedSet))
+		for p := range watchedSet {
+			watchedPaths = append(watchedPaths, p)
+		}
+	}
+	return validationErr, watchedPaths, cacheable, true
+}
+
 // validateRepoLocalConfig rejects executable config entries defined in repo-local
 // or worktree Git config while preserving user global/system configuration.
 func validateRepoLocalConfig(dir string) error {
 	if dir == "" {
 		return nil
 	}
-	cmd := newGitCmd(dir, "config", "--show-scope", "--null", "--list")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		// Non-existent dir or unreadable config will be surfaced by the actual git call.
-		return nil
+	envFP, bypass := gitConfigEnvState()
+	if bypass {
+		err, _, _, _ := runGitConfigValidation(dir)
+		return err
 	}
 
-	parts := bytes.Split(stdout.Bytes(), []byte{0})
-	for i := 0; i+1 < len(parts); i += 2 {
-		scope := string(parts[i])
-		if scope != "local" && scope != "worktree" {
-			continue
-		}
-		entry := string(parts[i+1])
-		key, val, hasVal := strings.Cut(entry, "\n")
-		if hasVal && strings.TrimSpace(val) == "" {
-			continue
-		}
-		if isUnsafeRepoLocalConfigKey(key) {
-			return fmt.Errorf("unsafe repo-local git config key %q is not allowed", key)
-		}
+	gitDir, commonDir, resolved := resolveRepoGitDirs(dir)
+	if !resolved {
+		err, _, _, _ := runGitConfigValidation(dir)
+		return err
 	}
-	return nil
+
+	key := repoConfigCacheKey{gitDir: gitDir, commonDir: commonDir}
+	repoConfigCacheMu.RLock()
+	entry, found := repoConfigCache[key]
+	repoConfigCacheMu.RUnlock()
+
+	if found && entry.envFingerprint == envFP && watchedSnapshotsMatch(entry.watched) {
+		return entry.err
+	}
+
+	valErr, originPaths, cacheable, cmdOK := runGitConfigValidation(dir)
+	if !cmdOK || !cacheable {
+		repoConfigCacheMu.Lock()
+		delete(repoConfigCache, key)
+		repoConfigCacheMu.Unlock()
+		return valErr
+	}
+
+	watchedSet := make(map[string]struct{}, len(originPaths)+2)
+	for _, p := range originPaths {
+		watchedSet[p] = struct{}{}
+	}
+	watchedSet[canonicalPath(filepath.Join(commonDir, "config"))] = struct{}{}
+	watchedSet[canonicalPath(filepath.Join(gitDir, "config.worktree"))] = struct{}{}
+
+	paths := make([]string, 0, len(watchedSet))
+	for p := range watchedSet {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	snapshots := make([]configFileSnapshot, 0, len(paths))
+	allSnapshotted := true
+	for _, p := range paths {
+		snap, ok := snapshotConfigFile(p)
+		if !ok {
+			allSnapshotted = false
+			break
+		}
+		snapshots = append(snapshots, snap)
+	}
+
+	repoConfigCacheMu.Lock()
+	if allSnapshotted {
+		repoConfigCache[key] = repoConfigCacheEntry{
+			envFingerprint: envFP,
+			watched:        snapshots,
+			err:            valErr,
+		}
+	} else {
+		delete(repoConfigCache, key)
+	}
+	repoConfigCacheMu.Unlock()
+
+	return valErr
 }
 
 func runGit(dir string, args ...string) (string, error) {
