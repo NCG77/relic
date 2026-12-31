@@ -302,22 +302,25 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
+		if strings.TrimSpace(in.File) != "" {
+			filename, content, exists, readErr := project.ReadFile(brain.Dir, slug, in.File)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			if !exists {
+				return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
+			}
+			if strings.TrimSpace(content) == "" {
+				return textResult(fmt.Sprintf("%s is empty for project %q.", filename, slug)), nil, nil
+			}
+			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
+		}
 		ctx, exists, err := project.Read(brain.Dir, slug)
 		if err != nil {
 			return nil, nil, err
 		}
 		if !exists || !ctx.HasContent() {
 			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
-		}
-		if strings.TrimSpace(in.File) != "" {
-			filename, content, fileErr := ctx.FileContent(in.File)
-			if fileErr != nil {
-				return nil, nil, fileErr
-			}
-			if strings.TrimSpace(content) == "" {
-				return textResult(fmt.Sprintf("%s is empty for project %q.", filename, slug)), nil, nil
-			}
-			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
 		}
 		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, in.IncludeBrain)), nil, nil
 	})

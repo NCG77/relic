@@ -219,6 +219,29 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+	if strings.TrimSpace(fileArg) != "" {
+		if _, fileErr := project.ResolveFileName(fileArg); fileErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", fileErr)
+			return 2
+		}
+		filename, content, exists, readErr := project.ReadFile(brain.Dir, slug, fileArg)
+		if readErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", readErr)
+			return 1
+		}
+		if !exists {
+			projDir, _ := project.Dir(brain.Dir, slug)
+			fmt.Fprintf(stdout, "No project memory found for %q (%s).\nRun `relic project init --project %s` to create it.\n", slug, projDir, slug)
+			return 0
+		}
+		if strings.TrimSpace(content) == "" {
+			fmt.Fprintf(stdout, "%s is empty for project %q.\n", filename, slug)
+			return 0
+		}
+		fmt.Fprint(stdout, strings.TrimRight(content, "\n")+"\n")
+		return 0
+	}
+
 	ctx, exists, err := project.Read(brain.Dir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -227,20 +250,6 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	if !exists {
 		projDir, _ := project.Dir(brain.Dir, slug)
 		fmt.Fprintf(stdout, "No project memory found for %q (%s).\nRun `relic project init --project %s` to create it.\n", slug, projDir, slug)
-		return 0
-	}
-
-	if strings.TrimSpace(fileArg) != "" {
-		filename, content, fileErr := ctx.FileContent(fileArg)
-		if fileErr != nil {
-			fmt.Fprintf(stderr, "error: %v\n", fileErr)
-			return 2
-		}
-		if strings.TrimSpace(content) == "" {
-			fmt.Fprintf(stdout, "%s is empty for project %q.\n", filename, slug)
-			return 0
-		}
-		fmt.Fprint(stdout, strings.TrimRight(content, "\n")+"\n")
 		return 0
 	}
 
@@ -392,16 +401,16 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !hasWrite {
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		_, content, exists, readErr := project.ReadFile(brain.Dir, slug, project.FileStatus)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
 		}
-		if !exists || strings.TrimSpace(ctx.Status) == "" {
+		if !exists || strings.TrimSpace(content) == "" {
 			fmt.Fprintf(stdout, "No STATUS.md saved for project %q.\n", slug)
 			return 0
 		}
-		fmt.Fprint(stdout, strings.TrimRight(ctx.Status, "\n")+"\n")
+		fmt.Fprint(stdout, strings.TrimRight(content, "\n")+"\n")
 		return 0
 	}
 
@@ -626,16 +635,16 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	case len(positional) > 0:
 		content = strings.Join(positional, " ")
 	default:
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		_, content, exists, readErr := project.ReadFile(brain.Dir, slug, project.FilePlan)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
 		}
-		if !exists || strings.TrimSpace(ctx.Plan) == "" {
+		if !exists || strings.TrimSpace(content) == "" {
 			fmt.Fprintf(stdout, "No PLAN.md saved for project %q.\n", slug)
 			return 0
 		}
-		fmt.Fprint(stdout, strings.TrimRight(ctx.Plan, "\n")+"\n")
+		fmt.Fprint(stdout, strings.TrimRight(content, "\n")+"\n")
 		return 0
 	}
 
@@ -721,17 +730,17 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 
 	switch sub {
 	case "list", "show":
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		_, content, exists, readErr := project.ReadFile(brain.Dir, slug, project.FileStyle)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
 		}
-		if !exists || strings.TrimSpace(ctx.Style) == "" {
+		if !exists || strings.TrimSpace(content) == "" {
 			fmt.Fprintf(stdout, "No project style rules saved for %q.\n", slug)
 			return 0
 		}
-		fmt.Fprint(stdout, strings.TrimRight(ctx.Style, "\n")+"\n")
-		printBudgetWarnings(stderr, ctx.Style)
+		fmt.Fprint(stdout, strings.TrimRight(content, "\n")+"\n")
+		printBudgetWarnings(stderr, content)
 		return 0
 	case "add", "learn":
 		rule := strings.TrimSpace(strings.Join(positional, " "))

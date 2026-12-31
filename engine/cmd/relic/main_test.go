@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -712,5 +713,183 @@ func TestCLI_ProjectLifecycleAndExport(t *testing.T) {
 	}
 	if strings.Contains(string(fileBytes), "Personal Coding Style") || !strings.Contains(string(fileBytes), "Build API") {
 		t.Fatalf("unexpected --project-only export:\n%s", string(fileBytes))
+	}
+}
+
+func TestMCP_GetProjectContextSingleFile(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "mcp-single-file-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// Create project with STATUS.md, empty PLAN.md, and DECISIONS.md.
+	projDir := filepath.Join(brainDir, project.DirName, "single-file-api")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FileStatus), []byte("# Status\n\nShip fast reads\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FilePlan), []byte("   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FileDecisions), []byte("# Decisions\n\n- Keep single-file reads focused\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also create a project directory with all empty files.
+	emptyProjDir := filepath.Join(brainDir, project.DirName, "empty-proj")
+	if err := os.MkdirAll(emptyProjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	// Single-file read returns only STATUS.md.
+	statusRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "single-file-api", "file": "status"},
+	})
+	if err != nil || statusRes.IsError || firstMCPText(statusRes) != "# Status\n\nShip fast reads\n" {
+		t.Fatalf("get_project_context(file=status) failed: err=%v isErr=%v text=%q", err, statusRes != nil && statusRes.IsError, firstMCPText(statusRes))
+	}
+
+	// Empty target file returns empty-file message.
+	planRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "single-file-api", "file": "plan"},
+	})
+	if err != nil || planRes.IsError || firstMCPText(planRes) != `PLAN.md is empty for project "single-file-api".` {
+		t.Fatalf("get_project_context(file=plan) failed: err=%v text=%q", err, firstMCPText(planRes))
+	}
+
+	// Project dir exists with all files empty returns empty-file message for requested file.
+	emptyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "empty-proj", "file": "status"},
+	})
+	if err != nil || emptyRes.IsError || firstMCPText(emptyRes) != `STATUS.md is empty for project "empty-proj".` {
+		t.Fatalf("get_project_context(empty-proj, file=status) failed: err=%v text=%q", err, firstMCPText(emptyRes))
+	}
+
+	// Missing project directory returns "No shared project memory found".
+	missingRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "no-such-proj", "file": "status"},
+	})
+	if err != nil || missingRes.IsError || !strings.Contains(firstMCPText(missingRes), `No shared project memory found for "no-such-proj"`) {
+		t.Fatalf("get_project_context(no-such-proj, file=status) failed: err=%v text=%q", err, firstMCPText(missingRes))
+	}
+
+	// Unknown file key returns an error.
+	unknownRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "single-file-api", "file": "bogus"},
+	})
+	if err == nil && (unknownRes == nil || !unknownRes.IsError) {
+		t.Fatalf("expected error for unknown file key, got err=%v res=%+v", err, unknownRes)
+	}
+
+	cancel()
+	<-serverErr
+}
+
+func TestCLI_ProjectSingleFileReads(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "cli-single-file-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projDir := filepath.Join(brainDir, project.DirName, "my-cli-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FileStatus), []byte("# Status\n\nCLI single file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FilePlan), []byte("\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FileStyle), []byte("# Style\n\n- Keep handlers small.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, project.FileDecisions), []byte("# Decisions\n\n- Use ReadFile.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// relic project show --file status returns only STATUS.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "show", "--project", "my-cli-proj", "--file", "status"}, &stdout, &stderr); code != 0 || stdout.String() != "# Status\n\nCLI single file\n" {
+		t.Fatalf("project show --file status: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project show --file bogus returns exit code 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "show", "--project", "my-cli-proj", "--file", "bogus"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "unknown project file") {
+		t.Fatalf("project show --file bogus: want code=2, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project show --file plan on empty PLAN.md prints empty-file output.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "show", "--project", "my-cli-proj", "--file", "plan"}, &stdout, &stderr); code != 0 || stdout.String() != "PLAN.md is empty for project \"my-cli-proj\".\n" {
+		t.Fatalf("project show --file plan (empty): code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project show --file status on missing project prints not-found message.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "show", "--project", "nonexistent", "--file", "status"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `No project memory found for "nonexistent"`) {
+		t.Fatalf("project show --file status (missing): code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project status reads STATUS.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--project", "my-cli-proj"}, &stdout, &stderr); code != 0 || stdout.String() != "# Status\n\nCLI single file\n" {
+		t.Fatalf("project status: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project plan handles empty PLAN.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--project", "my-cli-proj"}, &stdout, &stderr); code != 0 || stdout.String() != "No PLAN.md saved for project \"my-cli-proj\".\n" {
+		t.Fatalf("project plan (empty): code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// relic project style show reads STYLE.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "show", "--project", "my-cli-proj"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Keep handlers small.") {
+		t.Fatalf("project style show: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 }

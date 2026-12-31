@@ -65,20 +65,41 @@ func (c *Context) HasContent() bool {
 		strings.TrimSpace(c.Style) != ""
 }
 
+// ResolveFileName maps a logical file name ("status", "plan", "decisions", "style")
+// or exact filename to its canonical project Markdown filename.
+func ResolveFileName(name string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "status", "status.md":
+		return FileStatus, nil
+	case "plan", "plan.md":
+		return FilePlan, nil
+	case "decision", "decisions", "decisions.md":
+		return FileDecisions, nil
+	case "style", "style.md":
+		return FileStyle, nil
+	default:
+		return "", fmt.Errorf("unknown project file %q (expected status, plan, decisions, or style)", name)
+	}
+}
+
 // FileContent returns the content for a logical file name ("status", "plan", "decisions", "style")
 // or exact filename.
 func (c *Context) FileContent(name string) (filename, content string, err error) {
 	if c == nil {
 		return "", "", errors.New("project context is nil")
 	}
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "status", "status.md":
+	filename, err = ResolveFileName(name)
+	if err != nil {
+		return "", "", err
+	}
+	switch filename {
+	case FileStatus:
 		return FileStatus, c.Status, nil
-	case "plan", "plan.md":
+	case FilePlan:
 		return FilePlan, c.Plan, nil
-	case "decision", "decisions", "decisions.md":
+	case FileDecisions:
 		return FileDecisions, c.Decisions, nil
-	case "style", "style.md":
+	case FileStyle:
 		return FileStyle, c.Style, nil
 	default:
 		return "", "", fmt.Errorf("unknown project file %q (expected status, plan, decisions, or style)", name)
@@ -251,28 +272,55 @@ func List(brainDir string) ([]string, error) {
 	return slugs, nil
 }
 
-// Read loads all present project files for slug from brainDir.
-// Symlinks, non-regular files, and files exceeding MaxBytes are rejected.
-func Read(brainDir, slug string) (*Context, bool, error) {
+func resolveExistingDir(brainDir, slug string) (string, bool, error) {
 	dir, err := Dir(brainDir, slug)
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
 	if err := checkDirNoSymlink(Root(brainDir)); err != nil {
-		return nil, false, err
+		return "", false, err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, false, nil
+			return "", false, nil
 		}
-		return nil, false, fmt.Errorf("stat project directory %q: %w", dir, err)
+		return "", false, fmt.Errorf("stat project directory %q: %w", dir, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, false, fmt.Errorf("refusing to read symlinked project directory %q", dir)
+		return "", false, fmt.Errorf("refusing to read symlinked project directory %q", dir)
 	}
 	if !info.IsDir() {
-		return nil, false, fmt.Errorf("%q is not a directory", dir)
+		return "", false, fmt.Errorf("%q is not a directory", dir)
+	}
+	return dir, true, nil
+}
+
+// ReadFile loads a single project file for slug from brainDir.
+// Symlinks, non-regular files, and files exceeding MaxBytes are rejected.
+// Returns exists=false when the project directory does not exist.
+func ReadFile(brainDir, slug, fileKey string) (filename, content string, exists bool, err error) {
+	filename, err = ResolveFileName(fileKey)
+	if err != nil {
+		return "", "", false, err
+	}
+	dir, exists, err := resolveExistingDir(brainDir, slug)
+	if err != nil || !exists {
+		return filename, "", false, err
+	}
+	content, err = readOptionalFile(filepath.Join(dir, filename))
+	if err != nil {
+		return filename, "", false, err
+	}
+	return filename, content, true, nil
+}
+
+// Read loads all present project files for slug from brainDir.
+// Symlinks, non-regular files, and files exceeding MaxBytes are rejected.
+func Read(brainDir, slug string) (*Context, bool, error) {
+	dir, exists, err := resolveExistingDir(brainDir, slug)
+	if err != nil || !exists {
+		return nil, false, err
 	}
 
 	ctx := &Context{Slug: slug, Dir: dir}
