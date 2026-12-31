@@ -199,24 +199,38 @@ func SwitchBranch(repoDir, branch string) error {
 
 // CommitFile stages relPath in repoDir and creates a local commit only when staged diffs exist.
 func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
-	cleanRel := filepath.Clean(relPath)
-	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
-		return false, fmt.Errorf("invalid relative path %q", relPath)
+	return CommitFiles(repoDir, []string{relPath}, message)
+}
+
+// CommitFiles stages relPaths in repoDir and creates a single local commit only when staged diffs exist.
+func CommitFiles(repoDir string, relPaths []string, message string) (committed bool, err error) {
+	if len(relPaths) == 0 {
+		return false, nil
+	}
+	cleanRels := make([]string, 0, len(relPaths))
+	for _, relPath := range relPaths {
+		cleanRel := filepath.Clean(relPath)
+		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
+			return false, fmt.Errorf("invalid relative path %q", relPath)
+		}
+		cleanRels = append(cleanRels, cleanRel)
 	}
 	if !IsGitRepo(repoDir) {
 		return false, nil
 	}
-	if _, err := runGit(repoDir, "add", "--", cleanRel); err != nil {
+	addArgs := append([]string{"add", "--"}, cleanRels...)
+	if _, err := runGit(repoDir, addArgs...); err != nil {
 		return false, err
 	}
-	checkCmd := exec.Command(
-		"git",
+	diffArgs := []string{
 		"-c", "core.hooksPath=",
 		"-c", "protocol.ext.allow=never",
 		"-c", "protocol.fd.allow=never",
 		"-C", repoDir,
-		"diff", "--cached", "--quiet", "--", cleanRel,
-	)
+		"diff", "--cached", "--quiet", "--",
+	}
+	diffArgs = append(diffArgs, cleanRels...)
+	checkCmd := exec.Command("git", diffArgs...)
 	checkCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if err := checkCmd.Run(); err == nil {
 		return false, nil
