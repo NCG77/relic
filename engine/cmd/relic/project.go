@@ -385,7 +385,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brain, _, slug, repo, err := resolveBrainProjectAndRepo(projectArg, dirArg, hasWrite)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -405,7 +405,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SaveStatus(brain.Dir, slug, entry, dir)
+	savedPath, err := project.SaveStatusWithRepo(brain.Dir, slug, entry, repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -475,13 +475,13 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brain, _, slug, repo, err := resolveBrainProjectAndRepo(projectArg, dirArg, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	savedPath, err := project.AppendStatusNote(brain.Dir, slug, section, text, agent, dir)
+	savedPath, err := project.AppendStatusNoteWithRepo(brain.Dir, slug, section, text, agent, repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -878,19 +878,28 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 }
 
 func resolveBrainAndProject(projectArg, dirArg string) (*config.BrainEntry, *skill.Brain, string, string, error) {
+	entry, brain, dir, slug, _, err := resolveBrainProjectAndRepo(projectArg, dirArg, false)
+	return entry, brain, dir, slug, err
+}
+
+func resolveBrainProjectAndRepo(projectArg, dirArg string, needRepo bool) (*config.BrainEntry, *skill.Brain, string, string, gitops.RepoInfo, error) {
 	entry, brain, err := resolveBrain("", "", false)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, "", "", gitops.RepoInfo{}, err
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, "", "", gitops.RepoInfo{}, err
 	}
-	slug, err := project.ResolveSlug(projectArg, dir)
+	var repo gitops.RepoInfo
+	if strings.TrimSpace(projectArg) == "" || needRepo {
+		repo = gitops.InspectRepo(dir)
+	}
+	slug, err := project.ResolveSlugWithRepo(projectArg, dir, repo)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, "", "", gitops.RepoInfo{}, err
 	}
-	return entry, brain, dir, slug, nil
+	return entry, brain, dir, slug, repo, nil
 }
 
 func relativePaths(repoRoot string, absPaths []string) []string {
@@ -925,12 +934,12 @@ func relativePaths(repoRoot string, absPaths []string) []string {
 
 func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg, summary string, push bool, stdout, stderr io.Writer) {
 	rels := relativePaths(entry.LocalPath, absPaths)
-	committed, commitErr := gitops.CommitFiles(entry.LocalPath, rels, commitMsg)
+	res, commitErr := gitops.CommitFilesResult(entry.LocalPath, rels, commitMsg)
 	if commitErr != nil {
 		fmt.Fprintf(stderr, "warning: %s, but git commit failed: %v\n", summary, commitErr)
 		return
 	}
-	if committed {
+	if res.Committed {
 		fmt.Fprintf(stdout, "%s and committed locally.\n", summary)
 	} else {
 		fmt.Fprintf(stdout, "%s.\n", summary)
@@ -941,7 +950,7 @@ func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg
 			fmt.Fprintf(stderr, "warning: %q is a cached clone of %s; skipping push (use a local clone via `relic use <local-path>` to push).\n", entry.Name, entry.Source)
 			return
 		}
-		if !gitops.IsGitRepo(entry.LocalPath) {
+		if !res.InRepo {
 			fmt.Fprintf(stderr, "warning: %s is not a git repository; skipping push.\n", entry.LocalPath)
 			return
 		}
@@ -955,7 +964,7 @@ func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg
 
 	if entry.IsRemote {
 		fmt.Fprintf(stdout, "Note: %q is a cached clone of %s; use your own clone via `relic use <local-path>` if you want to push.\n", entry.Name, entry.Source)
-	} else if gitops.IsGitRepo(entry.LocalPath) {
+	} else if res.InRepo {
 		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
 	}
 }

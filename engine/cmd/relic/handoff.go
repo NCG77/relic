@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/syncer"
 )
@@ -212,13 +213,14 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := memory.Save(dir, entry)
+	repo := gitops.InspectRepo(dir)
+	savedPath, err := memory.SaveWithRepo(dir, entry, repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	return finishHandoffWrite(dir, savedPath, track, doSync, stdout, stderr)
+	return finishHandoffWrite(dir, savedPath, repo, track, doSync, stdout, stderr)
 }
 
 func runHandoffNote(args []string, stdout, stderr io.Writer) int {
@@ -282,13 +284,14 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	savedPath, err := memory.AppendNote(dir, section, text, agent)
+	repo := gitops.InspectRepo(dir)
+	savedPath, err := memory.AppendNoteWithRepo(dir, section, text, agent, repo)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	return finishHandoffWrite(dir, savedPath, track, doSync, stdout, stderr)
+	return finishHandoffWrite(dir, savedPath, repo, track, doSync, stdout, stderr)
 }
 
 func runHandoffClear(args []string, stdout, stderr io.Writer) int {
@@ -330,12 +333,12 @@ func runHandoffClear(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stderr io.Writer) int {
+func finishHandoffWrite(dir, savedPath string, repo gitops.RepoInfo, track, doSync bool, stdout, stderr io.Writer) int {
 	if track {
-		_, _ = memory.RemoveGitExclude(dir)
+		_, _ = memory.RemoveGitExcludeWithRepo(repo)
 		fmt.Fprintf(stdout, "Saved project memory (tracked in git): %s\n", savedPath)
 	} else {
-		excluded, err := memory.EnsureGitExclude(dir)
+		excluded, err := memory.EnsureGitExcludeWithRepo(repo)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: saved memory, but failed to update .git/info/exclude: %v\n", err)
 		} else if excluded {

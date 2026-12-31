@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-func runGit(dir string, args ...string) (string, error) {
+func runGitRaw(dir string, args ...string) (string, string, error) {
 	cmdArgs := []string{
 		"-c", "core.hooksPath=",
 		"-c", "protocol.ext.allow=never",
@@ -27,17 +27,37 @@ func runGit(dir string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errOut := strings.TrimSpace(stderr.String())
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func runGit(dir string, args ...string) (string, error) {
+	stdout, stderr, err := runGitRaw(dir, args...)
+	if err != nil {
+		errOut := strings.TrimSpace(stderr)
 		if errOut == "" {
-			errOut = strings.TrimSpace(stdout.String())
+			errOut = strings.TrimSpace(stdout)
 		}
 		if errOut != "" {
 			return "", fmt.Errorf("git %s: %s (%w)", strings.Join(args, " "), errOut, err)
 		}
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimSpace(stdout), nil
+}
+
+// RepoInfo holds batched Git repository metadata from a single rev-parse call.
+type RepoInfo struct {
+	InWorkTree  bool
+	Root        string
+	ExcludeFile string
+	Branch      string
+}
+
+// CommitResult describes the outcome of staging and committing files in a directory.
+type CommitResult struct {
+	Committed bool
+	InRepo    bool
 }
 
 // PullResult describes the outcome of fetching and optionally fast-forwarding a repository.
@@ -48,6 +68,44 @@ type PullResult struct {
 	DryRun    bool
 	Commits   string
 	DiffStat  string
+}
+
+// InspectRepo gathers worktree membership, repository root, exclude file path, and active branch
+// in a single git rev-parse subprocess.
+func InspectRepo(dir string) RepoInfo {
+	stdout, _, err := runGitRaw(dir, "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-path", "info/exclude", "--abbrev-ref", "HEAD")
+	norm := strings.TrimSpace(strings.ReplaceAll(stdout, "\r\n", "\n"))
+	if norm == "" {
+		return RepoInfo{}
+	}
+	lines := strings.Split(norm, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "true" {
+		return RepoInfo{}
+	}
+	info := RepoInfo{InWorkTree: true}
+	if len(lines) > 1 {
+		info.Root = strings.TrimSpace(lines[1])
+	}
+	if len(lines) > 2 {
+		info.ExcludeFile = normalizeExcludePath(dir, strings.TrimSpace(lines[2]))
+	}
+	if err == nil && len(lines) > 3 {
+		branch := strings.TrimSpace(lines[3])
+		if branch != "" && branch != "HEAD" {
+			info.Branch = branch
+		}
+	}
+	return info
+}
+
+func normalizeExcludePath(dir, out string) string {
+	if out == "" {
+		return ""
+	}
+	if filepath.IsAbs(out) {
+		return filepath.Clean(out)
+	}
+	return filepath.Clean(filepath.Join(dir, out))
 }
 
 // IsGitRepo reports whether dir is inside a Git working tree.
@@ -67,10 +125,7 @@ func ExcludeFile(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if filepath.IsAbs(out) {
-		return filepath.Clean(out), nil
-	}
-	return filepath.Clean(filepath.Join(dir, out)), nil
+	return normalizeExcludePath(dir, out), nil
 }
 
 // OriginURL returns the remote origin URL of dir, or an empty string if unset.
@@ -112,7 +167,7 @@ func CloneOrPull(repoURL, destDir, branch string, forcePull bool) (cloned, pulle
 		if !forcePull {
 			return false, false, nil
 		}
-		res, pullErr := PullWithSummary(destDir, false)
+		res, pullErr := pull(destDir, false, false)
 		if pullErr != nil {
 			return false, false, pullErr
 		}
@@ -141,6 +196,10 @@ func CloneOrPull(repoURL, destDir, branch string, forcePull bool) (cloned, pulle
 // PullWithSummary fetches from origin, records incoming commits and diff stat,
 // and fast-forwards HEAD unless dryRun is true.
 func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
+	return pull(repoDir, dryRun, true)
+}
+
+func pull(repoDir string, dryRun, withSummary bool) (*PullResult, error) {
 	before, err := runGit(repoDir, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, err
@@ -163,17 +222,19 @@ func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
 		return res, nil
 	}
 
-	rangeSpec := before + ".." + after
-	commits, err := runGit(repoDir, "log", "--oneline", rangeSpec)
-	if err != nil {
-		return nil, err
+	if withSummary {
+		rangeSpec := before + ".." + after
+		commits, err := runGit(repoDir, "log", "--oneline", rangeSpec)
+		if err != nil {
+			return nil, err
+		}
+		diffStat, err := runGit(repoDir, "diff", "--stat", rangeSpec)
+		if err != nil {
+			return nil, err
+		}
+		res.Commits = commits
+		res.DiffStat = diffStat
 	}
-	diffStat, err := runGit(repoDir, "diff", "--stat", rangeSpec)
-	if err != nil {
-		return nil, err
-	}
-	res.Commits = commits
-	res.DiffStat = diffStat
 
 	if dryRun {
 		return res, nil
@@ -199,28 +260,42 @@ func SwitchBranch(repoDir, branch string) error {
 
 // CommitFile stages relPath in repoDir and creates a local commit only when staged diffs exist.
 func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
-	return CommitFiles(repoDir, []string{relPath}, message)
+	res, err := CommitFileResult(repoDir, relPath, message)
+	return res.Committed, err
+}
+
+// CommitFileResult stages relPath in repoDir and reports both whether a commit was created
+// and whether repoDir is inside a Git working tree.
+func CommitFileResult(repoDir, relPath, message string) (CommitResult, error) {
+	return CommitFilesResult(repoDir, []string{relPath}, message)
 }
 
 // CommitFiles stages relPaths in repoDir and creates a single local commit only when staged diffs exist.
 func CommitFiles(repoDir string, relPaths []string, message string) (committed bool, err error) {
+	res, err := CommitFilesResult(repoDir, relPaths, message)
+	return res.Committed, err
+}
+
+// CommitFilesResult stages relPaths in repoDir and reports both whether a commit was created
+// and whether repoDir is inside a Git working tree.
+func CommitFilesResult(repoDir string, relPaths []string, message string) (CommitResult, error) {
 	if len(relPaths) == 0 {
-		return false, nil
+		return CommitResult{InRepo: IsGitRepo(repoDir)}, nil
 	}
 	cleanRels := make([]string, 0, len(relPaths))
 	for _, relPath := range relPaths {
 		cleanRel := filepath.Clean(relPath)
 		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
-			return false, fmt.Errorf("invalid relative path %q", relPath)
+			return CommitResult{}, fmt.Errorf("invalid relative path %q", relPath)
 		}
 		cleanRels = append(cleanRels, cleanRel)
 	}
 	if !IsGitRepo(repoDir) {
-		return false, nil
+		return CommitResult{InRepo: false}, nil
 	}
 	addArgs := append([]string{"add", "--"}, cleanRels...)
 	if _, err := runGit(repoDir, addArgs...); err != nil {
-		return false, err
+		return CommitResult{InRepo: true}, err
 	}
 	diffArgs := []string{
 		"-c", "core.hooksPath=",
@@ -233,12 +308,12 @@ func CommitFiles(repoDir string, relPaths []string, message string) (committed b
 	checkCmd := exec.Command("git", diffArgs...)
 	checkCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if err := checkCmd.Run(); err == nil {
-		return false, nil
+		return CommitResult{Committed: false, InRepo: true}, nil
 	}
 	if _, err := runGit(repoDir, "commit", "-m", message); err != nil {
-		return false, err
+		return CommitResult{InRepo: true}, err
 	}
-	return true, nil
+	return CommitResult{Committed: true, InRepo: true}, nil
 }
 
 // Push pushes local commits in repoDir to its configured remote.

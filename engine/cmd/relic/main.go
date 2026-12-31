@@ -608,20 +608,20 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) {
 	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
 
-	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
+	res, commitErr := gitops.CommitFileResult(entry.LocalPath, relStyle, commitMsg)
 	if commitErr != nil {
 		fmt.Fprintf(stderr, "warning: %s, but git commit failed: %v\n", summary, commitErr)
 		return
 	}
 
-	if committed {
+	if res.Committed {
 		fmt.Fprintf(stdout, "%s and committed locally.\n", summary)
 	} else {
 		fmt.Fprintf(stdout, "%s.\n", summary)
 	}
 	if entry.IsRemote {
 		fmt.Fprintf(stdout, "Note: %q is a cached clone of %s; use your own clone via `relic use <local-path>` if you want to push.\n", entry.Name, entry.Source)
-	} else if gitops.IsGitRepo(entry.LocalPath) {
+	} else if res.InRepo {
 		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
 	}
 }
@@ -762,16 +762,19 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	if entry.EffectiveBrainDir() != entry.LocalPath {
 		fmt.Fprintf(stdout, "Brain dir:    %s\n", entry.EffectiveBrainDir())
 	}
+	repo := gitops.InspectRepo(entry.LocalPath)
 	if branch := entry.Branch; branch != "" {
 		fmt.Fprintf(stdout, "Branch:       %s\n", branch)
-	} else if cur := gitops.CurrentBranch(entry.LocalPath); cur != "" {
-		fmt.Fprintf(stdout, "Branch:       %s\n", cur)
+	} else if repo.Branch != "" {
+		fmt.Fprintf(stdout, "Branch:       %s\n", repo.Branch)
 	}
-	if origin := gitops.OriginURL(entry.LocalPath); origin != "" {
-		fmt.Fprintf(stdout, "Git origin:   %s\n", origin)
-	}
-	if head := gitops.HeadCommit(entry.LocalPath); head != "" {
-		fmt.Fprintf(stdout, "Pinned at:    %s\n", head)
+	if repo.InWorkTree {
+		if origin := gitops.OriginURL(entry.LocalPath); origin != "" {
+			fmt.Fprintf(stdout, "Git origin:   %s\n", origin)
+		}
+		if head := gitops.HeadCommit(entry.LocalPath); head != "" {
+			fmt.Fprintf(stdout, "Pinned at:    %s\n", head)
+		}
 	}
 	if entry.IsRemote && !entry.LastPulledAt.IsZero() {
 		fmt.Fprintf(stdout, "Last pulled:  %s (manual refresh only via `relic pull`)\n", entry.LastPulledAt.Format(time.RFC3339))

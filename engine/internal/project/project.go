@@ -123,6 +123,39 @@ func SanitizeSlug(raw string) (string, error) {
 // DetectSlug derives a project slug from projectDir's git origin repo name,
 // falling back to the directory basename when no origin remote is configured.
 func DetectSlug(projectDir string) (string, error) {
+	absDir, err := resolveAbsDir(projectDir)
+	if err != nil {
+		return "", err
+	}
+	return DetectSlugWithRepo(absDir, gitops.InspectRepo(absDir))
+}
+
+// DetectSlugWithRepo derives a project slug using pre-inspected repository metadata.
+func DetectSlugWithRepo(projectDir string, repo gitops.RepoInfo) (string, error) {
+	absDir, err := resolveAbsDir(projectDir)
+	if err != nil {
+		return "", err
+	}
+
+	if repo.InWorkTree {
+		if origin := gitops.OriginURL(absDir); origin != "" {
+			if repoName := repoNameFromOrigin(origin); repoName != "" {
+				if slug, sErr := SanitizeSlug(repoName); sErr == nil {
+					return slug, nil
+				}
+			}
+		}
+		if strings.TrimSpace(repo.Root) != "" {
+			if slug, sErr := SanitizeSlug(filepath.Base(repo.Root)); sErr == nil {
+				return slug, nil
+			}
+		}
+	}
+
+	return SanitizeSlug(filepath.Base(absDir))
+}
+
+func resolveAbsDir(projectDir string) (string, error) {
 	dir := strings.TrimSpace(projectDir)
 	if dir == "" {
 		cwd, err := os.Getwd()
@@ -135,23 +168,7 @@ func DetectSlug(projectDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve project directory %q: %w", dir, err)
 	}
-
-	if gitops.IsGitRepo(absDir) {
-		if origin := gitops.OriginURL(absDir); origin != "" {
-			if repoName := repoNameFromOrigin(origin); repoName != "" {
-				if slug, sErr := SanitizeSlug(repoName); sErr == nil {
-					return slug, nil
-				}
-			}
-		}
-		if root, rErr := gitops.RepoRoot(absDir); rErr == nil && strings.TrimSpace(root) != "" {
-			if slug, sErr := SanitizeSlug(filepath.Base(root)); sErr == nil {
-				return slug, nil
-			}
-		}
-	}
-
-	return SanitizeSlug(filepath.Base(absDir))
+	return absDir, nil
 }
 
 // ResolveSlug validates explicit when non-empty; otherwise detects a slug from projectDir.
@@ -164,6 +181,18 @@ func ResolveSlug(explicit, projectDir string) (string, error) {
 		return trimmed, nil
 	}
 	return DetectSlug(projectDir)
+}
+
+// ResolveSlugWithRepo validates explicit when non-empty; otherwise detects a slug using pre-inspected repository metadata.
+func ResolveSlugWithRepo(explicit, projectDir string, repo gitops.RepoInfo) (string, error) {
+	trimmed := strings.TrimSpace(explicit)
+	if trimmed != "" {
+		if err := ValidateSlug(trimmed); err != nil {
+			return "", err
+		}
+		return trimmed, nil
+	}
+	return DetectSlugWithRepo(projectDir, repo)
 }
 
 func repoNameFromOrigin(origin string) string {
@@ -335,6 +364,15 @@ func Init(brainDir, slug string) ([]string, error) {
 
 // SaveStatus writes a structured live handoff snapshot to <brainDir>/projects/<slug>/STATUS.md.
 func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (string, error) {
+	var repo gitops.RepoInfo
+	if strings.TrimSpace(entry.Branch) == "" && strings.TrimSpace(projectDir) != "" {
+		repo = gitops.InspectRepo(projectDir)
+	}
+	return SaveStatusWithRepo(brainDir, slug, entry, repo)
+}
+
+// SaveStatusWithRepo writes a structured live handoff snapshot using pre-inspected repository metadata.
+func SaveStatusWithRepo(brainDir, slug string, entry memory.Entry, repo gitops.RepoInfo) (string, error) {
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", err
 	}
@@ -365,10 +403,8 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 	if entry.UpdatedAt.IsZero() {
 		entry.UpdatedAt = time.Now().UTC()
 	}
-	if strings.TrimSpace(entry.Branch) == "" && strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
-		if b := gitops.CurrentBranch(projectDir); b != "" {
-			entry.Branch = b
-		}
+	if strings.TrimSpace(entry.Branch) == "" && repo.InWorkTree && repo.Branch != "" {
+		entry.Branch = repo.Branch
 	}
 
 	rendered := memory.Render(entry)
@@ -384,6 +420,16 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 
 // AppendStatusNote appends a single-line bullet under section in STATUS.md.
 func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (string, error) {
+	var repo gitops.RepoInfo
+	if strings.TrimSpace(projectDir) != "" {
+		repo = gitops.InspectRepo(projectDir)
+	}
+	return AppendStatusNoteWithRepo(brainDir, slug, section, text, agent, repo)
+}
+
+// AppendStatusNoteWithRepo appends a single-line bullet under section in STATUS.md
+// using pre-inspected repository metadata.
+func AppendStatusNoteWithRepo(brainDir, slug, section, text, agent string, repo gitops.RepoInfo) (string, error) {
 	cleaned, err := sanitizeBullet(text)
 	if err != nil {
 		return "", err
@@ -401,16 +447,16 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	if err != nil {
 		return "", err
 	}
+	branch := ""
+	if repo.InWorkTree {
+		branch = repo.Branch
+	}
 	var updated string
 	if strings.TrimSpace(existing) == "" {
 		entry := memory.Entry{
 			Agent:     sanitizeMeta(agent),
+			Branch:    branch,
 			UpdatedAt: time.Now().UTC(),
-		}
-		if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
-			if b := gitops.CurrentBranch(projectDir); b != "" {
-				entry.Branch = b
-			}
 		}
 		switch canonical {
 		case memory.SectionGoal:
@@ -426,7 +472,7 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 		}
 		updated = strings.Replace(memory.Render(entry), "# Project Memory & Handoff", "# Project Status: "+slug, 1)
 	} else {
-		updated = insertStatusBullet(existing, canonical, cleaned, agent, projectDir)
+		updated = insertStatusBullet(existing, canonical, cleaned, agent, branch)
 	}
 
 	if len(updated) > MaxBytes {
@@ -769,7 +815,7 @@ func normalizeStatusSection(raw string) string {
 	}
 }
 
-func insertStatusBullet(existing, section, bullet, agent, projectDir string) string {
+func insertStatusBullet(existing, section, bullet, agent, branch string) string {
 	norm := normalizeLineEndings(existing)
 	lines := strings.Split(norm, "\n")
 
@@ -777,10 +823,8 @@ func insertStatusBullet(existing, section, bullet, agent, projectDir string) str
 	if a := sanitizeMeta(agent); a != "" {
 		metaParts = append(metaParts, "Agent: "+a)
 	}
-	if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
-		if br := sanitizeMeta(gitops.CurrentBranch(projectDir)); br != "" {
-			metaParts = append(metaParts, "Branch: "+br)
-		}
+	if br := sanitizeMeta(branch); br != "" {
+		metaParts = append(metaParts, "Branch: "+br)
 	}
 	metaLine := "> " + strings.Join(metaParts, " | ")
 	for i, line := range lines {

@@ -400,22 +400,23 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		savedPath, err := memory.Save(dir, memory.Entry{
+		repo := gitops.InspectRepo(dir)
+		savedPath, err := memory.SaveWithRepo(dir, memory.Entry{
 			Goal:      in.Goal,
 			Decisions: in.Decisions,
 			Completed: in.Completed,
 			NextSteps: in.NextSteps,
 			Blockers:  in.Blockers,
 			Agent:     in.Agent,
-		})
+		}, repo)
 		if err != nil {
 			return nil, nil, err
 		}
 		note := "saved (tracked)"
 		if in.Track {
-			_, _ = memory.RemoveGitExclude(dir)
+			_, _ = memory.RemoveGitExcludeWithRepo(repo)
 		} else {
-			if _, exErr := memory.EnsureGitExclude(dir); exErr != nil {
+			if _, exErr := memory.EnsureGitExcludeWithRepo(repo); exErr != nil {
 				note = fmt.Sprintf("saved (git exclude warning: %v)", exErr)
 			} else {
 				note = "saved (hidden via .git/info/exclude)"
@@ -436,7 +437,18 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		slug, err := project.ResolveSlug(in.Project, dir)
+		hasStatus := strings.TrimSpace(in.Goal) != "" ||
+			len(in.StatusDecisions) > 0 ||
+			len(in.Completed) > 0 ||
+			len(in.NextSteps) > 0 ||
+			len(in.Blockers) > 0
+
+		var repo gitops.RepoInfo
+		if strings.TrimSpace(in.Project) == "" || hasStatus {
+			repo = gitops.InspectRepo(dir)
+		}
+
+		slug, err := project.ResolveSlugWithRepo(in.Project, dir, repo)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -444,20 +456,15 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		var changedFiles []string
 		var styleWarnings []string
 
-		hasStatus := strings.TrimSpace(in.Goal) != "" ||
-			len(in.StatusDecisions) > 0 ||
-			len(in.Completed) > 0 ||
-			len(in.NextSteps) > 0 ||
-			len(in.Blockers) > 0
 		if hasStatus {
-			p, sErr := project.SaveStatus(brain.Dir, slug, memory.Entry{
+			p, sErr := project.SaveStatusWithRepo(brain.Dir, slug, memory.Entry{
 				Goal:      in.Goal,
 				Decisions: in.StatusDecisions,
 				Completed: in.Completed,
 				NextSteps: in.NextSteps,
 				Blockers:  in.Blockers,
 				Agent:     in.Agent,
-			}, dir)
+			}, repo)
 			if sErr != nil {
 				return nil, nil, sErr
 			}
@@ -575,20 +582,20 @@ func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, 
 }
 
 func commitProjectForMCP(entry *config.BrainEntry, relPaths []string, commitMsg, summary string) string {
-	committed, commitErr := gitops.CommitFiles(entry.LocalPath, relPaths, commitMsg)
+	res, commitErr := gitops.CommitFilesResult(entry.LocalPath, relPaths, commitMsg)
 	if commitErr != nil {
 		return fmt.Sprintf("%s (git commit warning: %v).", summary, commitErr)
 	}
 
 	var msg strings.Builder
 	msg.WriteString(summary)
-	if committed {
+	if res.Committed {
 		msg.WriteString(" and created a local git commit")
 	}
 	msg.WriteString(".")
 	if entry.IsRemote {
 		fmt.Fprintf(&msg, " Note: %q is a cached clone of %s; use a local clone via `relic use <path>` if you want to push.", entry.Name, entry.Source)
-	} else if gitops.IsGitRepo(entry.LocalPath) {
+	} else if res.InRepo {
 		msg.WriteString(" Run `relic push` when ready to push to GitHub.")
 	}
 	return msg.String()

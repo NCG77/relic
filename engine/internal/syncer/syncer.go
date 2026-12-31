@@ -262,16 +262,15 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	skills := selectSkills(brain.Skills, opts.Profile)
 	combined := brain.CombinedInstructions()
+	var repo gitops.RepoInfo
 	if scope == ScopeProject {
-		projectDir := opts.TargetDir
-		if strings.TrimSpace(projectDir) == "" {
-			if cwd, wdErr := os.Getwd(); wdErr == nil {
-				projectDir = cwd
-			}
-		}
+		projectDir := strings.TrimPrefix(stateKey, "project:")
 		if strings.TrimSpace(projectDir) != "" {
+			if (!opts.NoProjectMemory && strings.TrimSpace(opts.ProjectName) == "") || opts.Exclude {
+				repo = gitops.InspectRepo(projectDir)
+			}
 			if !opts.NoProjectMemory {
-				slug, slugErr := project.ResolveSlug(opts.ProjectName, projectDir)
+				slug, slugErr := project.ResolveSlugWithRepo(opts.ProjectName, projectDir, repo)
 				if slugErr != nil {
 					if strings.TrimSpace(opts.ProjectName) != "" {
 						return nil, slugErr
@@ -374,16 +373,13 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	sort.Strings(res.SkippedScripts)
 
 	if opts.DryRun {
-		if opts.Exclude && scope == ScopeProject {
-			targetDir := strings.TrimPrefix(stateKey, "project:")
-			if gitops.IsGitRepo(targetDir) {
-				excludeFile, patterns, exErr := computeGitExclude(targetDir, res.InstructionFiles, res.SkillDirs)
-				if exErr != nil {
-					return nil, exErr
-				}
-				res.ExcludeFile = excludeFile
-				res.ExcludeEntries = patterns
+		if opts.Exclude && scope == ScopeProject && repo.InWorkTree {
+			excludeFile, patterns, exErr := computeGitExclude(repo, res.InstructionFiles, res.SkillDirs)
+			if exErr != nil {
+				return nil, exErr
 			}
+			res.ExcludeFile = excludeFile
+			res.ExcludeEntries = patterns
 		}
 		return res, nil
 	}
@@ -412,16 +408,13 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("save sync state: %w", err)
 	}
 
-	if opts.Exclude && scope == ScopeProject {
-		targetDir := strings.TrimPrefix(stateKey, "project:")
-		if gitops.IsGitRepo(targetDir) {
-			excludeFile, patterns, exErr := applyGitExclude(targetDir, mergedInstr, mergedSkills)
-			if exErr != nil {
-				return nil, exErr
-			}
-			res.ExcludeFile = excludeFile
-			res.ExcludeEntries = patterns
+	if opts.Exclude && scope == ScopeProject && repo.InWorkTree {
+		excludeFile, patterns, exErr := applyGitExclude(repo, mergedInstr, mergedSkills)
+		if exErr != nil {
+			return nil, exErr
 		}
+		res.ExcludeFile = excludeFile
+		res.ExcludeEntries = patterns
 	}
 
 	return res, nil
@@ -520,24 +513,23 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		res.RemovedDirs = append(res.RemovedDirs, cleanDir)
 	}
 
-	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
-		excludePath, exErr := gitops.ExcludeFile(targetBase)
-		if exErr != nil {
-			return nil, exErr
-		}
-		data, readErr := os.ReadFile(excludePath)
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
-		}
-		if readErr == nil {
-			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
-			if changed {
-				if !opts.DryRun {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
-						return nil, fmt.Errorf("write %q: %w", excludePath, err)
+	if scope == ScopeProject {
+		if repo := gitops.InspectRepo(targetBase); repo.InWorkTree && repo.ExcludeFile != "" {
+			excludePath := repo.ExcludeFile
+			data, readErr := os.ReadFile(excludePath)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
+			}
+			if readErr == nil {
+				cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
+				if changed {
+					if !opts.DryRun {
+						if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
+							return nil, fmt.Errorf("write %q: %w", excludePath, err)
+						}
 					}
+					res.ExcludeCleaned = true
 				}
-				res.ExcludeCleaned = true
 			}
 		}
 	}
@@ -619,16 +611,15 @@ func canonicalPath(p string) string {
 	}
 }
 
-func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
-	excludeFile, err := gitops.ExcludeFile(targetDir)
-	if err != nil {
-		return "", nil, err
+func computeGitExclude(repo gitops.RepoInfo, instrFiles, skillDirs []string) (string, []string, error) {
+	if repo.ExcludeFile == "" {
+		return "", nil, fmt.Errorf("git exclude file path unavailable")
 	}
-	repoRoot, err := gitops.RepoRoot(targetDir)
-	if err != nil {
-		return "", nil, err
+	if repo.Root == "" {
+		return "", nil, fmt.Errorf("git repository root unavailable")
 	}
-	repoRoot = canonicalPath(repoRoot)
+	excludeFile := repo.ExcludeFile
+	repoRoot := canonicalPath(repo.Root)
 
 	var patterns []string
 	addRel := func(absPath string, trailingSlash bool) {
@@ -657,8 +648,8 @@ func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string
 	return excludeFile, patterns, nil
 }
 
-func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
-	excludeFile, patterns, err := computeGitExclude(targetDir, instrFiles, skillDirs)
+func applyGitExclude(repo gitops.RepoInfo, instrFiles, skillDirs []string) (string, []string, error) {
+	excludeFile, patterns, err := computeGitExclude(repo, instrFiles, skillDirs)
 	if err != nil {
 		return "", nil, err
 	}

@@ -87,6 +87,15 @@ func Read(projectDir string) (string, bool, error) {
 
 // Save atomically writes a structured handoff snapshot to <projectDir>/.relic/memory.md.
 func Save(projectDir string, entry Entry) (string, error) {
+	var repo gitops.RepoInfo
+	if strings.TrimSpace(entry.Branch) == "" {
+		repo = gitops.InspectRepo(projectDir)
+	}
+	return SaveWithRepo(projectDir, entry, repo)
+}
+
+// SaveWithRepo atomically writes a structured handoff snapshot using pre-inspected repository metadata.
+func SaveWithRepo(projectDir string, entry Entry, repo gitops.RepoInfo) (string, error) {
 	if err := checkNoSymlinks(projectDir); err != nil {
 		return "", err
 	}
@@ -96,10 +105,8 @@ func Save(projectDir string, entry Entry) (string, error) {
 	if entry.UpdatedAt.IsZero() {
 		entry.UpdatedAt = time.Now().UTC()
 	}
-	if strings.TrimSpace(entry.Branch) == "" && gitops.IsGitRepo(projectDir) {
-		if b := gitops.CurrentBranch(projectDir); b != "" {
-			entry.Branch = b
-		}
+	if strings.TrimSpace(entry.Branch) == "" && repo.InWorkTree && repo.Branch != "" {
+		entry.Branch = repo.Branch
 	}
 	content := Render(entry)
 	if len(content) > MaxBytes {
@@ -111,6 +118,12 @@ func Save(projectDir string, entry Entry) (string, error) {
 // AppendNote adds a single-line bullet under section in .relic/memory.md,
 // creating the file if it does not yet exist.
 func AppendNote(projectDir, section, text, agent string) (string, error) {
+	return AppendNoteWithRepo(projectDir, section, text, agent, gitops.InspectRepo(projectDir))
+}
+
+// AppendNoteWithRepo adds a single-line bullet under section in .relic/memory.md
+// using pre-inspected repository metadata.
+func AppendNoteWithRepo(projectDir, section, text, agent string, repo gitops.RepoInfo) (string, error) {
 	cleaned, err := sanitizeLine(text)
 	if err != nil {
 		return "", err
@@ -122,16 +135,17 @@ func AppendNote(projectDir, section, text, agent string) (string, error) {
 		return "", err
 	}
 
+	branch := ""
+	if repo.InWorkTree {
+		branch = repo.Branch
+	}
+
 	var updated string
 	if !exists || strings.TrimSpace(existing) == "" {
 		entry := Entry{
 			Agent:     sanitizeMeta(agent),
+			Branch:    branch,
 			UpdatedAt: time.Now().UTC(),
-		}
-		if gitops.IsGitRepo(projectDir) {
-			if b := gitops.CurrentBranch(projectDir); b != "" {
-				entry.Branch = b
-			}
 		}
 		switch canonicalSection {
 		case SectionGoal:
@@ -147,7 +161,7 @@ func AppendNote(projectDir, section, text, agent string) (string, error) {
 		}
 		updated = Render(entry)
 	} else {
-		updated = insertBullet(existing, canonicalSection, cleaned, agent, projectDir)
+		updated = insertBullet(existing, canonicalSection, cleaned, agent, branch)
 	}
 
 	if len(updated) > MaxBytes {
@@ -212,13 +226,15 @@ func Render(entry Entry) string {
 // EnsureGitExclude hides .relic/memory.md in .git/info/exclude so local handoff
 // state stays out of team commits unless the user opts in with --track.
 func EnsureGitExclude(projectDir string) (bool, error) {
-	if !gitops.IsGitRepo(projectDir) {
+	return EnsureGitExcludeWithRepo(gitops.InspectRepo(projectDir))
+}
+
+// EnsureGitExcludeWithRepo hides .relic/memory.md in .git/info/exclude using pre-inspected repository metadata.
+func EnsureGitExcludeWithRepo(repo gitops.RepoInfo) (bool, error) {
+	if !repo.InWorkTree || repo.ExcludeFile == "" {
 		return false, nil
 	}
-	excludeFile, err := gitops.ExcludeFile(projectDir)
-	if err != nil {
-		return false, err
-	}
+	excludeFile := repo.ExcludeFile
 	if err := os.MkdirAll(filepath.Dir(excludeFile), 0o755); err != nil {
 		return false, fmt.Errorf("create git exclude dir: %w", err)
 	}
@@ -246,13 +262,15 @@ func EnsureGitExclude(projectDir string) (bool, error) {
 
 // RemoveGitExclude deletes Relic's memory exclude block from .git/info/exclude if present.
 func RemoveGitExclude(projectDir string) (bool, error) {
-	if !gitops.IsGitRepo(projectDir) {
+	return RemoveGitExcludeWithRepo(gitops.InspectRepo(projectDir))
+}
+
+// RemoveGitExcludeWithRepo deletes Relic's memory exclude block using pre-inspected repository metadata.
+func RemoveGitExcludeWithRepo(repo gitops.RepoInfo) (bool, error) {
+	if !repo.InWorkTree || repo.ExcludeFile == "" {
 		return false, nil
 	}
-	excludeFile, err := gitops.ExcludeFile(projectDir)
-	if err != nil {
-		return false, err
-	}
+	excludeFile := repo.ExcludeFile
 	info, statErr := os.Lstat(excludeFile)
 	if statErr != nil {
 		if os.IsNotExist(statErr) {
@@ -420,7 +438,7 @@ func writeListSection(b *strings.Builder, heading string, items []string) {
 	}
 }
 
-func insertBullet(existing, section, bullet, agent, projectDir string) string {
+func insertBullet(existing, section, bullet, agent, branch string) string {
 	norm := strings.ReplaceAll(existing, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
 
@@ -428,10 +446,8 @@ func insertBullet(existing, section, bullet, agent, projectDir string) string {
 	if a := sanitizeMeta(agent); a != "" {
 		metaParts = append(metaParts, "Agent: "+a)
 	}
-	if gitops.IsGitRepo(projectDir) {
-		if br := sanitizeMeta(gitops.CurrentBranch(projectDir)); br != "" {
-			metaParts = append(metaParts, "Branch: "+br)
-		}
+	if br := sanitizeMeta(branch); br != "" {
+		metaParts = append(metaParts, "Branch: "+br)
 	}
 	metaLine := "> " + strings.Join(metaParts, " | ")
 	for i, line := range lines {
