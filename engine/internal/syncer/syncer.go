@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -285,6 +286,13 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	}
 
 	skills := selectSkills(brain.Skills, opts.Profile)
+	if targetProfile := strings.TrimSpace(opts.Profile); targetProfile != "" && len(skills) == 0 {
+		avail := availableProfiles(brain.Skills)
+		if len(avail) > 0 {
+			return nil, fmt.Errorf("no active skills match profile %q (available profiles: %s)", targetProfile, strings.Join(avail, ", "))
+		}
+		return nil, fmt.Errorf("no active skills match profile %q (no profiles defined in active skills)", targetProfile)
+	}
 	combined := brain.CombinedInstructions()
 	if scope == ScopeProject {
 		projectDir := opts.TargetDir
@@ -337,23 +345,25 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)
 
+	// Pre-validate instruction targets and skill directories before writing anything.
 	for _, target := range instrTargets {
-		if opts.DryRun {
-			if info, statErr := os.Lstat(target.path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("refusing to write through symlink %q", target.path)
-			}
-			res.InstructionFiles = append(res.InstructionFiles, target.path)
-			continue
+		if info, statErr := os.Lstat(target.path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("refusing to write through symlink %q", target.path)
 		}
-		writtenHash, writeErr := writeInstructionFile(target.path, combined, target.format)
-		if writeErr != nil {
-			return nil, writeErr
-		}
-		if target.format == "cursor-mdc" {
-			newFileHashes[filepath.Clean(target.path)] = writtenHash
-		}
-		res.InstructionFiles = append(res.InstructionFiles, target.path)
 	}
+
+	type plannedSkillSync struct {
+		skill          *skill.Skill
+		srcDir         string
+		dstDir         string
+		skippedScripts []string
+	}
+	type inspectCacheKey struct {
+		srcDir string
+		name   string
+	}
+	inspectedScripts := make(map[inspectCacheKey][]string)
+	var plannedSkills []plannedSkillSync
 
 	for _, root := range skillRoots {
 		for _, s := range skills {
@@ -378,34 +388,54 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				continue
 			}
 
-			var skipped []string
-			var syncErr error
-			if opts.DryRun {
-				skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
-			} else {
-				skipped, syncErr = syncSkillDir(srcDir, dstDir, opts.AllowScripts)
+			cacheKey := inspectCacheKey{srcDir: filepath.Clean(srcDir), name: s.Name}
+			skipped, alreadyInspected := inspectedScripts[cacheKey]
+			if !alreadyInspected {
+				var inspectErr error
+				skipped, inspectErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
+				if inspectErr != nil {
+					return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, inspectErr)
+				}
+				inspectedScripts[cacheKey] = skipped
 			}
-			if syncErr != nil {
-				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, syncErr)
-			}
-			res.SkillDirs = append(res.SkillDirs, dstDir)
-			res.SkippedScripts = append(res.SkippedScripts, skipped...)
-			syncedSkillNames[s.Name] = true
+
+			plannedSkills = append(plannedSkills, plannedSkillSync{
+				skill:          s,
+				srcDir:         srcDir,
+				dstDir:         dstDir,
+				skippedScripts: skipped,
+			})
 		}
 	}
 
-	res.SkillsSynced = len(syncedSkillNames)
-	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
-	sort.Strings(res.InstructionFiles)
-	sort.Strings(res.SkillDirs)
-	sort.Strings(res.SkippedSkills)
-	sort.Strings(res.SkippedScripts)
-
 	if opts.DryRun {
+		for _, target := range instrTargets {
+			res.InstructionFiles = append(res.InstructionFiles, target.path)
+		}
+		for _, plan := range plannedSkills {
+			res.SkillDirs = append(res.SkillDirs, plan.dstDir)
+			res.SkippedScripts = append(res.SkippedScripts, plan.skippedScripts...)
+			syncedSkillNames[plan.skill.Name] = true
+		}
+
+		res.SkillsSynced = len(syncedSkillNames)
+		res.SkippedScripts = dedupeStrings(res.SkippedScripts)
+		sort.Strings(res.InstructionFiles)
+		sort.Strings(res.SkillDirs)
+		sort.Strings(res.SkippedSkills)
+		sort.Strings(res.SkippedScripts)
+
 		if opts.Exclude && scope == ScopeProject {
 			targetDir := strings.TrimPrefix(stateKey, "project:")
 			if gitops.IsGitRepo(targetDir) {
-				excludeFile, patterns, exErr := computeGitExclude(targetDir, res.InstructionFiles, res.SkillDirs)
+				syncState, stateErr := config.LoadSyncState()
+				if stateErr != nil {
+					return nil, fmt.Errorf("load sync state: %w", stateErr)
+				}
+				prev := syncState.Targets[stateKey]
+				mergedInstr := dedupeStrings(append(slices.Clone(prev.InstructionFiles), res.InstructionFiles...))
+				mergedSkills := dedupeStrings(append(slices.Clone(prev.SkillDirs), res.SkillDirs...))
+				excludeFile, patterns, exErr := computeGitExclude(targetDir, mergedInstr, mergedSkills)
 				if exErr != nil {
 					return nil, exErr
 				}
@@ -416,28 +446,38 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	syncState, stateErr := config.LoadSyncState()
+	for _, target := range instrTargets {
+		writtenHash, writeErr := writeInstructionFile(target.path, combined, target.format)
+		if writeErr != nil {
+			return nil, persistPartialSyncState(stateKey, res.InstructionFiles, res.SkillDirs, newFileHashes, writeErr)
+		}
+		if target.format == "cursor-mdc" {
+			newFileHashes[filepath.Clean(target.path)] = writtenHash
+		}
+		res.InstructionFiles = append(res.InstructionFiles, target.path)
+	}
+
+	for _, plan := range plannedSkills {
+		skipped, syncErr := syncSkillDirFn(plan.srcDir, plan.dstDir, opts.AllowScripts)
+		if syncErr != nil {
+			err := fmt.Errorf("sync skill %q to %q: %w", plan.skill.Name, plan.dstDir, syncErr)
+			return nil, persistPartialSyncState(stateKey, res.InstructionFiles, res.SkillDirs, newFileHashes, err)
+		}
+		res.SkillDirs = append(res.SkillDirs, plan.dstDir)
+		res.SkippedScripts = append(res.SkippedScripts, skipped...)
+		syncedSkillNames[plan.skill.Name] = true
+	}
+
+	res.SkillsSynced = len(syncedSkillNames)
+	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
+	sort.Strings(res.InstructionFiles)
+	sort.Strings(res.SkillDirs)
+	sort.Strings(res.SkippedSkills)
+	sort.Strings(res.SkippedScripts)
+
+	mergedInstr, mergedSkills, stateErr := mergeAndSaveSyncState(stateKey, res.InstructionFiles, res.SkillDirs, newFileHashes, opts.Exclude)
 	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
-	}
-	prev := syncState.Targets[stateKey]
-	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
-	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
-	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
-	for k, v := range prev.FileHashes {
-		mergedHashes[k] = v
-	}
-	for k, v := range newFileHashes {
-		mergedHashes[k] = v
-	}
-	syncState.Targets[stateKey] = config.SyncRecord{
-		InstructionFiles: mergedInstr,
-		SkillDirs:        mergedSkills,
-		FileHashes:       mergedHashes,
-		Excluded:         prev.Excluded || opts.Exclude,
-	}
-	if err := config.SaveSyncState(syncState); err != nil {
-		return nil, fmt.Errorf("save sync state: %w", err)
+		return nil, stateErr
 	}
 
 	if opts.Exclude && scope == ScopeProject {
@@ -453,6 +493,43 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	}
 
 	return res, nil
+}
+
+func mergeAndSaveSyncState(stateKey string, instrFiles, skillDirs []string, fileHashes map[string]string, excluded bool) ([]string, []string, error) {
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev := syncState.Targets[stateKey]
+	mergedInstr := dedupeStrings(append(slices.Clone(prev.InstructionFiles), instrFiles...))
+	mergedSkills := dedupeStrings(append(slices.Clone(prev.SkillDirs), skillDirs...))
+	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(fileHashes))
+	for k, v := range prev.FileHashes {
+		mergedHashes[k] = v
+	}
+	for k, v := range fileHashes {
+		mergedHashes[k] = v
+	}
+	syncState.Targets[stateKey] = config.SyncRecord{
+		InstructionFiles: mergedInstr,
+		SkillDirs:        mergedSkills,
+		FileHashes:       mergedHashes,
+		Excluded:         prev.Excluded || excluded,
+	}
+	if err := config.SaveSyncState(syncState); err != nil {
+		return nil, nil, fmt.Errorf("save sync state: %w", err)
+	}
+	return mergedInstr, mergedSkills, nil
+}
+
+func persistPartialSyncState(stateKey string, instrFiles, skillDirs []string, fileHashes map[string]string, writeErr error) error {
+	if len(instrFiles) == 0 && len(skillDirs) == 0 {
+		return writeErr
+	}
+	if _, _, saveErr := mergeAndSaveSyncState(stateKey, instrFiles, skillDirs, fileHashes, false); saveErr != nil {
+		return errors.Join(writeErr, saveErr)
+	}
+	return writeErr
 }
 
 // Unsync removes Relic-managed instruction blocks, skill directories owned by Relic
@@ -738,6 +815,26 @@ func selectSkills(skills []*skill.Skill, profile string) []*skill.Skill {
 	return out
 }
 
+func availableProfiles(skills []*skill.Skill) []string {
+	seen := make(map[string]bool)
+	var profiles []string
+	for _, s := range skills {
+		if s.DisableModelInvocation {
+			continue
+		}
+		for _, p := range s.Profiles {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" || seen[trimmed] {
+				continue
+			}
+			seen[trimmed] = true
+			profiles = append(profiles, trimmed)
+		}
+	}
+	sort.Strings(profiles)
+	return profiles
+}
+
 func validateInstructionContent(content string) error {
 	if strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker) {
 		return fmt.Errorf("instruction content must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker)
@@ -878,6 +975,8 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 	}
 	return skipped, nil
 }
+
+var syncSkillDirFn = syncSkillDir
 
 // syncSkillDir stages the entire skill into a sibling temp directory before swapping it
 // into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.

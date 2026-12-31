@@ -1071,3 +1071,64 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_SyncUnmatchedProfileAndDryRunExcludeAlignment(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	runTestGit(t, projectDir, "init")
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Unmatched --profile must exit non-zero and list available profiles.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--profile", "does-not-exist"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("unmatched --profile exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "does-not-exist") || !strings.Contains(stderr.String(), "available profiles:") {
+		t.Fatalf("expected unmatched profile error listing available profiles, got stderr=%q", stderr.String())
+	}
+
+	// Sync claude with --exclude, then compare codex --dry-run --exclude count with real sync.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("initial claude sync failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codex", "--exclude", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("codex dry-run sync failed: code=%d stderr=%s", code, stderr.String())
+	}
+	dryOut := stdout.String()
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codex", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("codex real sync failed: code=%d stderr=%s", code, stderr.String())
+	}
+	realOut := stdout.String()
+
+	// Starter brain has 3 skills: claude (CLAUDE.md + 3 skills = 4) + codex (AGENTS.md + 3 skills = 4) = 8 paths.
+	if !strings.Contains(dryOut, "Would exclude 8 path(s)") {
+		t.Fatalf("expected dry-run to report 8 excluded paths, got:\n%s", dryOut)
+	}
+	if !strings.Contains(realOut, "Excluded 8 path(s)") {
+		t.Fatalf("expected real sync to report 8 excluded paths, got:\n%s", realOut)
+	}
+}

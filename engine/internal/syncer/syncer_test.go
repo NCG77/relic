@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -692,6 +694,338 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
+	}
+}
+
+func TestSync_UnmatchedProfileReturnsAvailableProfiles(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/review-skill/SKILL.md": "---\nname: review-skill\ndescription: Review.\nprofiles: [review]\n---\n\n# Review\n",
+		"skills/code-skill/SKILL.md":   "---\nname: code-skill\ndescription: Code.\nprofiles: [docs, coding]\n---\n\n# Code\n",
+		"skills/hidden/SKILL.md":       "---\nname: hidden\ndescription: Hidden.\nprofiles: [secret]\ndisable-model-invocation: true\n---\n\n# Hidden\n",
+	})
+
+	projectDir := t.TempDir()
+	_, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Profile:   "does-not-exist",
+	})
+	if err == nil {
+		t.Fatal("expected error for unmatched profile")
+	}
+	if !strings.Contains(err.Error(), "does-not-exist") {
+		t.Fatalf("expected error to mention requested profile, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "coding, docs, review") {
+		t.Fatalf("expected error to list sorted unique available profiles, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("disabled skill profile must not be listed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(statErr) {
+		t.Fatal("failed profile sync must not write instruction files")
+	}
+
+	// Brain with no profiles defined on active skills still returns a clear error.
+	noProfileBrain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	_, err = Sync(noProfileBrain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Profile:   "missing",
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("expected clear error when no profiles are defined, got: %v", err)
+	}
+}
+
+func TestSync_PreValidatesBeforeWriting(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	t.Run("source symlink in later skill fails before writing any files or earlier skills", func(t *testing.T) {
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+			"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+		})
+		var betaDir string
+		for _, s := range brain.Skills {
+			if s.Name == "beta" {
+				betaDir = filepath.Dir(s.FilePath)
+			}
+		}
+		secret := filepath.Join(t.TempDir(), "secret.txt")
+		writeTestFile(t, secret, "SECRET")
+		if err := os.Symlink(secret, filepath.Join(betaDir, "leak.txt")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		projectDir := t.TempDir()
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude, AgentCursor, AgentCodex},
+		})
+		if err == nil {
+			t.Fatal("expected Sync() to reject symlink in beta skill")
+		}
+
+		for _, untouched := range []string{
+			filepath.Join(projectDir, "CLAUDE.md"),
+			filepath.Join(projectDir, "AGENTS.md"),
+			filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"),
+			filepath.Join(projectDir, ".claude", "skills", "alpha"),
+			filepath.Join(projectDir, ".cursor", "skills", "alpha"),
+			filepath.Join(projectDir, ".agents", "skills", "alpha"),
+		} {
+			if _, statErr := os.Stat(untouched); !os.IsNotExist(statErr) {
+				t.Errorf("pre-validation failure must not leave %q on disk", untouched)
+			}
+		}
+	})
+
+	t.Run("symlink on later instruction target fails before writing earlier instruction targets", func(t *testing.T) {
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+		projectDir := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside.md")
+		writeTestFile(t, outside, "outside")
+		if err := os.Symlink(outside, filepath.Join(projectDir, "AGENTS.md")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude, AgentCodex},
+		})
+		if err == nil {
+			t.Fatal("expected Sync() to reject symlink instruction target")
+		}
+		if _, statErr := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(statErr) {
+			t.Fatal("CLAUDE.md must not be written when AGENTS.md is a symlink")
+		}
+	})
+
+	t.Run("skips inspectSkillDir for unmanaged destination when Force is false", func(t *testing.T) {
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+			"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+		})
+		var betaDir string
+		for _, s := range brain.Skills {
+			if s.Name == "beta" {
+				betaDir = filepath.Dir(s.FilePath)
+			}
+		}
+		secret := filepath.Join(t.TempDir(), "secret.txt")
+		writeTestFile(t, secret, "SECRET")
+		if err := os.Symlink(secret, filepath.Join(betaDir, "leak.txt")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		projectDir := t.TempDir()
+		userBeta := filepath.Join(projectDir, ".claude", "skills", "beta", "SKILL.md")
+		writeTestFile(t, userBeta, "# User Unmanaged Beta\n")
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+			Force:     false,
+		})
+		if err != nil {
+			t.Fatalf("expected Sync() to skip unmanaged beta without inspecting its source, got: %v", err)
+		}
+		if res.SkillsSynced != 1 || len(res.SkippedSkills) != 1 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+}
+
+func TestSync_MidSyncFailurePersistsPartialStateForUnsync(t *testing.T) {
+	t.Run("partial state from mid-sync skill error allows Unsync to clean cursor rule and written skills", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+			"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+		})
+
+		origSyncSkillDir := syncSkillDirFn
+		t.Cleanup(func() { syncSkillDirFn = origSyncSkillDir })
+		calls := 0
+		syncSkillDirFn = func(srcDir, dstDir string, allowScripts bool) ([]string, error) {
+			calls++
+			if calls == 2 {
+				return nil, errors.New("simulated disk write failure")
+			}
+			return origSyncSkillDir(srcDir, dstDir, allowScripts)
+		}
+
+		projectDir := t.TempDir()
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCursor, AgentClaude},
+		})
+		if err == nil || !strings.Contains(err.Error(), "simulated disk write failure") {
+			t.Fatalf("expected simulated mid-sync error, got: %v", err)
+		}
+
+		mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		if _, statErr := os.Stat(mdcPath); statErr != nil {
+			t.Fatalf("expected .cursor/rules/relic.mdc to exist before unsync: %v", statErr)
+		}
+
+		unsyncRes, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentCursor, AgentClaude},
+		})
+		if err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		if len(unsyncRes.SkippedFiles) != 0 {
+			t.Fatalf("expected no skipped files on Unsync after partial sync, got: %+v", unsyncRes)
+		}
+		if len(unsyncRes.RemovedDirs) != 1 {
+			t.Fatalf("expected 1 partially synced skill dir to be removed, got: %+v", unsyncRes)
+		}
+		if _, statErr := os.Stat(mdcPath); !os.IsNotExist(statErr) {
+			t.Fatal("expected .cursor/rules/relic.mdc to be removed by Unsync using persisted hash")
+		}
+		if _, statErr := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(statErr) {
+			t.Fatal("expected CLAUDE.md to be removed by Unsync")
+		}
+	})
+
+	t.Run("joins SaveSyncState error with original write error during partial recovery", func(t *testing.T) {
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		writeTestFile(t, blockerFile, "block")
+		t.Setenv("RELIC_HOME", blockerFile)
+
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+
+		origSyncSkillDir := syncSkillDirFn
+		t.Cleanup(func() { syncSkillDirFn = origSyncSkillDir })
+		syncSkillDirFn = func(srcDir, dstDir string, allowScripts bool) ([]string, error) {
+			return nil, errors.New("simulated copy error")
+		}
+
+		projectDir := t.TempDir()
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+		})
+		if err == nil {
+			t.Fatal("expected joined error on mid-sync write failure + state save failure")
+		}
+		if !strings.Contains(err.Error(), "simulated copy error") {
+			t.Fatalf("expected original write error in joined error, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "sync state") {
+			t.Fatalf("expected sync state save error in joined error, got: %v", err)
+		}
+	})
+}
+
+func TestSync_DryRunExcludeMatchesRealSyncWithPriorState(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	// First real sync for Claude with --exclude records Claude paths in sync-state.json.
+	firstRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude},
+		Exclude:   true,
+	})
+	if err != nil {
+		t.Fatalf("initial Sync() error: %v", err)
+	}
+	if len(firstRes.ExcludeEntries) != 2 {
+		t.Fatalf("expected 2 initial exclude entries (CLAUDE.md + .claude/skills/alpha/), got %v", firstRes.ExcludeEntries)
+	}
+
+	excludeBeforeDryRun, err := os.ReadFile(firstRes.ExcludeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := config.SyncStatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBeforeDryRun, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run sync for Codex with --exclude must merge prior Claude state.
+	dryRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCodex},
+		Exclude:   true,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("Sync(DryRun) error: %v", err)
+	}
+
+	// Verify dry-run did not mutate .git/info/exclude or sync-state.json.
+	excludeAfterDryRun, err := os.ReadFile(firstRes.ExcludeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(excludeAfterDryRun) != string(excludeBeforeDryRun) {
+		t.Fatalf("dry-run mutated .git/info/exclude:\nbefore:\n%s\nafter:\n%s", excludeBeforeDryRun, excludeAfterDryRun)
+	}
+	stateAfterDryRun, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stateAfterDryRun) != string(stateBeforeDryRun) {
+		t.Fatalf("dry-run mutated sync-state.json:\nbefore:\n%s\nafter:\n%s", stateBeforeDryRun, stateAfterDryRun)
+	}
+
+	// Real sync for Codex with --exclude must match dry-run ExcludeEntries exactly.
+	realRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCodex},
+		Exclude:   true,
+	})
+	if err != nil {
+		t.Fatalf("second Sync() error: %v", err)
+	}
+	if !slices.Equal(dryRes.ExcludeEntries, realRes.ExcludeEntries) {
+		t.Fatalf("dry-run ExcludeEntries %v != real sync ExcludeEntries %v", dryRes.ExcludeEntries, realRes.ExcludeEntries)
+	}
+	if len(dryRes.ExcludeEntries) != 4 {
+		t.Fatalf("expected 4 merged exclude entries, got %v", dryRes.ExcludeEntries)
 	}
 }
 
