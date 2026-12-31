@@ -272,8 +272,16 @@ func TestSync_AtomicStagePreservesExistingOnSourceSymlinkFailure(t *testing.T) {
 		t.Skipf("symlink creation unavailable: %v", err)
 	}
 
-	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err == nil {
+	_, dryErr := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}, DryRun: true})
+	if dryErr == nil {
+		t.Fatal("expected Sync(DryRun) to reject symlink inside source skill")
+	}
+	_, syncErr := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+	if syncErr == nil {
 		t.Fatal("expected Sync() to reject symlink inside source skill")
+	}
+	if dryErr.Error() != syncErr.Error() {
+		t.Fatalf("dry-run symlink error %q != real sync error %q", dryErr.Error(), syncErr.Error())
 	}
 	dstSkill := filepath.Join(projectDir, ".claude", "skills", "alpha", "SKILL.md")
 	data, err := os.ReadFile(dstSkill)

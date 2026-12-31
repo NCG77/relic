@@ -832,77 +832,12 @@ func removeMarkedBlock(existing, startMarker, endMarker string) (string, bool) {
 	}
 }
 
-func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, error) {
+func walkSkillDir(srcDir, skillName string, allowScripts bool, visit func(path, rel string, d os.DirEntry) error) ([]string, error) {
 	realSrc, err := filepath.EvalSymlinks(srcDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
 	}
 	var skipped []string
-	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to copy symlink %q from skill directory", path)
-		}
-		rel, err := filepath.Rel(realSrc, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		if d.IsDir() {
-			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
-				skipped = append(skipped, skillName+"/"+relSlash+"/")
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() == ManagedMarkerFile || allowScripts {
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
-		}
-		blocked, checkErr := isBlockedScriptFile(path, info.Mode())
-		if checkErr != nil {
-			return checkErr
-		}
-		if blocked {
-			skipped = append(skipped, skillName+"/"+relSlash)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return skipped, nil
-}
-
-// syncSkillDir stages the entire skill into a sibling temp directory before swapping it
-// into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.
-func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, err error) {
-	realSrc, err := filepath.EvalSymlinks(srcDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
-	}
-
-	parentDir := filepath.Dir(dstDir)
-	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create skill root %q: %w", parentDir, err)
-	}
-	stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
-	if err != nil {
-		return nil, fmt.Errorf("create staging dir: %w", err)
-	}
-	cleanStage := true
-	defer func() {
-		if cleanStage {
-			_ = os.RemoveAll(stageDir)
-		}
-	}()
-
-	skillName := filepath.Base(dstDir)
 	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -924,11 +859,10 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 				skipped = append(skipped, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
-			target := filepath.Join(stageDir, rel)
-			if !config.IsWithinDir(stageDir, target) {
-				return fmt.Errorf("unsafe destination path %q", target)
+			if visit != nil {
+				return visit(path, rel, d)
 			}
-			return os.MkdirAll(target, 0o755)
+			return nil
 		}
 
 		if d.Name() == ManagedMarkerFile {
@@ -950,9 +884,46 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 			}
 		}
 
+		if visit != nil {
+			return visit(path, rel, d)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return skipped, nil
+}
+
+func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, error) {
+	return walkSkillDir(srcDir, skillName, allowScripts, nil)
+}
+
+// syncSkillDir stages the entire skill into a sibling temp directory before swapping it
+// into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.
+func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, err error) {
+	parentDir := filepath.Dir(dstDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create skill root %q: %w", parentDir, err)
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	cleanStage := true
+	defer func() {
+		if cleanStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	skipped, err = walkSkillDir(srcDir, filepath.Base(dstDir), allowScripts, func(path, rel string, d os.DirEntry) error {
 		target := filepath.Join(stageDir, rel)
 		if !config.IsWithinDir(stageDir, target) {
 			return fmt.Errorf("unsafe destination path %q", target)
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
 		}
 		return copyFile(path, target)
 	})
