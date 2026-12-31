@@ -215,22 +215,14 @@ func EnsureGitExclude(projectDir string) (bool, error) {
 	if !gitops.IsGitRepo(projectDir) {
 		return false, nil
 	}
-	excludeFile, err := gitops.ExcludeFile(projectDir)
-	if err != nil {
-		return false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(excludeFile), 0o755); err != nil {
-		return false, fmt.Errorf("create git exclude dir: %w", err)
-	}
-	if info, statErr := os.Lstat(excludeFile); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("refusing to write through symlink %q", excludeFile)
+	data, exists, readErr := gitops.ReadExcludeFile(projectDir)
+	if readErr != nil {
+		return false, readErr
 	}
 
 	existing := ""
-	if data, readErr := os.ReadFile(excludeFile); readErr == nil {
+	if exists {
 		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	} else if !os.IsNotExist(readErr) {
-		return false, fmt.Errorf("read %q: %w", excludeFile, readErr)
 	}
 
 	block := excludeStartMarker + "\n" + excludeEntry + "\n" + excludeEndMarker
@@ -238,8 +230,8 @@ func EnsureGitExclude(projectDir string) (bool, error) {
 	if updated == existing {
 		return false, nil
 	}
-	if err := os.WriteFile(excludeFile, []byte(updated), 0o644); err != nil {
-		return false, fmt.Errorf("write %q: %w", excludeFile, err)
+	if err := gitops.WriteExcludeFile(projectDir, []byte(updated)); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -249,30 +241,19 @@ func RemoveGitExclude(projectDir string) (bool, error) {
 	if !gitops.IsGitRepo(projectDir) {
 		return false, nil
 	}
-	excludeFile, err := gitops.ExcludeFile(projectDir)
-	if err != nil {
-		return false, err
+	data, exists, readErr := gitops.ReadExcludeFile(projectDir)
+	if readErr != nil {
+		return false, readErr
 	}
-	info, statErr := os.Lstat(excludeFile)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
-			return false, nil
-		}
-		return false, statErr
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("refusing to modify symlink %q", excludeFile)
-	}
-	data, err := os.ReadFile(excludeFile)
-	if err != nil {
-		return false, err
+	if !exists {
+		return false, nil
 	}
 	original := strings.ReplaceAll(string(data), "\r\n", "\n")
 	updated, changed := removeBlock(original)
 	if !changed {
 		return false, nil
 	}
-	if err := os.WriteFile(excludeFile, []byte(updated), 0o644); err != nil {
+	if err := gitops.WriteExcludeFile(projectDir, []byte(updated)); err != nil {
 		return false, err
 	}
 	return true, nil

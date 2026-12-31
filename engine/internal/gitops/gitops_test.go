@@ -315,6 +315,173 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 	})
 }
 
+func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
+	t.Run("rejects symlinked .git", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		outsideGit := filepath.Join(t.TempDir(), "real.git")
+		if err := os.Rename(filepath.Join(repo, ".git"), outsideGit); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideGit, filepath.Join(repo, ".git")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected ExcludeFile() to reject symlinked .git")
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil {
+			t.Fatal("expected ReadExcludeFile() to reject symlinked .git")
+		}
+		if err := WriteExcludeFile(repo, []byte("blocked\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile() to reject symlinked .git")
+		}
+	})
+
+	t.Run("rejects symlinked .git/info", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		outside := t.TempDir()
+		infoDir := filepath.Join(repo, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected ExcludeFile() to reject symlinked .git/info")
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil {
+			t.Fatal("expected ReadExcludeFile() to reject symlinked .git/info")
+		}
+		if err := WriteExcludeFile(repo, []byte("blocked\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile() to reject symlinked .git/info")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("outside exclude file must not be created: err=%v", err)
+		}
+	})
+
+	t.Run("rejects symlinked .git/info/exclude", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		outsideTarget := filepath.Join(t.TempDir(), "target.txt")
+		writeFile(t, outsideTarget, "original\n")
+		excludePath := filepath.Join(repo, ".git", "info", "exclude")
+		_ = os.Remove(excludePath)
+		if err := os.Symlink(outsideTarget, excludePath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected ExcludeFile() to reject symlinked .git/info/exclude")
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil {
+			t.Fatal("expected ReadExcludeFile() to reject symlinked .git/info/exclude")
+		}
+		if err := WriteExcludeFile(repo, []byte("overwritten\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile() to reject symlinked .git/info/exclude")
+		}
+		got, err := os.ReadFile(outsideTarget)
+		if err != nil || string(got) != "original\n" {
+			t.Fatalf("outside target was modified: data=%q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("rejects unverified external gitfile", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		outsideGitDir := filepath.Join(t.TempDir(), "external-gitdir")
+		if err := os.Rename(filepath.Join(repo, ".git"), outsideGitDir); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(outsideGitDir, "info", "exclude"))
+		writeFile(t, filepath.Join(repo, ".git"), "gitdir: "+outsideGitDir+"\n")
+
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected ExcludeFile() to reject unverified external gitfile")
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil {
+			t.Fatal("expected ReadExcludeFile() to reject unverified external gitfile")
+		}
+		if err := WriteExcludeFile(repo, []byte("blocked\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile() to reject unverified external gitfile")
+		}
+		if _, err := os.Stat(filepath.Join(outsideGitDir, "info", "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("external gitdir info/exclude must not be created: err=%v", err)
+		}
+	})
+
+	t.Run("allows symlinked repo root", func(t *testing.T) {
+		realRepo := t.TempDir()
+		runTestGit(t, realRepo, "init")
+		linkRepo := filepath.Join(t.TempDir(), "repo-link")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		excludePath, err := ExcludeFile(linkRepo)
+		if err != nil {
+			t.Fatalf("ExcludeFile() through symlinked repo root failed: %v", err)
+		}
+		wantRealRepo, err := filepath.EvalSymlinks(realRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantExclude := filepath.Join(wantRealRepo, ".git", "info", "exclude")
+		if filepath.Clean(excludePath) != filepath.Clean(wantExclude) {
+			t.Fatalf("ExcludeFile() = %q, want %q", excludePath, wantExclude)
+		}
+		if err := WriteExcludeFile(linkRepo, []byte("*.tmp\n")); err != nil {
+			t.Fatalf("WriteExcludeFile() through symlinked repo root failed: %v", err)
+		}
+		data, exists, err := ReadExcludeFile(linkRepo)
+		if err != nil || !exists || string(data) != "*.tmp\n" {
+			t.Fatalf("ReadExcludeFile() = (%q, %v, %v), want (*.tmp\\n, true, nil)", string(data), exists, err)
+		}
+	})
+
+	t.Run("allows legitimate git worktree", func(t *testing.T) {
+		mainRepo := t.TempDir()
+		runTestGit(t, mainRepo, "init")
+		runTestGit(t, mainRepo, "config", "user.email", "test@example.com")
+		runTestGit(t, mainRepo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(mainRepo, "README.md"), "# Main\n")
+		runTestGit(t, mainRepo, "add", "README.md")
+		runTestGit(t, mainRepo, "commit", "-m", "initial")
+
+		wtDir := filepath.Join(t.TempDir(), "wt")
+		runTestGit(t, mainRepo, "worktree", "add", wtDir, "-b", "wt-branch")
+
+		// Remove info directory to ensure WriteExcludeFile recreates it safely after validation.
+		if err := os.RemoveAll(filepath.Join(mainRepo, ".git", "info")); err != nil {
+			t.Fatal(err)
+		}
+
+		excludePath, err := ExcludeFile(wtDir)
+		if err != nil {
+			t.Fatalf("ExcludeFile() on legitimate worktree failed: %v", err)
+		}
+		wantMainRepo, err := filepath.EvalSymlinks(mainRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantExclude := filepath.Join(wantMainRepo, ".git", "info", "exclude")
+		if filepath.Clean(excludePath) != filepath.Clean(wantExclude) {
+			t.Fatalf("ExcludeFile() = %q, want %q", excludePath, wantExclude)
+		}
+		if err := WriteExcludeFile(wtDir, []byte(".relic/memory.md\n")); err != nil {
+			t.Fatalf("WriteExcludeFile() on legitimate worktree failed: %v", err)
+		}
+		data, exists, err := ReadExcludeFile(wtDir)
+		if err != nil || !exists || string(data) != ".relic/memory.md\n" {
+			t.Fatalf("ReadExcludeFile() = (%q, %v, %v), want (.relic/memory.md\\n, true, nil)", string(data), exists, err)
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
