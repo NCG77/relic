@@ -69,9 +69,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "compile":
 		return runCompile(args[1:], stdout, stderr)
 	case "mcp":
-		return runMCP(args[1:], stderr)
+		return runMCP(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
+		fmt.Fprintf(stderr, "error: unknown command %q\n\n", args[0])
 		printUsage(stderr)
 		return 2
 	}
@@ -80,41 +80,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runInit(args []string, stdout, stderr io.Writer) int {
 	dir := "."
 	var fromSource, branch string
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
-			return 0
-		case arg == "--from" || strings.HasPrefix(arg, "--from="):
-			val, nextIdx, err := readFlagValue(args, i, "--from")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			fromSource = val
-		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
-			name := flagBaseName(arg, "--branch", "-b")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			branch = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.String(&fromSource, "--source", "--from")
+	fs.String(&branch, "--branch", "-b")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, "Usage: relic init [dir] [--source|--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	if len(positional) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+		fmt.Fprintf(stderr, "error: unexpected argument %q\nUsage: relic init [dir] [--source|--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]\n", positional[1])
 		return 2
 	}
 	if len(positional) == 1 {
@@ -122,7 +104,6 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var created []string
-	var err error
 	if fromSource != "" {
 		_, brain, resolveErr := resolveBrain(fromSource, branch, false)
 		if resolveErr != nil {
@@ -155,35 +136,23 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 func runUse(args []string, stdout, stderr io.Writer) int {
 	var branch string
 	var forceRefresh bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
-			return 0
-		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
-			name := flagBaseName(arg, "--branch", "-b")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			branch = val
-		case arg == "--refresh":
-			forceRefresh = true
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.String(&branch, "--branch", "-b")
+	fs.Bool(&forceRefresh, "--refresh")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	if len(positional) != 1 {
-		fmt.Fprintln(stderr, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stderr, "error: expected exactly one brain source\nUsage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 		return 2
 	}
 
@@ -211,12 +180,17 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 }
 
 func runList(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
+	positional, help, err := newFlagSet().Parse(args)
+	if help {
 		fmt.Fprintln(stdout, "Usage: relic list")
 		return 0
 	}
-	if len(args) > 0 {
-		fmt.Fprintln(stderr, "Usage: relic list")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
 		return 2
 	}
 
@@ -257,7 +231,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--scope project|global | --project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -311,41 +285,61 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func registerScopeFlags(fs *flagSet, scope *syncer.Scope) {
+	scopeSet := false
+	setScope := func(next syncer.Scope) error {
+		if scopeSet && *scope != next {
+			return fmt.Errorf("conflicting scope flags: cannot combine %s and %s", *scope, next)
+		}
+		*scope = next
+		scopeSet = true
+		return nil
+	}
+
+	fs.BoolFunc(func() error { return setScope(syncer.ScopeProject) }, "--project")
+	fs.BoolFunc(func() error { return setScope(syncer.ScopeGlobal) }, "--global", "-g")
+	fs.StringFunc(func(val string) error {
+		switch strings.ToLower(strings.TrimSpace(val)) {
+		case "project":
+			return setScope(syncer.ScopeProject)
+		case "global":
+			return setScope(syncer.ScopeGlobal)
+		default:
+			return fmt.Errorf("invalid scope %q (expected project or global)", val)
+		}
+	}, "--scope")
+}
+
 func runUnsync(args []string, stdout, stderr io.Writer) int {
 	opts := syncer.Options{
 		Scope:  syncer.ScopeProject,
 		Agents: syncer.DefaultAgents,
 	}
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
-			return 0
-		case arg == "--project":
-			opts.Scope = syncer.ScopeProject
-		case arg == "--global" || arg == "-g":
-			opts.Scope = syncer.ScopeGlobal
-		case arg == "--dry-run":
-			opts.DryRun = true
-		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
-			val, nextIdx, err := readFlagValue(args, i, "--agents")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			parsed, err := syncer.ParseAgents(val)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			opts.Agents = parsed
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
+	fs := newFlagSet()
+	registerScopeFlags(fs, &opts.Scope)
+	fs.Bool(&opts.DryRun, "--dry-run")
+	fs.StringFunc(func(val string) error {
+		parsed, err := syncer.ParseAgents(val)
+		if err != nil {
+			return err
 		}
+		opts.Agents = parsed
+		return nil
+	}, "--agents")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, "Usage: relic unsync [--scope project|global | --project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	res, err := syncer.Unsync(opts)
@@ -402,70 +396,36 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 	var sourceOverride, branch string
 	var forceRefresh bool
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			return opts, "", "", false, true, nil
-		case arg == "--project":
-			opts.Scope = syncer.ScopeProject
-		case arg == "--global" || arg == "-g":
-			opts.Scope = syncer.ScopeGlobal
-		case arg == "--exclude":
-			opts.Exclude = true
-		case arg == "--force":
-			opts.Force = true
-		case arg == "--allow-scripts":
-			opts.AllowScripts = true
-		case arg == "--dry-run":
-			opts.DryRun = true
-		case arg == "--no-project-memory":
-			opts.NoProjectMemory = true
-		case arg == "--refresh":
-			forceRefresh = true
-		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
-			val, nextIdx, err := readFlagValue(args, i, "--project-name")
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			i = nextIdx
-			opts.ProjectName = val
-		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
-			val, nextIdx, err := readFlagValue(args, i, "--agents")
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			i = nextIdx
-			parsed, err := syncer.ParseAgents(val)
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			opts.Agents = parsed
-		case arg == "--profile" || strings.HasPrefix(arg, "--profile="):
-			val, nextIdx, err := readFlagValue(args, i, "--profile")
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			i = nextIdx
-			opts.Profile = val
-		case arg == "--source" || strings.HasPrefix(arg, "--source="):
-			val, nextIdx, err := readFlagValue(args, i, "--source")
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			i = nextIdx
-			sourceOverride = val
-		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
-			name := flagBaseName(arg, "--branch", "-b")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				return opts, "", "", false, false, err
-			}
-			i = nextIdx
-			branch = val
-		default:
-			return opts, "", "", false, false, fmt.Errorf("unexpected argument %q", arg)
+	fs := newFlagSet()
+	registerScopeFlags(fs, &opts.Scope)
+	fs.Bool(&opts.Exclude, "--exclude")
+	fs.Bool(&opts.Force, "--force")
+	fs.Bool(&opts.AllowScripts, "--allow-scripts")
+	fs.Bool(&opts.DryRun, "--dry-run")
+	fs.Bool(&opts.NoProjectMemory, "--no-project-memory")
+	fs.Bool(&forceRefresh, "--refresh")
+	fs.String(&opts.ProjectName, "--project-name")
+	fs.StringFunc(func(val string) error {
+		parsed, err := syncer.ParseAgents(val)
+		if err != nil {
+			return err
 		}
+		opts.Agents = parsed
+		return nil
+	}, "--agents")
+	fs.String(&opts.Profile, "--profile")
+	fs.String(&sourceOverride, "--source")
+	fs.String(&branch, "--branch", "-b")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		return opts, "", "", false, true, nil
+	}
+	if err != nil {
+		return opts, "", "", false, false, err
+	}
+	if len(positional) > 0 {
+		return opts, "", "", false, false, fmt.Errorf("unexpected argument %q", positional[0])
 	}
 
 	return opts, sourceOverride, branch, forceRefresh, false, nil
@@ -473,34 +433,22 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
 	section := "General"
-	var ruleParts []string
+	fs := newFlagSet()
+	fs.String(&section, "--section", "-s")
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] "<rule>"`)
-			return 0
-		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
-			name := flagBaseName(arg, "--section", "-s")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			section = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			ruleParts = append(ruleParts, arg)
-		}
+	ruleParts, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, `Usage: relic learn [--section <name>] "<rule>"`)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	rule := strings.TrimSpace(strings.Join(ruleParts, " "))
 	if rule == "" {
-		fmt.Fprintln(stderr, `Usage: relic learn [--section <name>] "<rule>"`)
+		fmt.Fprintln(stderr, `error: missing rule text`+"\n"+`Usage: relic learn [--section <name>] "<rule>"`)
 		return 2
 	}
 
@@ -528,13 +476,18 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 }
 
 func runForget(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
+	positional, help, err := newFlagSet().Parse(args)
+	if help {
 		fmt.Fprintln(stdout, `Usage: relic forget "<rule-or-match>"`)
 		return 0
 	}
-	query := strings.TrimSpace(strings.Join(args, " "))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	query := strings.TrimSpace(strings.Join(positional, " "))
 	if query == "" {
-		fmt.Fprintln(stderr, `Usage: relic forget "<rule-or-match>"`)
+		fmt.Fprintln(stderr, `error: missing rule or match query`+"\n"+`Usage: relic forget "<rule-or-match>"`)
 		return 2
 	}
 
@@ -556,33 +509,21 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 
 func runReplace(args []string, stdout, stderr io.Writer) int {
 	var section string
-	var positional []string
+	fs := newFlagSet()
+	fs.String(&section, "--section", "-s")
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
-			return 0
-		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
-			name := flagBaseName(arg, "--section", "-s")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			section = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	if len(positional) != 2 {
-		fmt.Fprintln(stderr, `Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
+		fmt.Fprintln(stderr, `error: expected "<old-match>" and "<new-rule>"`+"\n"+`Usage: relic replace [--section <name>] "<old-match>" "<new-rule>"`)
 		return 2
 	}
 
@@ -634,17 +575,21 @@ func printBudgetWarnings(w io.Writer, styleMD string) {
 
 func runPull(args []string, stdout, stderr io.Writer) int {
 	dryRun := false
-	for _, arg := range args {
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic pull [--dry-run]")
-			return 0
-		case arg == "--dry-run":
-			dryRun = true
-		default:
-			fmt.Fprintln(stderr, "Usage: relic pull [--dry-run]")
-			return 2
-		}
+	fs := newFlagSet()
+	fs.Bool(&dryRun, "--dry-run")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, "Usage: relic pull [--dry-run]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	cfg, err := config.Load()
@@ -709,12 +654,17 @@ func runPull(args []string, stdout, stderr io.Writer) int {
 }
 
 func runPush(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
+	positional, help, err := newFlagSet().Parse(args)
+	if help {
 		fmt.Fprintln(stdout, "Usage: relic push")
 		return 0
 	}
-	if len(args) > 0 {
-		fmt.Fprintln(stderr, "Usage: relic push")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
 		return 2
 	}
 
@@ -741,12 +691,17 @@ func runPush(args []string, stdout, stderr io.Writer) int {
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
+	positional, help, err := newFlagSet().Parse(args)
+	if help {
 		fmt.Fprintln(stdout, "Usage: relic status")
 		return 0
 	}
-	if len(args) > 0 {
-		fmt.Fprintln(stderr, "Usage: relic status")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
 		return 2
 	}
 
@@ -796,18 +751,23 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
+	positional, help, err := newFlagSet().Parse(args)
+	if help {
 		fmt.Fprintln(stdout, "Usage: relic validate [dir]")
 		return 0
 	}
-	if len(args) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic validate [dir]")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 1 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\nUsage: relic validate [dir]\n", positional[1])
 		return 2
 	}
 
 	var dir string
-	if len(args) == 1 {
-		resolved, err := config.ResolveBrainSubdir(args[0], "")
+	if len(positional) == 1 {
+		resolved, err := config.ResolveBrainSubdir(positional[0], "")
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -898,26 +858,15 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 
 func parseCompileArgs(args []string) (dir, outDir string, help bool, err error) {
 	outDir = "dist"
-	var positional []string
+	fs := newFlagSet()
+	fs.String(&outDir, "--out", "-o")
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			return "", "", true, nil
-		case arg == "--out" || arg == "-o" || strings.HasPrefix(arg, "--out=") || strings.HasPrefix(arg, "-o="):
-			name := flagBaseName(arg, "--out", "-o")
-			val, nextIdx, flagErr := readFlagValue(args, i, name)
-			if flagErr != nil {
-				return "", "", false, flagErr
-			}
-			i = nextIdx
-			outDir = val
-		case strings.HasPrefix(arg, "-"):
-			return "", "", false, fmt.Errorf("unknown flag %q", arg)
-		default:
-			positional = append(positional, arg)
-		}
+	positional, helpRequested, parseErr := fs.Parse(args)
+	if helpRequested {
+		return "", "", true, nil
+	}
+	if parseErr != nil {
+		return "", "", false, parseErr
 	}
 
 	if len(positional) > 1 {
@@ -933,46 +882,15 @@ func parseCompileArgs(args []string) (dir, outDir string, help bool, err error) 
 	return dir, outDir, false, nil
 }
 
-func flagBaseName(arg, longName, shortName string) string {
-	if arg == shortName || strings.HasPrefix(arg, shortName+"=") {
-		return shortName
-	}
-	return longName
-}
-
-func readFlagValue(args []string, idx int, flagName string) (string, int, error) {
-	arg := args[idx]
-	prefix := flagName + "="
-	if strings.HasPrefix(arg, prefix) {
-		val := strings.TrimPrefix(arg, prefix)
-		if strings.TrimSpace(val) == "" {
-			return "", idx, fmt.Errorf("flag %s requires a non-empty value", prefix)
-		}
-		return val, idx, nil
-	}
-	if idx+1 >= len(args) {
-		return "", idx, fmt.Errorf("flag %s requires a value", flagName)
-	}
-	val := args[idx+1]
-	if strings.TrimSpace(val) == "" {
-		return "", idx + 1, fmt.Errorf("flag %s requires a non-empty value", flagName)
-	}
-	return val, idx + 1, nil
-}
-
-func isHelpFlag(arg string) bool {
-	return arg == "-h" || arg == "--help"
-}
-
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "relic — Git-first personal AI engineering brain & skill manager")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+	fmt.Fprintln(w, "  relic init [dir] [--source|--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
-	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+	fmt.Fprintln(w, "  relic sync [--scope project|global | --project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic unsync [--scope project|global | --project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)

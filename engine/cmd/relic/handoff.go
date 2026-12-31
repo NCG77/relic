@@ -54,24 +54,21 @@ func resolveProjectDir(raw string) (string, error) {
 
 func runHandoffShow(args []string, stdout, stderr io.Writer) int {
 	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	fs := newFlagSet()
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printHandoffUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	dir, err := resolveProjectDir(dirArg)
@@ -94,24 +91,21 @@ func runHandoffShow(args []string, stdout, stderr io.Writer) int {
 
 func runHandoffPath(args []string, stdout, stderr io.Writer) int {
 	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	fs := newFlagSet()
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printHandoffUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {
@@ -126,83 +120,33 @@ func runHandoffSave(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var dirArg string
 	var track, doSync bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--track":
-			track = true
-		case arg == "--sync":
-			doSync = true
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--goal" || strings.HasPrefix(arg, "--goal="):
-			val, nextIdx, err := readFlagValue(args, i, "--goal")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Goal = val
-		case arg == "--agent" || strings.HasPrefix(arg, "--agent="):
-			val, nextIdx, err := readFlagValue(args, i, "--agent")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Agent = val
-		case arg == "--decision" || strings.HasPrefix(arg, "--decision="):
-			val, nextIdx, err := readFlagValue(args, i, "--decision")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Decisions = append(entry.Decisions, val)
-		case arg == "--done" || strings.HasPrefix(arg, "--done="):
-			val, nextIdx, err := readFlagValue(args, i, "--done")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Completed = append(entry.Completed, val)
-		case arg == "--next" || strings.HasPrefix(arg, "--next="):
-			val, nextIdx, err := readFlagValue(args, i, "--next")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.NextSteps = append(entry.NextSteps, val)
-		case arg == "--blocker" || strings.HasPrefix(arg, "--blocker="):
-			val, nextIdx, err := readFlagValue(args, i, "--blocker")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Blockers = append(entry.Blockers, val)
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.Bool(&track, "--track")
+	fs.Bool(&doSync, "--sync")
+	fs.String(&dirArg, "--dir")
+	fs.String(&entry.Goal, "--goal")
+	fs.String(&entry.Agent, "--agent")
+	fs.StringSlice(&entry.Decisions, "--decision")
+	fs.StringSlice(&entry.Completed, "--done")
+	fs.StringSlice(&entry.NextSteps, "--next")
+	fs.StringSlice(&entry.Blockers, "--blocker")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printHandoffUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
-	if len(positional) > 0 && entry.Goal == "" {
+	if len(positional) > 0 {
+		if fs.Seen("--goal") {
+			fmt.Fprintf(stderr, "error: cannot combine --goal with positional arguments (%q)\n", strings.Join(positional, " "))
+			return 2
+		}
 		entry.Goal = strings.Join(positional, " ")
 	}
 
@@ -225,49 +169,22 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var agent, dirArg string
 	var track, doSync bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--track":
-			track = true
-		case arg == "--sync":
-			doSync = true
-		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
-			name := flagBaseName(arg, "--section", "-s")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			section = val
-		case arg == "--agent" || strings.HasPrefix(arg, "--agent="):
-			val, nextIdx, err := readFlagValue(args, i, "--agent")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			agent = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.Bool(&track, "--track")
+	fs.Bool(&doSync, "--sync")
+	fs.String(&section, "--section", "-s")
+	fs.String(&agent, "--agent")
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printHandoffUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	text := strings.TrimSpace(strings.Join(positional, " "))
@@ -293,24 +210,21 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 
 func runHandoffClear(args []string, stdout, stderr io.Writer) int {
 	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	fs := newFlagSet()
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printHandoffUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {

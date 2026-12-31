@@ -98,38 +98,27 @@ type saveProjectContextInput struct {
 	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
 }
 
-func runMCP(args []string, stderr io.Writer) int {
+func runMCP(args []string, stdout, stderr io.Writer) int {
 	var defaultSource, defaultBranch string
 	allowWrites := false
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
-			return 0
-		case arg == "--allow-writes":
-			allowWrites = true
-		case arg == "--source" || strings.HasPrefix(arg, "--source="):
-			val, nextIdx, err := readFlagValue(args, i, "--source")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			defaultSource = val
-		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
-			name := flagBaseName(arg, "--branch", "-b")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			defaultBranch = val
-		default:
-			fmt.Fprintf(stderr, "unknown flag %q\n", arg)
-			return 2
-		}
+
+	fs := newFlagSet()
+	fs.Bool(&allowWrites, "--allow-writes")
+	fs.String(&defaultSource, "--source")
+	fs.String(&defaultBranch, "--branch", "-b")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		fmt.Fprintln(stdout, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

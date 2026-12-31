@@ -762,13 +762,14 @@ func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
 		t.Fatal("expected readSafeSkillFile to reject oversized SKILL.md")
 	}
 
-	var stderr bytes.Buffer
-	if code := runMCP([]string{"--help"}, &stderr); code != 0 || !strings.Contains(stderr.String(), "--allow-writes") {
-		t.Fatalf("mcp --help failed: code=%d err=%q", code, stderr.String())
+	var stdout, stderr bytes.Buffer
+	if code := runMCP([]string{"--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "--allow-writes") || stderr.Len() != 0 {
+		t.Fatalf("mcp --help failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
+	stdout.Reset()
 	stderr.Reset()
-	if code := runMCP([]string{"--unknown"}, &stderr); code != 2 {
-		t.Fatalf("mcp unknown flag want exit 2, got %d", code)
+	if code := runMCP([]string{"--bad"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), `error: unknown flag "--bad"`) {
+		t.Fatalf("mcp unknown flag want exit 2 with error prefix, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 }
 
@@ -1070,4 +1071,405 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 
 	cancel()
 	<-serverErr
+}
+
+func TestFlagSet_Parsing(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantPos   []string
+		wantHelp  bool
+		wantErr   string
+		wantFlag  string
+		wantBool  bool
+		wantSlice []string
+		wantSeen  map[string]bool
+	}{
+		{
+			name:     "long and short forms with equals and space",
+			args:     []string{"--name", "alpha", "-f=val", "--flag", "pos1"},
+			wantPos:  []string{"pos1"},
+			wantFlag: "alpha",
+			wantBool: true,
+			wantSeen: map[string]bool{"--name": true, "-n": true, "--file": true, "-f": true, "--flag": true},
+		},
+		{
+			name:      "repeatable slice flag",
+			args:      []string{"--item", "one", "--item=two", "pos"},
+			wantPos:   []string{"pos"},
+			wantSlice: []string{"one", "two"},
+			wantSeen:  map[string]bool{"--item": true},
+		},
+		{
+			name:     "help anywhere before double dash",
+			args:     []string{"--name", "alpha", "--help", "pos"},
+			wantHelp: true,
+		},
+		{
+			name:     "short help before double dash",
+			args:     []string{"pos", "-h"},
+			wantHelp: true,
+		},
+		{
+			name:     "double dash stops flag and help parsing",
+			args:     []string{"--name=beta", "--", "--help", "-x", "--unknown"},
+			wantPos:  []string{"--help", "-x", "--unknown"},
+			wantFlag: "beta",
+			wantSeen: map[string]bool{"--name": true, "--flag": false},
+		},
+		{
+			name:    "unknown flag rejected",
+			args:    []string{"--typo", "val"},
+			wantErr: `unknown flag "--typo"`,
+		},
+		{
+			name:    "missing value rejected",
+			args:    []string{"--name"},
+			wantErr: "flag --name requires a value",
+		},
+		{
+			name:    "empty equals value rejected",
+			args:    []string{"--name="},
+			wantErr: "flag --name= requires a non-empty value",
+		},
+		{
+			name:    "bool flag with value rejected",
+			args:    []string{"--flag=true"},
+			wantErr: "flag --flag does not take a value",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var nameVal, fileVal string
+			var boolVal bool
+			var items []string
+
+			fs := newFlagSet()
+			fs.String(&nameVal, "--name", "-n")
+			fs.String(&fileVal, "--file", "-f")
+			fs.Bool(&boolVal, "--flag")
+			fs.StringSlice(&items, "--item")
+
+			pos, help, err := fs.Parse(tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if help != tc.wantHelp {
+				t.Fatalf("help = %v, want %v", help, tc.wantHelp)
+			}
+			if tc.wantHelp {
+				return
+			}
+			if !slices.Equal(pos, tc.wantPos) {
+				t.Fatalf("pos = %v, want %v", pos, tc.wantPos)
+			}
+			if nameVal != tc.wantFlag {
+				t.Fatalf("nameVal = %q, want %q", nameVal, tc.wantFlag)
+			}
+			if boolVal != tc.wantBool {
+				t.Fatalf("boolVal = %v, want %v", boolVal, tc.wantBool)
+			}
+			if !slices.Equal(items, tc.wantSlice) {
+				t.Fatalf("items = %v, want %v", items, tc.wantSlice)
+			}
+			for k, want := range tc.wantSeen {
+				if got := fs.Seen(k); got != want {
+					t.Fatalf("Seen(%q) = %v, want %v", k, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCLI_FlagParsingAndHarmonization(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "demo-proj")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	// 1. project style with flags before subcommand adds rule to project "demo".
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "--project", "demo", "add", "Keep diffs small."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style flags-before-subcommand failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	demoStyleBytes, err := os.ReadFile(filepath.Join(brainDir, "projects", "demo", "STYLE.md"))
+	if err != nil {
+		t.Fatalf("expected projects/demo/STYLE.md to be created: %v", err)
+	}
+	if !strings.Contains(string(demoStyleBytes), "Keep diffs small.") {
+		t.Fatalf("expected rule in projects/demo/STYLE.md, got:\n%s", string(demoStyleBytes))
+	}
+
+	// Replace with and without --section/-s (testing explicit presence tracking).
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "--project", "demo", "replace", "Keep diffs small.", "Keep pull requests focused."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style replace failed: code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "--project", "demo", "-s", "Review", "replace", "Keep pull requests focused.", "Keep PRs small."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style replace -s failed: code=%d err=%q", code, stderr.String())
+	}
+	demoStyleBytes, _ = os.ReadFile(filepath.Join(brainDir, "projects", "demo", "STYLE.md"))
+	if !strings.Contains(string(demoStyleBytes), "## Review") || !strings.Contains(string(demoStyleBytes), "Keep PRs small.") {
+		t.Fatalf("expected rule moved under Review section:\n%s", string(demoStyleBytes))
+	}
+
+	// 2. forget with -- allows queries starting with '-'.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "--", "-dash-prefixed rule"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn -- -dash-prefixed rule failed: code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"forget", "--", "-dash-prefixed"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("forget -- -dash-prefixed failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 3. init --source works alongside legacy --from.
+	copyViaSource := filepath.Join(t.TempDir(), "copy-source")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", copyViaSource, "--source", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --source failed: code=%d err=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(copyViaSource, "AGENTS.md")); err != nil {
+		t.Fatalf("init --source did not copy AGENTS.md: %v", err)
+	}
+
+	// 4. project show --doc, --file, and -f all work.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--project", "demo", "--goal", "Ship CLI"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status write failed: code=%d err=%q", code, stderr.String())
+	}
+	for _, flag := range []string{"--doc", "--file", "-f"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"project", "show", "--project", "demo", flag, "status"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Ship CLI") {
+			t.Fatalf("project show %s status failed: code=%d out=%q err=%q", flag, code, stdout.String(), stderr.String())
+		}
+	}
+
+	// 5. sync/unsync --scope project|global alias works alongside --project/--global.
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--scope", "project", "--dry-run"}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "scope: project") {
+		t.Fatalf("sync --scope project failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unsync", "--scope=project", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unsync --scope=project failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 6. Table-driven error cases: every invalid flag, conflicting argument, or misplaced write flag exits 2 with "error: ".
+	handoffDir := filepath.Join(t.TempDir(), "handoff-check")
+	if err := os.MkdirAll(handoffDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	errorCases := []struct {
+		name       string
+		args       []string
+		wantStderr string
+	}{
+		{
+			name:       "project style list extra positional",
+			args:       []string{"project", "style", "list", "extra"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project style default list with --push",
+			args:       []string{"project", "style", "--push"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project style default list with --section",
+			args:       []string{"project", "style", "--section", "Go"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project style show with --push",
+			args:       []string{"project", "style", "show", "--push"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project style forget with --section",
+			args:       []string{"project", "style", "forget", "--section", "Go", "rule"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "forget unknown flag",
+			args:       []string{"forget", "--unknown", "rule"},
+			wantStderr: `error: unknown flag "--unknown"`,
+		},
+		{
+			name:       "handoff save conflicting --goal and positional",
+			args:       []string{"handoff", "save", "--dir", handoffDir, "--goal", "Ship", "stray"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project status --push without write flags",
+			args:       []string{"project", "status", "--push"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project status --agent without write flags",
+			args:       []string{"project", "status", "--agent", "claude"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project plan --push without content",
+			args:       []string{"project", "plan", "--push"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project plan --append without content",
+			args:       []string{"project", "plan", "--append"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "project plan --file with positional text",
+			args:       []string{"project", "plan", "--file", "plan.md", "inline"},
+			wantStderr: "error:",
+		},
+		{
+			name:       "mcp unknown flag",
+			args:       []string{"mcp", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+		{
+			name:       "sync conflicting scopes",
+			args:       []string{"sync", "--project", "--global"},
+			wantStderr: "error: conflicting scope",
+		},
+		{
+			name:       "sync conflicting --scope and --global",
+			args:       []string{"sync", "--scope", "project", "--global"},
+			wantStderr: "error: conflicting scope",
+		},
+		{
+			name:       "sync invalid --scope",
+			args:       []string{"sync", "--scope", "invalid"},
+			wantStderr: "error: invalid scope",
+		},
+		{
+			name:       "unsync conflicting scopes",
+			args:       []string{"unsync", "--scope", "global", "--project"},
+			wantStderr: "error: conflicting scope",
+		},
+		{
+			name:       "list unknown flag",
+			args:       []string{"list", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+		{
+			name:       "pull unknown flag",
+			args:       []string{"pull", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+		{
+			name:       "push unknown flag",
+			args:       []string{"push", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+		{
+			name:       "status unknown flag",
+			args:       []string{"status", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+		{
+			name:       "validate unknown flag",
+			args:       []string{"validate", "--bad"},
+			wantStderr: `error: unknown flag "--bad"`,
+		},
+	}
+
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			code := run(tc.args, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("run(%v) exit code = %d, want 2 (stdout=%q, stderr=%q)", tc.args, code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("run(%v) stderr = %q, want substring %q", tc.args, stderr.String(), tc.wantStderr)
+			}
+		})
+	}
+
+	// Verify handoff save wrote no file on conflict error.
+	if _, err := os.Stat(filepath.Join(handoffDir, ".relic", "memory.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected handoff save conflict to write no file, got stat err=%v", err)
+	}
+
+	// 7. Every command --help writes to stdout and exits 0.
+	helpCases := [][]string{
+		{"--help"},
+		{"init", "--help"},
+		{"use", "--help"},
+		{"list", "--help"},
+		{"sync", "--help"},
+		{"unsync", "--help"},
+		{"handoff", "--help"},
+		{"handoff", "save", "--help"},
+		{"project", "--help"},
+		{"project", "style", "--project", "demo", "--help"},
+		{"learn", "--help"},
+		{"forget", "--help"},
+		{"replace", "--help"},
+		{"pull", "--help"},
+		{"push", "--help"},
+		{"status", "--help"},
+		{"validate", "--help"},
+		{"compile", "--help"},
+		{"mcp", "--help"},
+	}
+	for _, args := range helpCases {
+		t.Run("help_"+strings.Join(args, "_"), func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			code := run(args, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("run(%v) exit code = %d, want 0 (stderr=%q)", args, code, stderr.String())
+			}
+			if stdout.Len() == 0 {
+				t.Fatalf("run(%v) wrote nothing to stdout", args)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("run(%v) wrote unexpected stderr: %q", args, stderr.String())
+			}
+		})
+	}
 }

@@ -57,7 +57,7 @@ func printProjectUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  relic project list")
 	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
-	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
+	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--doc|--file status|plan|decisions|style]")
 	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
 	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
 	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
@@ -69,24 +69,21 @@ func printProjectUsage(w io.Writer) {
 
 func runProjectList(args []string, stdout, stderr io.Writer) int {
 	var dirArg string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	fs := newFlagSet()
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	entry, brain, err := resolveBrain("", "", false)
@@ -120,34 +117,24 @@ func runProjectList(args []string, stdout, stderr io.Writer) int {
 func runProjectInit(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg string
 	var push bool
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+
+	fs := newFlagSet()
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	entry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
@@ -178,40 +165,24 @@ func runProjectInit(args []string, stdout, stderr io.Writer) int {
 
 func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, fileArg string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--file" || strings.HasPrefix(arg, "--file="):
-			val, nextIdx, err := readFlagValue(args, i, "--file")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			fileArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+
+	fs := newFlagSet()
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&fileArg, "--doc", "--file", "-f")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
@@ -254,32 +225,23 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 
 func runProjectPath(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+
+	fs := newFlagSet()
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
@@ -300,87 +262,40 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var projectArg, dirArg string
 	var push bool
-	hasWrite := false
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--agent" || strings.HasPrefix(arg, "--agent="):
-			val, nextIdx, err := readFlagValue(args, i, "--agent")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Agent = val
-		case arg == "--goal" || strings.HasPrefix(arg, "--goal="):
-			val, nextIdx, err := readFlagValue(args, i, "--goal")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Goal = val
-			hasWrite = true
-		case arg == "--decision" || strings.HasPrefix(arg, "--decision="):
-			val, nextIdx, err := readFlagValue(args, i, "--decision")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Decisions = append(entry.Decisions, val)
-			hasWrite = true
-		case arg == "--done" || strings.HasPrefix(arg, "--done="):
-			val, nextIdx, err := readFlagValue(args, i, "--done")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Completed = append(entry.Completed, val)
-			hasWrite = true
-		case arg == "--next" || strings.HasPrefix(arg, "--next="):
-			val, nextIdx, err := readFlagValue(args, i, "--next")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.NextSteps = append(entry.NextSteps, val)
-			hasWrite = true
-		case arg == "--blocker" || strings.HasPrefix(arg, "--blocker="):
-			val, nextIdx, err := readFlagValue(args, i, "--blocker")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			entry.Blockers = append(entry.Blockers, val)
-			hasWrite = true
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+	fs := newFlagSet()
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&entry.Agent, "--agent")
+	fs.String(&entry.Goal, "--goal")
+	fs.StringSlice(&entry.Decisions, "--decision")
+	fs.StringSlice(&entry.Completed, "--done")
+	fs.StringSlice(&entry.NextSteps, "--next")
+	fs.StringSlice(&entry.Blockers, "--blocker")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
+	}
+
+	hasWrite := fs.Seen("--goal") || fs.Seen("--decision") || fs.Seen("--done") || fs.Seen("--next") || fs.Seen("--blocker")
+	if !hasWrite {
+		if fs.Seen("--push") {
+			fmt.Fprintln(stderr, "error: --push requires at least one status write flag (--goal, --decision, --done, --next, or --blocker)")
+			return 2
+		}
+		if fs.Seen("--agent") {
+			fmt.Fprintln(stderr, "error: --agent requires at least one status write flag (--goal, --decision, --done, --next, or --blocker)")
 			return 2
 		}
 	}
@@ -418,60 +333,27 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var projectArg, dirArg, agent string
 	var push bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
-			name := flagBaseName(arg, "--section", "-s")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			section = val
-		case arg == "--agent" || strings.HasPrefix(arg, "--agent="):
-			val, nextIdx, err := readFlagValue(args, i, "--agent")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			agent = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&section, "--section", "-s")
+	fs.String(&agent, "--agent")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	text := strings.TrimSpace(strings.Join(positional, " "))
 	if text == "" {
-		fmt.Fprintln(stderr, `Usage: relic project note [--project <name>] [--section <name>] [--agent <name>] "<text>"`)
+		fmt.Fprintln(stderr, `error: missing note text`+"\n"+`Usage: relic project note [--project <name>] [--section <name>] [--agent <name>] "<text>"`)
 		return 2
 	}
 
@@ -493,51 +375,26 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, agent string
 	var push bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--agent" || strings.HasPrefix(arg, "--agent="):
-			val, nextIdx, err := readFlagValue(args, i, "--agent")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			agent = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
-			return 2
-		default:
-			positional = append(positional, arg)
-		}
+	fs := newFlagSet()
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&agent, "--agent")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
 	}
 
 	text := strings.TrimSpace(strings.Join(positional, " "))
 	if text == "" {
-		fmt.Fprintln(stderr, `Usage: relic project decide [--project <name>] [--agent <name>] "<text>"`)
+		fmt.Fprintln(stderr, `error: missing decision text`+"\n"+`Usage: relic project decide [--project <name>] [--agent <name>] "<text>"`)
 		return 2
 	}
 
@@ -563,48 +420,36 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, fileArg string
 	var appendMode, push bool
-	var positional []string
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--append":
-			appendMode = true
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--file" || arg == "-f" || strings.HasPrefix(arg, "--file=") || strings.HasPrefix(arg, "-f="):
-			name := flagBaseName(arg, "--file", "-f")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			fileArg = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+	fs := newFlagSet()
+	fs.Bool(&appendMode, "--append")
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&fileArg, "--file", "-f")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	if fs.Seen("--file") && len(positional) > 0 {
+		fmt.Fprintln(stderr, "error: cannot combine --file with positional plan text")
+		return 2
+	}
+	if !fs.Seen("--file") && len(positional) == 0 {
+		if fs.Seen("--push") {
+			fmt.Fprintln(stderr, "error: --push requires plan content via --file or positional text")
 			return 2
-		default:
-			positional = append(positional, arg)
+		}
+		if fs.Seen("--append") {
+			fmt.Fprintln(stderr, "error: --append requires plan content via --file or positional text")
+			return 2
 		}
 	}
 
@@ -655,57 +500,69 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 }
 
 func runProjectStyle(args []string, stdout, stderr io.Writer) int {
-	sub := "list"
-	rest := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub = strings.ToLower(args[0])
-		rest = args[1:]
-	}
-
 	var projectArg, dirArg string
 	section := "General"
 	var push bool
-	var positional []string
 
-	for i := 0; i < len(rest); i++ {
-		arg := rest[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--push":
-			push = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(rest, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(rest, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
-			name := flagBaseName(arg, "--section", "-s")
-			val, nextIdx, err := readFlagValue(rest, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			section = val
-		case strings.HasPrefix(arg, "-"):
-			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+	fs := newFlagSet()
+	fs.Bool(&push, "--push")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&section, "--section", "-s")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+
+	sub := "list"
+	var subArgs []string
+	if len(positional) > 0 {
+		sub = strings.ToLower(positional[0])
+		subArgs = positional[1:]
+	}
+
+	switch sub {
+	case "list", "show":
+		if len(subArgs) > 0 {
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", subArgs[0])
 			return 2
-		default:
-			positional = append(positional, arg)
 		}
+		if fs.Seen("--push") {
+			fmt.Fprintf(stderr, "error: --push is not valid with project style %s\n", sub)
+			return 2
+		}
+		if fs.Seen("--section") {
+			fmt.Fprintf(stderr, "error: --section is not valid with project style %s\n", sub)
+			return 2
+		}
+	case "add", "learn":
+		if strings.TrimSpace(strings.Join(subArgs, " ")) == "" {
+			fmt.Fprintln(stderr, `error: missing rule text`+"\n"+`Usage: relic project style add [--project <name>] [--section <name>] "<rule>"`)
+			return 2
+		}
+	case "replace":
+		if len(subArgs) != 2 {
+			fmt.Fprintln(stderr, `error: expected "<old-match>" and "<new-rule>"`+"\n"+`Usage: relic project style replace [--project <name>] [--section <name>] "<old-match>" "<new-rule>"`)
+			return 2
+		}
+	case "forget", "remove":
+		if fs.Seen("--section") {
+			fmt.Fprintf(stderr, "error: --section is not valid with project style %s\n", sub)
+			return 2
+		}
+		if strings.TrimSpace(strings.Join(subArgs, " ")) == "" {
+			fmt.Fprintln(stderr, `error: missing rule or match query`+"\n"+`Usage: relic project style forget [--project <name>] "<rule-or-match>"`)
+			return 2
+		}
+	default:
+		fmt.Fprintf(stderr, "error: unknown style subcommand %q (expected list, add, replace, or forget)\n", sub)
+		return 2
 	}
 
 	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
@@ -734,11 +591,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		printBudgetWarnings(stderr, ctx.Style)
 		return 0
 	case "add", "learn":
-		rule := strings.TrimSpace(strings.Join(positional, " "))
-		if rule == "" {
-			fmt.Fprintln(stderr, `Usage: relic project style add [--project <name>] [--section <name>] "<rule>"`)
-			return 2
-		}
+		rule := strings.TrimSpace(strings.Join(subArgs, " "))
 		_, added, addErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
 		if addErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", addErr)
@@ -754,30 +607,22 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "replace":
-		if len(positional) != 2 {
-			fmt.Fprintln(stderr, `Usage: relic project style replace [--project <name>] [--section <name>] "<old-match>" "<new-rule>"`)
-			return 2
+		sectionArg := ""
+		if fs.Seen("--section") {
+			sectionArg = section
 		}
-		sectionArg := section
-		if !hasSectionFlag(rest) {
-			sectionArg = ""
-		}
-		oldText, repErr := style.ReplaceRule(stylePath, positional[0], positional[1], sectionArg)
+		oldText, repErr := style.ReplaceRule(stylePath, subArgs[0], subArgs[1], sectionArg)
 		if repErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", repErr)
 			return 1
 		}
-		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): update style "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], stylePath), push, stdout, stderr)
+		commitProjectChanges(brainEntry, []string{stylePath}, "project("+slug+"): update style "+subArgs[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, subArgs[1], stylePath), push, stdout, stderr)
 		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			printBudgetWarnings(stderr, string(updated))
 		}
 		return 0
 	case "forget", "remove":
-		query := strings.TrimSpace(strings.Join(positional, " "))
-		if query == "" {
-			fmt.Fprintln(stderr, `Usage: relic project style forget [--project <name>] "<rule-or-match>"`)
-			return 2
-		}
+		query := strings.TrimSpace(strings.Join(subArgs, " "))
 		removed, rmErr := style.ForgetRule(stylePath, query)
 		if rmErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", rmErr)
@@ -795,45 +640,25 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 	var projectArg, dirArg, outPath string
 	var projectOnly, copyClip bool
 
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--project-only":
-			projectOnly = true
-		case arg == "--copy":
-			copyClip = true
-		case arg == "--project" || strings.HasPrefix(arg, "--project="):
-			val, nextIdx, err := readFlagValue(args, i, "--project")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			projectArg = val
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		case arg == "--out" || arg == "-o" || strings.HasPrefix(arg, "--out=") || strings.HasPrefix(arg, "-o="):
-			name := flagBaseName(arg, "--out", "-o")
-			val, nextIdx, err := readFlagValue(args, i, name)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			outPath = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	fs := newFlagSet()
+	fs.Bool(&projectOnly, "--project-only")
+	fs.Bool(&copyClip, "--copy")
+	fs.String(&projectArg, "--project")
+	fs.String(&dirArg, "--dir")
+	fs.String(&outPath, "--out", "-o")
+
+	positional, help, err := fs.Parse(args)
+	if help {
+		printProjectUsage(stdout)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(stderr, "error: unexpected argument %q\n", positional[0])
+		return 2
 	}
 
 	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
@@ -958,15 +783,6 @@ func commitProjectChanges(entry *config.BrainEntry, absPaths []string, commitMsg
 	} else if gitops.IsGitRepo(entry.LocalPath) {
 		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
 	}
-}
-
-func hasSectionFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--section" || a == "-s" || strings.HasPrefix(a, "--section=") || strings.HasPrefix(a, "-s=") {
-			return true
-		}
-	}
-	return false
 }
 
 func copyToClipboard(text string) error {
