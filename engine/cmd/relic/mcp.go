@@ -158,7 +158,9 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if effectiveBranch == "" {
 			effectiveBranch = defaultBranch
 		}
-		return resolveBrain(effectiveSource, effectiveBranch, refresh)
+		return resolveBrainWithOptions(effectiveSource, effectiveBranch, refresh, resolveOptions{
+			ReadOnly: !allowWrites,
+		})
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
