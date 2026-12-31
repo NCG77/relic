@@ -68,25 +68,9 @@ func printProjectUsage(w io.Writer) {
 }
 
 func runProjectList(args []string, stdout, stderr io.Writer) int {
-	var dirArg string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printProjectUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	dirArg, exitCode, done := parseDirFlagArgs(args, printProjectUsage, stdout, stderr)
+	if done {
+		return exitCode
 	}
 
 	entry, brain, err := resolveBrain("", "", false)

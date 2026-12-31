@@ -520,7 +520,7 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	commitStyleChange(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section), stdout, stderr)
+	commitProjectChanges(entry, []string{brain.StylePath}, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section), false, stdout, stderr)
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
@@ -550,7 +550,7 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), stdout, stderr)
+	commitProjectChanges(entry, []string{brain.StylePath}, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), false, stdout, stderr)
 	return 0
 }
 
@@ -598,32 +598,11 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], brain.StylePath), stdout, stderr)
+	commitProjectChanges(entry, []string{brain.StylePath}, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], brain.StylePath), false, stdout, stderr)
 	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
 	return 0
-}
-
-func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) {
-	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
-
-	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
-	if commitErr != nil {
-		fmt.Fprintf(stderr, "warning: %s, but git commit failed: %v\n", summary, commitErr)
-		return
-	}
-
-	if committed {
-		fmt.Fprintf(stdout, "%s and committed locally.\n", summary)
-	} else {
-		fmt.Fprintf(stdout, "%s.\n", summary)
-	}
-	if entry.IsRemote {
-		fmt.Fprintf(stdout, "Note: %q is a cached clone of %s; use your own clone via `relic use <local-path>` if you want to push.\n", entry.Name, entry.Source)
-	} else if gitops.IsGitRepo(entry.LocalPath) {
-		fmt.Fprintln(stdout, "Run `relic push` when ready to push to GitHub.")
-	}
 }
 
 func printBudgetWarnings(w io.Writer, styleMD string) {
@@ -962,6 +941,32 @@ func readFlagValue(args []string, idx int, flagName string) (string, int, error)
 
 func isHelpFlag(arg string) bool {
 	return arg == "-h" || arg == "--help"
+}
+
+func parseDirFlagArgs(args []string, printUsageFn func(io.Writer), stdout, stderr io.Writer) (string, int, bool) {
+	dirArg := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			if printUsageFn != nil {
+				printUsageFn(stdout)
+			}
+			return "", 0, true
+		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
+			val, nextIdx, err := readFlagValue(args, i, "--dir")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return "", 2, true
+			}
+			i = nextIdx
+			dirArg = val
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return "", 2, true
+		}
+	}
+	return dirArg, 0, false
 }
 
 func printUsage(w io.Writer) {

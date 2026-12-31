@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1070,4 +1071,200 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 
 	cancel()
 	<-serverErr
+}
+
+func TestParseDirFlagArgs(t *testing.T) {
+	usageFn := func(w io.Writer) {
+		fmt.Fprintln(w, "custom usage")
+	}
+
+	tests := []struct {
+		name           string
+		args           []string
+		wantDir        string
+		wantCode       int
+		wantDone       bool
+		wantStdout     string
+		wantStderrPart string
+	}{
+		{
+			name:     "empty args",
+			args:     nil,
+			wantDir:  "",
+			wantCode: 0,
+			wantDone: false,
+		},
+		{
+			name:       "long help flag",
+			args:       []string{"--help"},
+			wantCode:   0,
+			wantDone:   true,
+			wantStdout: "custom usage\n",
+		},
+		{
+			name:       "short help flag",
+			args:       []string{"-h"},
+			wantCode:   0,
+			wantDone:   true,
+			wantStdout: "custom usage\n",
+		},
+		{
+			name:     "dir flag separate value",
+			args:     []string{"--dir", "/tmp/project"},
+			wantDir:  "/tmp/project",
+			wantCode: 0,
+			wantDone: false,
+		},
+		{
+			name:     "dir flag equals value",
+			args:     []string{"--dir=/tmp/project"},
+			wantDir:  "/tmp/project",
+			wantCode: 0,
+			wantDone: false,
+		},
+		{
+			name:       "dir flag followed by help",
+			args:       []string{"--dir", "/tmp/project", "--help"},
+			wantCode:   0,
+			wantDone:   true,
+			wantStdout: "custom usage\n",
+		},
+		{
+			name:           "missing dir value",
+			args:           []string{"--dir"},
+			wantCode:       2,
+			wantDone:       true,
+			wantStderrPart: "flag --dir requires a value",
+		},
+		{
+			name:           "empty dir equals value",
+			args:           []string{"--dir="},
+			wantCode:       2,
+			wantDone:       true,
+			wantStderrPart: "flag --dir= requires a non-empty value",
+		},
+		{
+			name:           "unexpected argument",
+			args:           []string{"extra"},
+			wantCode:       2,
+			wantDone:       true,
+			wantStderrPart: `unexpected argument "extra"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			gotDir, gotCode, gotDone := parseDirFlagArgs(tc.args, usageFn, &stdout, &stderr)
+			if gotDir != tc.wantDir || gotCode != tc.wantCode || gotDone != tc.wantDone {
+				t.Fatalf("parseDirFlagArgs(%v) = (%q, %d, %v), want (%q, %d, %v)",
+					tc.args, gotDir, gotCode, gotDone, tc.wantDir, tc.wantCode, tc.wantDone)
+			}
+			if stdout.String() != tc.wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), tc.wantStdout)
+			}
+			if tc.wantStderrPart == "" && stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr = %q", stderr.String())
+			}
+			if tc.wantStderrPart != "" && !strings.Contains(stderr.String(), tc.wantStderrPart) {
+				t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantStderrPart)
+			}
+		})
+	}
+}
+
+func TestRelativeStylePath_Fallback(t *testing.T) {
+	root := t.TempDir()
+	if got := relativeStylePath(root, ""); got != "STYLE.md" {
+		t.Fatalf("relativeStylePath(%q, \"\") = %q, want %q", root, got, "STYLE.md")
+	}
+	if got := relativeStylePath(root, "   "); got != "STYLE.md" {
+		t.Fatalf("relativeStylePath(%q, \"   \") = %q, want %q", root, got, "STYLE.md")
+	}
+	// Empty base with absolute target makes filepath.Rel fail and fall back to STYLE.md.
+	if got := relativeStylePath("", filepath.Join(root, "STYLE.md")); got != "STYLE.md" {
+		t.Fatalf("relativeStylePath(\"\", abs) = %q, want %q", got, "STYLE.md")
+	}
+}
+
+func TestCommitProjectChanges_StyleOutput(t *testing.T) {
+	t.Run("local brain git repo", func(t *testing.T) {
+		brainDir := t.TempDir()
+		stylePath := filepath.Join(brainDir, "STYLE.md")
+		writeCLIFile(t, stylePath, "# Style\n")
+		initGitRepo(t, brainDir)
+
+		writeCLIFile(t, stylePath, "# Style\n\n## General\n\n- Keep functions small.\n")
+		entry := &config.BrainEntry{
+			Name:      "local-brain",
+			LocalPath: brainDir,
+			IsRemote:  false,
+		}
+		var stdout, stderr bytes.Buffer
+		commitProjectChanges(entry, []string{stylePath}, "style: Keep functions small.", "Saved rule to STYLE.md", false, &stdout, &stderr)
+
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Saved rule to STYLE.md and committed locally.\n") {
+			t.Fatalf("expected commit confirmation in stdout, got: %q", out)
+		}
+		if !strings.Contains(out, "Run `relic push` when ready to push to GitHub.\n") {
+			t.Fatalf("expected push guidance in stdout, got: %q", out)
+		}
+		if got := runTestGitOutput(t, brainDir, "log", "-1", "--pretty=%s"); got != "style: Keep functions small." {
+			t.Fatalf("latest commit message = %q, want %q", got, "style: Keep functions small.")
+		}
+	})
+
+	t.Run("cached clone brain", func(t *testing.T) {
+		brainDir := t.TempDir()
+		stylePath := filepath.Join(brainDir, "STYLE.md")
+		writeCLIFile(t, stylePath, "# Style\n")
+		initGitRepo(t, brainDir)
+
+		writeCLIFile(t, stylePath, "# Style\n\n## General\n\n- Prefer explicit errors.\n")
+		entry := &config.BrainEntry{
+			Name:      "cached-brain",
+			Source:    "https://github.com/example/brain",
+			LocalPath: brainDir,
+			IsRemote:  true,
+		}
+		var stdout, stderr bytes.Buffer
+		commitProjectChanges(entry, []string{stylePath}, "style: Prefer explicit errors.", "Saved rule to STYLE.md", false, &stdout, &stderr)
+
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Saved rule to STYLE.md and committed locally.\n") {
+			t.Fatalf("expected commit confirmation in stdout, got: %q", out)
+		}
+		if !strings.Contains(out, `Note: "cached-brain" is a cached clone of https://github.com/example/brain;`) {
+			t.Fatalf("expected cached-clone note in stdout, got: %q", out)
+		}
+	})
+
+	t.Run("empty or unresolvable paths", func(t *testing.T) {
+		brainDir := t.TempDir()
+		writeCLIFile(t, filepath.Join(brainDir, "STYLE.md"), "# Style\n")
+		initGitRepo(t, brainDir)
+
+		entry := &config.BrainEntry{
+			Name:      "local-brain",
+			LocalPath: brainDir,
+			IsRemote:  false,
+		}
+		var stdout, stderr bytes.Buffer
+		commitProjectChanges(entry, []string{""}, "style: noop", "No-op summary", false, &stdout, &stderr)
+
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "No-op summary.\n") {
+			t.Fatalf("expected non-committed summary in stdout, got: %q", out)
+		}
+	})
 }

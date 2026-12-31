@@ -53,25 +53,9 @@ func resolveProjectDir(raw string) (string, error) {
 }
 
 func runHandoffShow(args []string, stdout, stderr io.Writer) int {
-	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	dirArg, exitCode, done := parseDirFlagArgs(args, printHandoffUsage, stdout, stderr)
+	if done {
+		return exitCode
 	}
 
 	dir, err := resolveProjectDir(dirArg)
@@ -93,25 +77,9 @@ func runHandoffShow(args []string, stdout, stderr io.Writer) int {
 }
 
 func runHandoffPath(args []string, stdout, stderr io.Writer) int {
-	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	dirArg, exitCode, done := parseDirFlagArgs(args, printHandoffUsage, stdout, stderr)
+	if done {
+		return exitCode
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {
@@ -292,25 +260,9 @@ func runHandoffNote(args []string, stdout, stderr io.Writer) int {
 }
 
 func runHandoffClear(args []string, stdout, stderr io.Writer) int {
-	dirArg := ""
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case isHelpFlag(arg):
-			printHandoffUsage(stdout)
-			return 0
-		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
-			val, nextIdx, err := readFlagValue(args, i, "--dir")
-			if err != nil {
-				fmt.Fprintf(stderr, "error: %v\n", err)
-				return 2
-			}
-			i = nextIdx
-			dirArg = val
-		default:
-			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
-			return 2
-		}
+	dirArg, exitCode, done := parseDirFlagArgs(args, printHandoffUsage, stdout, stderr)
+	if done {
+		return exitCode
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {
