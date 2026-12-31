@@ -1071,3 +1071,114 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_DeclarativeAgentsAutoAndUsage(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "agent-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// Verify dynamic agent names appear in top-level, sync, and unsync help output.
+	for _, helpArgs := range [][]string{{"--help"}, {"sync", "--help"}, {"unsync", "--help"}} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(helpArgs, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%v) exit code = %d, stderr=%s", helpArgs, code, stderr.String())
+		}
+		for _, expected := range []string{"copilot", "windsurf", "cline", "opencode", "roo", "continue", "auto"} {
+			if !strings.Contains(stdout.String(), expected) {
+				t.Errorf("run(%v) help output missing %q:\n%s", helpArgs, expected, stdout.String())
+			}
+		}
+	}
+
+	// Unknown agent error must list newly supported agents dynamically.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--agents", "bogus-agent"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for unknown agent, got %d", code)
+	}
+	for _, expected := range []string{"copilot", "windsurf", "cline", "opencode", "roo", "continue", "auto"} {
+		if !strings.Contains(stderr.String(), expected) {
+			t.Errorf("unknown agent error missing %q:\n%s", expected, stderr.String())
+		}
+	}
+
+	// Sync with --agents github-copilot,windsurf --exclude, then unsync.
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "github-copilot,windsurf", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync copilot,windsurf failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".github", "copilot-instructions.md")); err != nil {
+		t.Fatalf("expected .github/copilot-instructions.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "rules", "relic.md")); err != nil {
+		t.Fatalf("expected .windsurf/rules/relic.md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("CLAUDE.md should not be created when syncing only copilot,windsurf")
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unsync", "--project"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unsync failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "rules", "relic.md")); !os.IsNotExist(err) {
+		t.Fatal("expected unmodified .windsurf/rules/relic.md to be removed on unsync")
+	}
+
+	// Auto-detect in a repo with only .roo directory.
+	rooProject := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rooProject, ".roo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(rooProject); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "auto"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --agents auto failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(rooProject, ".roo", "rules", "relic.md")); err != nil {
+		t.Fatalf("expected .roo/rules/relic.md from --agents auto: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rooProject, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("CLAUDE.md must not be created when only .roo is present")
+	}
+
+	// Auto-detect fallback in an empty directory prints a clear note and syncs DefaultAgents.
+	emptyProject := t.TempDir()
+	if err := os.Chdir(emptyProject); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "auto"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --agents auto fallback failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "falling back to default agents") {
+		t.Fatalf("expected auto fallback message, got:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(emptyProject, "CLAUDE.md")); err != nil {
+		t.Fatalf("expected CLAUDE.md on auto fallback: %v", err)
+	}
+}

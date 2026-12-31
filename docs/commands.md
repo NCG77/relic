@@ -121,9 +121,14 @@ relic sync --project --exclude
 relic sync --global
 relic sync -g
 
-# Target specific agents (claude, cursor, codex, antigravity, gemini, all)
+# Target specific agents (claude, cursor, codex, antigravity/gemini, copilot/github-copilot, windsurf, cline, opencode, roo/roocode, continue, all, auto)
 relic sync --project --agents claude,cursor
+relic sync --project --agents copilot,windsurf
 relic sync --project --agents gemini
+
+# Auto-detect present agent directories in the target project or home directory (falls back to default agents if none match)
+relic sync --project --agents auto
+relic sync --global --agents auto
 
 # Sync only skills belonging to a profile
 relic sync --project --exclude --profile ui
@@ -148,15 +153,23 @@ relic sync --project --no-project-memory
 relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 ```
 
+When `--agents` is omitted (or set to `all`), Relic syncs the four default agents (`claude`, `cursor`, `codex`, `antigravity`). Pass `--agents auto` to scan the target project or home directory for existing agent folders (such as `.github`, `.windsurf`, `.cursor`, or `.claude`) and sync only matching targets (falling back to the default agents if none are present).
+
 | Agent Flag | `--project` Targets | `--global` Targets |
 | :--- | :--- | :--- |
 | `claude` | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
 | `cursor` | `.cursor/rules/relic.mdc`, `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
 | `codex` | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
 | `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
+| `copilot` (alias: `github-copilot`) | `.github/copilot-instructions.md`, `.github/skills/<name>/` | `~/.copilot/copilot-instructions.md`, `~/.copilot/skills/<name>/` |
+| `windsurf` | `.windsurf/rules/relic.md`, `.windsurf/skills/<name>/` | `~/.codeium/windsurf/memories/global_rules.md`, `~/.codeium/windsurf/skills/<name>/` |
+| `cline` | `.clinerules/relic.md`, `.cline/skills/<name>/` | `~/.cline/skills/<name>/` |
+| `opencode` | `AGENTS.md`, `.opencode/skills/<name>/` | `~/.config/opencode/AGENTS.md`, `~/.config/opencode/skills/<name>/` |
+| `roo` (alias: `roocode`) | `.roo/rules/relic.md`, `.roo/skills/<name>/` | `~/.roo/rules/relic.md`, `~/.roo/skills/<name>/` |
+| `continue` | `.continue/rules/relic.md`, `.continue/skills/<name>/` | `~/.continue/rules/relic.md`, `~/.continue/skills/<name>/` |
 
 ### `relic unsync`
-Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (only if its SHA-256 hash matches `file_hashes` in `sync-state.json`), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
+Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), unmodified frontmatter-managed rule files (`.cursor/rules/relic.mdc`, `.windsurf/rules/relic.md`, `.continue/rules/relic.md`, `~/.continue/rules/relic.md`) only when their SHA-256 hash matches `file_hashes` in `sync-state.json`, skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
 
 ```bash
 relic unsync --project --dry-run

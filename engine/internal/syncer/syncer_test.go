@@ -695,6 +695,348 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 }
 
+func TestParseAgents_RegistryAndAliases(t *testing.T) {
+	got, err := ParseAgents("claude, cursor, codex, gemini, github-copilot, windsurf, cline, opencode, roocode, continue, copilot, roo")
+	if err != nil {
+		t.Fatalf("ParseAgents() unexpected error: %v", err)
+	}
+	want := []Agent{
+		AgentClaude,
+		AgentCursor,
+		AgentCodex,
+		AgentAntigravity,
+		AgentCopilot,
+		AgentWindsurf,
+		AgentCline,
+		AgentOpenCode,
+		AgentRoo,
+		AgentContinue,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ParseAgents() = %v, want %v", got, want)
+	}
+
+	autoAgents, err := ParseAgents("auto")
+	if err != nil || !slices.Equal(autoAgents, []Agent{AgentAuto}) {
+		t.Fatalf("ParseAgents(auto) = %v, err=%v", autoAgents, err)
+	}
+
+	_, err = ParseAgents("nonexistent-agent")
+	if err == nil {
+		t.Fatal("expected error for unknown agent")
+	}
+	for _, name := range SupportedAgentNames() {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("unknown agent error %q should mention supported agent %q", err.Error(), name)
+		}
+	}
+	if !strings.Contains(err.Error(), "all") || !strings.Contains(err.Error(), "auto") {
+		t.Errorf("unknown agent error %q should mention all and auto", err.Error())
+	}
+}
+
+func TestSyncAndUnsync_NewBuiltInAgentsProjectAndGlobal(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Engineering Brain\n\nFollow clean architecture.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n",
+	})
+
+	newAgents := []Agent{AgentCopilot, AgentWindsurf, AgentCline, AgentOpenCode, AgentRoo, AgentContinue}
+
+	t.Run("project sync dry-run, exclude, and unsync", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+			t.Fatalf("git init failed: %v\n%s", err, string(out))
+		}
+		// Pre-populate user-owned copilot instructions so we verify marked block preservation.
+		copilotInstr := filepath.Join(projectDir, ".github", "copilot-instructions.md")
+		writeTestFile(t, copilotInstr, "# Repo Copilot Guidelines\n\nAlways run tests.\n")
+
+		// Dry-run must preview all targets without writing files.
+		dryRes, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    newAgents,
+			Exclude:   true,
+			DryRun:    true,
+		})
+		if err != nil {
+			t.Fatalf("Sync(DryRun) error: %v", err)
+		}
+		if len(dryRes.InstructionFiles) != 6 || len(dryRes.SkillDirs) != 6 || len(dryRes.ExcludeEntries) != 12 {
+			t.Fatalf("unexpected dry-run counts: instr=%d skills=%d exclude=%d res=%+v",
+				len(dryRes.InstructionFiles), len(dryRes.SkillDirs), len(dryRes.ExcludeEntries), dryRes)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "rules", "relic.md")); !os.IsNotExist(err) {
+			t.Fatal("dry-run must not write .windsurf/rules/relic.md")
+		}
+
+		// Real sync with --exclude.
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    newAgents,
+			Exclude:   true,
+		})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if res.SkillsSynced != 1 || len(res.InstructionFiles) != 6 || len(res.SkillDirs) != 6 {
+			t.Fatalf("unexpected sync result: %+v", res)
+		}
+
+		expectedInstr := []string{
+			filepath.Join(projectDir, ".github", "copilot-instructions.md"),
+			filepath.Join(projectDir, ".windsurf", "rules", "relic.md"),
+			filepath.Join(projectDir, ".clinerules", "relic.md"),
+			filepath.Join(projectDir, "AGENTS.md"),
+			filepath.Join(projectDir, ".roo", "rules", "relic.md"),
+			filepath.Join(projectDir, ".continue", "rules", "relic.md"),
+		}
+		for _, p := range expectedInstr {
+			if _, err := os.Stat(p); err != nil {
+				t.Errorf("expected instruction file %q to exist: %v", p, err)
+			}
+		}
+
+		// Verify Windsurf and Continue frontmatter headers.
+		windsurfBytes, err := os.ReadFile(filepath.Join(projectDir, ".windsurf", "rules", "relic.md"))
+		if err != nil || !strings.HasPrefix(string(windsurfBytes), windsurfRuleHeader) {
+			t.Fatalf("unexpected windsurf rule file: %q err=%v", string(windsurfBytes), err)
+		}
+		continueBytes, err := os.ReadFile(filepath.Join(projectDir, ".continue", "rules", "relic.md"))
+		if err != nil || !strings.HasPrefix(string(continueBytes), continueRuleHeader) {
+			t.Fatalf("unexpected continue rule file: %q err=%v", string(continueBytes), err)
+		}
+
+		// Verify .relic-managed marker in all 6 skill directories.
+		for _, relDir := range []string{
+			".github/skills/alpha",
+			".windsurf/skills/alpha",
+			".cline/skills/alpha",
+			".opencode/skills/alpha",
+			".roo/skills/alpha",
+			".continue/skills/alpha",
+		} {
+			skillDir := filepath.Join(projectDir, filepath.FromSlash(relDir))
+			if !hasManagedMarker(skillDir) {
+				t.Errorf("expected .relic-managed in %q", skillDir)
+			}
+		}
+
+		// Verify .git/info/exclude contains entries for newly supported targets.
+		excludeData, err := os.ReadFile(res.ExcludeFile)
+		if err != nil {
+			t.Fatalf("read exclude file: %v", err)
+		}
+		for _, pattern := range []string{
+			".github/copilot-instructions.md",
+			".github/skills/alpha/",
+			".windsurf/rules/relic.md",
+			".windsurf/skills/alpha/",
+			".clinerules/relic.md",
+			".cline/skills/alpha/",
+			".opencode/skills/alpha/",
+			".roo/rules/relic.md",
+			".roo/skills/alpha/",
+			".continue/rules/relic.md",
+			".continue/skills/alpha/",
+			"AGENTS.md",
+		} {
+			if !strings.Contains(string(excludeData), pattern) {
+				t.Errorf("expected %q in .git/info/exclude:\n%s", pattern, string(excludeData))
+			}
+		}
+
+		// Simulate user modifying .windsurf/rules/relic.md while leaving .continue/rules/relic.md unmodified.
+		windsurfPath := filepath.Join(projectDir, ".windsurf", "rules", "relic.md")
+		writeTestFile(t, windsurfPath, string(windsurfBytes)+"\nUser custom Windsurf rule.\n")
+
+		// Unsync with default options (no --agents flag) must still clean all tracked targets,
+		// preserve modified Windsurf rule, remove unmodified Continue rule, and clean Copilot marked block.
+		unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir})
+		if err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		if len(unsyncRes.SkippedFiles) != 1 || !strings.Contains(unsyncRes.SkippedFiles[0], "windsurf") {
+			t.Fatalf("expected modified windsurf rule to be preserved, got SkippedFiles=%v", unsyncRes.SkippedFiles)
+		}
+		if _, err := os.Stat(windsurfPath); err != nil {
+			t.Fatalf("modified windsurf rule must not be deleted: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".continue", "rules", "relic.md")); !os.IsNotExist(err) {
+			t.Fatal("unmodified .continue/rules/relic.md must be removed on unsync")
+		}
+		copilotAfter, err := os.ReadFile(copilotInstr)
+		if err != nil {
+			t.Fatalf("copilot-instructions.md should be preserved with user content: %v", err)
+		}
+		if strings.TrimSpace(string(copilotAfter)) != "# Repo Copilot Guidelines\n\nAlways run tests." {
+			t.Fatalf("unexpected copilot-instructions.md after unsync:\n%q", string(copilotAfter))
+		}
+		if !unsyncRes.ExcludeCleaned || len(unsyncRes.RemovedDirs) != 6 {
+			t.Fatalf("expected exclude cleanup and 6 removed skill dirs, got: %+v", unsyncRes)
+		}
+	})
+
+	t.Run("global sync and unsync for new agents", func(t *testing.T) {
+		homeDir := t.TempDir()
+		res, err := Sync(brain, Options{
+			Scope:   ScopeGlobal,
+			HomeDir: homeDir,
+			Agents:  newAgents,
+		})
+		if err != nil {
+			t.Fatalf("global Sync() error: %v", err)
+		}
+		// 5 global instruction files (Cline has global skills only) + 6 global skill roots.
+		if len(res.InstructionFiles) != 5 || len(res.SkillDirs) != 6 {
+			t.Fatalf("unexpected global sync result: %+v", res)
+		}
+		for _, relPath := range []string{
+			".copilot/copilot-instructions.md",
+			".codeium/windsurf/memories/global_rules.md",
+			".config/opencode/AGENTS.md",
+			".roo/rules/relic.md",
+			".continue/rules/relic.md",
+			".copilot/skills/alpha/SKILL.md",
+			".codeium/windsurf/skills/alpha/SKILL.md",
+			".cline/skills/alpha/SKILL.md",
+			".config/opencode/skills/alpha/SKILL.md",
+			".roo/skills/alpha/SKILL.md",
+			".continue/skills/alpha/SKILL.md",
+		} {
+			if _, err := os.Stat(filepath.Join(homeDir, filepath.FromSlash(relPath))); err != nil {
+				t.Errorf("expected global file %q to exist: %v", relPath, err)
+			}
+		}
+
+		unsyncRes, err := Unsync(Options{Scope: ScopeGlobal, HomeDir: homeDir})
+		if err != nil {
+			t.Fatalf("global Unsync() error: %v", err)
+		}
+		if len(unsyncRes.RemovedFiles) != 5 || len(unsyncRes.RemovedDirs) != 6 {
+			t.Fatalf("expected 5 removed global files and 6 removed dirs, got: %+v", unsyncRes)
+		}
+	})
+}
+
+func TestSync_AutoDetectionAndFallback(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	t.Run("project auto detects matching agent directories only", func(t *testing.T) {
+		projectDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(projectDir, ".github"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(projectDir, ".windsurf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentAuto},
+		})
+		if err != nil {
+			t.Fatalf("Sync(auto) error: %v", err)
+		}
+		if res.AutoFallback {
+			t.Fatal("expected AutoFallback=false when .github and .windsurf exist")
+		}
+		if !slices.Equal(res.Agents, []Agent{AgentCopilot, AgentWindsurf}) {
+			t.Fatalf("detected agents = %v, want [copilot windsurf]", res.Agents)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+			t.Fatal("CLAUDE.md must not be created when only .github and .windsurf exist")
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".github", "copilot-instructions.md")); err != nil {
+			t.Fatalf("expected .github/copilot-instructions.md: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".windsurf", "rules", "relic.md")); err != nil {
+			t.Fatalf("expected .windsurf/rules/relic.md: %v", err)
+		}
+	})
+
+	t.Run("project auto falls back to DefaultAgents when none match", func(t *testing.T) {
+		emptyProject := t.TempDir()
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: emptyProject,
+			Agents:    []Agent{AgentAuto},
+		})
+		if err != nil {
+			t.Fatalf("Sync(auto fallback) error: %v", err)
+		}
+		if !res.AutoFallback {
+			t.Fatal("expected AutoFallback=true when no agent directories exist")
+		}
+		if !slices.Equal(res.Agents, DefaultAgents) {
+			t.Fatalf("fallback agents = %v, want %v", res.Agents, DefaultAgents)
+		}
+	})
+
+	t.Run("global auto detects matching home directories", func(t *testing.T) {
+		homeDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(homeDir, ".config", "opencode"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(homeDir, ".roo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		detected := DetectAgents(ScopeGlobal, homeDir)
+		if !slices.Equal(detected, []Agent{AgentOpenCode, AgentRoo}) {
+			t.Fatalf("DetectAgents(global) = %v, want [opencode roo]", detected)
+		}
+
+		res, err := Sync(brain, Options{
+			Scope:   ScopeGlobal,
+			HomeDir: homeDir,
+			Agents:  []Agent{AgentAuto},
+		})
+		if err != nil {
+			t.Fatalf("global Sync(auto) error: %v", err)
+		}
+		if res.AutoFallback || !slices.Equal(res.Agents, []Agent{AgentOpenCode, AgentRoo}) {
+			t.Fatalf("unexpected global auto sync result: %+v", res)
+		}
+	})
+}
+
+func TestSync_DeduplicatesSharedInstructionTargets(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	projectDir := t.TempDir()
+	res, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCodex, AgentAntigravity, AgentOpenCode},
+	})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if len(res.InstructionFiles) != 1 || filepath.Base(res.InstructionFiles[0]) != "AGENTS.md" {
+		t.Fatalf("expected deduplicated AGENTS.md, got: %v", res.InstructionFiles)
+	}
+	// .agents/skills/alpha (shared by codex + antigravity) and .opencode/skills/alpha.
+	if len(res.SkillDirs) != 2 {
+		t.Fatalf("expected 2 deduplicated skill dirs, got: %v", res.SkillDirs)
+	}
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

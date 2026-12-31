@@ -41,9 +41,23 @@ const (
 	AgentCursor Agent = "cursor"
 	// AgentAntigravity targets AGENTS.md / .agents/skills (project) or ~/.gemini/GEMINI.md / ~/.gemini/config/skills (global).
 	AgentAntigravity Agent = "antigravity"
+	// AgentCopilot targets .github/copilot-instructions.md / .github/skills (project) or ~/.copilot/copilot-instructions.md / ~/.copilot/skills (global).
+	AgentCopilot Agent = "copilot"
+	// AgentWindsurf targets .windsurf/rules/relic.md / .windsurf/skills (project) or ~/.codeium/windsurf/memories/global_rules.md / ~/.codeium/windsurf/skills (global).
+	AgentWindsurf Agent = "windsurf"
+	// AgentCline targets .clinerules/relic.md / .cline/skills (project) or ~/.cline/skills (global).
+	AgentCline Agent = "cline"
+	// AgentOpenCode targets AGENTS.md / .opencode/skills (project) or ~/.config/opencode/AGENTS.md / ~/.config/opencode/skills (global).
+	AgentOpenCode Agent = "opencode"
+	// AgentRoo targets .roo/rules/relic.md / .roo/skills (project) or ~/.roo/rules/relic.md / ~/.roo/skills (global).
+	AgentRoo Agent = "roo"
+	// AgentContinue targets .continue/rules/relic.md / .continue/skills (project) or ~/.continue/rules/relic.md / ~/.continue/skills (global).
+	AgentContinue Agent = "continue"
+	// AgentAuto detects present agent directories in the target project or home directory.
+	AgentAuto Agent = "auto"
 )
 
-// DefaultAgents is the list of all supported agents synced by default.
+// DefaultAgents is the list of agents synced by default when --agents is omitted.
 var DefaultAgents = []Agent{AgentClaude, AgentCursor, AgentCodex, AgentAntigravity}
 
 const (
@@ -51,12 +65,263 @@ const (
 	relicEndMarker     = "<!-- relic:end -->"
 	excludeStartMarker = "# relic:start"
 	excludeEndMarker   = "# relic:end"
+
+	formatMarkdown     = "markdown"
+	formatCursorMDC    = "cursor-mdc"
+	formatWindsurfRule = "windsurf-rule"
+	formatContinueRule = "continue-rule"
+
 	cursorRuleHeader   = "---\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
+	windsurfRuleHeader = "---\ntrigger: always_on\n---"
+	continueRuleHeader = "---\nname: Relic\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
 
 	// ManagedMarkerFile identifies skill directories created and owned by Relic.
 	ManagedMarkerFile    = ".relic-managed"
 	managedMarkerContent = "managed-by: relic\n"
 )
+
+var frontmatterRuleHeaders = map[string]string{
+	formatCursorMDC:    cursorRuleHeader,
+	formatWindsurfRule: windsurfRuleHeader,
+	formatContinueRule: continueRuleHeader,
+}
+
+func isHashTrackedFormat(format string) bool {
+	_, ok := frontmatterRuleHeaders[format]
+	return ok
+}
+
+type scopeTargetSpec struct {
+	InstructionPath   string
+	InstructionFormat string
+	SkillDir          string
+	DetectPaths       []string
+}
+
+type agentSpec struct {
+	ID      Agent
+	Aliases []string
+	Project scopeTargetSpec
+	Global  scopeTargetSpec
+}
+
+func (s agentSpec) targetForScope(scope Scope) scopeTargetSpec {
+	if scope == ScopeGlobal {
+		return s.Global
+	}
+	return s.Project
+}
+
+// agentRegistry is the single declarative source of truth for all built-in coding agent targets.
+var agentRegistry = []agentSpec{
+	{
+		ID: AgentClaude,
+		Project: scopeTargetSpec{
+			InstructionPath:   "CLAUDE.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".claude/skills",
+			DetectPaths:       []string{".claude", "CLAUDE.md"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".claude/CLAUDE.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".claude/skills",
+			DetectPaths:       []string{".claude"},
+		},
+	},
+	{
+		ID: AgentCursor,
+		Project: scopeTargetSpec{
+			InstructionPath:   ".cursor/rules/relic.mdc",
+			InstructionFormat: formatCursorMDC,
+			SkillDir:          ".cursor/skills",
+			DetectPaths:       []string{".cursor"},
+		},
+		Global: scopeTargetSpec{
+			SkillDir:    ".cursor/skills",
+			DetectPaths: []string{".cursor"},
+		},
+	},
+	{
+		ID: AgentCodex,
+		Project: scopeTargetSpec{
+			InstructionPath:   "AGENTS.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".agents/skills",
+			DetectPaths:       []string{".codex", ".agents"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".codex/AGENTS.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".agents/skills",
+			DetectPaths:       []string{".codex"},
+		},
+	},
+	{
+		ID:      AgentAntigravity,
+		Aliases: []string{"gemini"},
+		Project: scopeTargetSpec{
+			InstructionPath:   "AGENTS.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".agents/skills",
+			DetectPaths:       []string{".gemini"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".gemini/GEMINI.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".gemini/config/skills",
+			DetectPaths:       []string{".gemini"},
+		},
+	},
+	{
+		ID:      AgentCopilot,
+		Aliases: []string{"github-copilot"},
+		Project: scopeTargetSpec{
+			InstructionPath:   ".github/copilot-instructions.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".github/skills",
+			DetectPaths:       []string{".github"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".copilot/copilot-instructions.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".copilot/skills",
+			DetectPaths:       []string{".copilot"},
+		},
+	},
+	{
+		ID: AgentWindsurf,
+		Project: scopeTargetSpec{
+			InstructionPath:   ".windsurf/rules/relic.md",
+			InstructionFormat: formatWindsurfRule,
+			SkillDir:          ".windsurf/skills",
+			DetectPaths:       []string{".windsurf"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".codeium/windsurf/memories/global_rules.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".codeium/windsurf/skills",
+			DetectPaths:       []string{".codeium/windsurf", ".windsurf"},
+		},
+	},
+	{
+		ID: AgentCline,
+		Project: scopeTargetSpec{
+			InstructionPath:   ".clinerules/relic.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".cline/skills",
+			DetectPaths:       []string{".cline", ".clinerules"},
+		},
+		Global: scopeTargetSpec{
+			SkillDir:    ".cline/skills",
+			DetectPaths: []string{".cline"},
+		},
+	},
+	{
+		ID: AgentOpenCode,
+		Project: scopeTargetSpec{
+			InstructionPath:   "AGENTS.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".opencode/skills",
+			DetectPaths:       []string{".opencode"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".config/opencode/AGENTS.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".config/opencode/skills",
+			DetectPaths:       []string{".config/opencode"},
+		},
+	},
+	{
+		ID:      AgentRoo,
+		Aliases: []string{"roocode"},
+		Project: scopeTargetSpec{
+			InstructionPath:   ".roo/rules/relic.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".roo/skills",
+			DetectPaths:       []string{".roo"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".roo/rules/relic.md",
+			InstructionFormat: formatMarkdown,
+			SkillDir:          ".roo/skills",
+			DetectPaths:       []string{".roo"},
+		},
+	},
+	{
+		ID: AgentContinue,
+		Project: scopeTargetSpec{
+			InstructionPath:   ".continue/rules/relic.md",
+			InstructionFormat: formatContinueRule,
+			SkillDir:          ".continue/skills",
+			DetectPaths:       []string{".continue"},
+		},
+		Global: scopeTargetSpec{
+			InstructionPath:   ".continue/rules/relic.md",
+			InstructionFormat: formatContinueRule,
+			SkillDir:          ".continue/skills",
+			DetectPaths:       []string{".continue"},
+		},
+	},
+}
+
+var (
+	agentByID     map[Agent]agentSpec
+	agentAliasMap map[string]Agent
+)
+
+func init() {
+	agentByID = make(map[Agent]agentSpec, len(agentRegistry))
+	agentAliasMap = make(map[string]Agent, len(agentRegistry)*2)
+	for _, spec := range agentRegistry {
+		agentByID[spec.ID] = spec
+		agentAliasMap[strings.ToLower(string(spec.ID))] = spec.ID
+		for _, alias := range spec.Aliases {
+			agentAliasMap[strings.ToLower(alias)] = spec.ID
+		}
+	}
+}
+
+// SupportedAgents returns all built-in registered coding agents in canonical order.
+func SupportedAgents() []Agent {
+	out := make([]Agent, len(agentRegistry))
+	for i, spec := range agentRegistry {
+		out[i] = spec.ID
+	}
+	return out
+}
+
+// SupportedAgentNames returns the canonical CLI names of all built-in registered agents.
+func SupportedAgentNames() []string {
+	out := make([]string, len(agentRegistry))
+	for i, spec := range agentRegistry {
+		out[i] = string(spec.ID)
+	}
+	return out
+}
+
+// SupportedAgentsCSV returns a comma-separated list of all built-in agent names.
+func SupportedAgentsCSV() string {
+	return strings.Join(SupportedAgentNames(), ",")
+}
+
+// DetectAgents scans baseDir for existing agent directories matching registered targets in scope.
+func DetectAgents(scope Scope, baseDir string) []Agent {
+	if strings.TrimSpace(baseDir) == "" {
+		return nil
+	}
+	var detected []Agent
+	for _, spec := range agentRegistry {
+		target := spec.targetForScope(scope)
+		for _, rel := range target.DetectPaths {
+			if _, err := os.Stat(filepath.Join(baseDir, filepath.FromSlash(rel))); err == nil {
+				detected = append(detected, spec.ID)
+				break
+			}
+		}
+	}
+	return detected
+}
 
 var allowedSkillFileExts = map[string]bool{
 	".md":   true,
@@ -110,6 +375,8 @@ type Options struct {
 
 // Result summarizes all instruction files, skill directories, and skipped entries from Sync.
 type Result struct {
+	Agents           []Agent
+	AutoFallback     bool
 	InstructionFiles []string
 	SkillDirs        []string
 	SkippedSkills    []string
@@ -133,7 +400,8 @@ type UnsyncResult struct {
 }
 
 // ParseAgents parses a comma-separated agent list into validated Agent values.
-// It accepts "all" (or empty input) for DefaultAgents, and "gemini" as an alias for AgentAntigravity.
+// It accepts canonical names, registered aliases, "all" (or empty input) for DefaultAgents,
+// and "auto" for workspace/home agent directory auto-detection.
 func ParseAgents(raw string) ([]Agent, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "all") {
@@ -142,21 +410,28 @@ func ParseAgents(raw string) ([]Agent, error) {
 
 	seen := make(map[Agent]bool)
 	var out []Agent
+	addAgent := func(a Agent) {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+
 	for _, part := range strings.Split(trimmed, ",") {
-		name := Agent(strings.ToLower(strings.TrimSpace(part)))
-		switch name {
-		case AgentClaude, AgentCursor, AgentCodex, AgentAntigravity:
-			if !seen[name] {
-				seen[name] = true
-				out = append(out, name)
+		key := strings.ToLower(strings.TrimSpace(part))
+		switch key {
+		case "all":
+			for _, a := range DefaultAgents {
+				addAgent(a)
 			}
-		case "gemini":
-			if !seen[AgentAntigravity] {
-				seen[AgentAntigravity] = true
-				out = append(out, AgentAntigravity)
-			}
+		case string(AgentAuto):
+			addAgent(AgentAuto)
 		default:
-			return nil, fmt.Errorf("unknown agent %q (supported: claude, cursor, codex, antigravity)", part)
+			canonical, ok := agentAliasMap[key]
+			if !ok {
+				return nil, fmt.Errorf("unknown agent %q (supported: %s, all, auto)", part, strings.Join(SupportedAgentNames(), ", "))
+			}
+			addAgent(canonical)
 		}
 	}
 	return out, nil
@@ -167,52 +442,80 @@ type instructionTarget struct {
 	format string
 }
 
-func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []instructionTarget, skillRoots []string, err error) {
+func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, resolvedAgents []Agent, autoFallback bool, instrTargets []instructionTarget, skillRoots []string, err error) {
 	scope = opts.Scope
 	if scope == "" {
 		scope = ScopeProject
 	}
 	if scope != ScopeProject && scope != ScopeGlobal {
-		return "", "", nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
+		return "", "", nil, false, nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
 	}
 
-	agents := opts.Agents
-	if len(agents) == 0 {
-		agents = DefaultAgents
-	}
-
-	targetDir := opts.TargetDir
+	var baseDir string
 	if scope == ScopeProject {
+		targetDir := opts.TargetDir
 		if strings.TrimSpace(targetDir) == "" {
 			cwd, wdErr := os.Getwd()
 			if wdErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get working directory: %w", wdErr)
+				return "", "", nil, false, nil, nil, fmt.Errorf("get working directory: %w", wdErr)
 			}
 			targetDir = cwd
 		}
 		abs, absErr := filepath.Abs(targetDir)
 		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
+			return "", "", nil, false, nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
 		}
-		targetDir = filepath.Clean(abs)
-		stateKey = "project:" + targetDir
-	}
-
-	homeDir := opts.HomeDir
-	if scope == ScopeGlobal {
+		baseDir = filepath.Clean(abs)
+		stateKey = "project:" + baseDir
+	} else {
+		homeDir := opts.HomeDir
 		if strings.TrimSpace(homeDir) == "" {
 			h, hErr := os.UserHomeDir()
 			if hErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get home directory: %w", hErr)
+				return "", "", nil, false, nil, nil, fmt.Errorf("get home directory: %w", hErr)
 			}
 			homeDir = h
 		}
 		abs, absErr := filepath.Abs(homeDir)
 		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
+			return "", "", nil, false, nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
 		}
-		homeDir = filepath.Clean(abs)
-		stateKey = "global:" + homeDir
+		baseDir = filepath.Clean(abs)
+		stateKey = "global:" + baseDir
+	}
+
+	requested := opts.Agents
+	if len(requested) == 0 {
+		requested = DefaultAgents
+	}
+
+	seenAgent := make(map[Agent]bool, len(requested))
+	addResolvedAgent := func(a Agent) {
+		if !seenAgent[a] {
+			seenAgent[a] = true
+			resolvedAgents = append(resolvedAgents, a)
+		}
+	}
+
+	hasAuto := false
+	for _, agent := range requested {
+		if agent == AgentAuto {
+			hasAuto = true
+			for _, detected := range DetectAgents(scope, baseDir) {
+				addResolvedAgent(detected)
+			}
+			continue
+		}
+		if _, ok := agentByID[agent]; !ok {
+			return "", "", nil, false, nil, nil, fmt.Errorf("unknown agent %q (supported: %s, all, auto)", agent, strings.Join(SupportedAgentNames(), ", "))
+		}
+		addResolvedAgent(agent)
+	}
+	if hasAuto && len(resolvedAgents) == 0 {
+		autoFallback = true
+		for _, a := range DefaultAgents {
+			addResolvedAgent(a)
+		}
 	}
 
 	seenInstr := make(map[string]bool)
@@ -236,38 +539,35 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		}
 	}
 
-	for _, agent := range agents {
-		switch scope {
-		case ScopeProject:
-			switch agent {
-			case AgentCodex, AgentAntigravity:
-				addInstr(filepath.Join(targetDir, "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".agents", "skills"))
-			case AgentClaude:
-				addInstr(filepath.Join(targetDir, "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(targetDir, ".claude", "skills"))
-			case AgentCursor:
-				addInstr(filepath.Join(targetDir, ".cursor", "rules", "relic.mdc"), "cursor-mdc")
-				addSkillRoot(filepath.Join(targetDir, ".cursor", "skills"))
-			}
-		case ScopeGlobal:
-			switch agent {
-			case AgentCodex:
-				addInstr(filepath.Join(homeDir, ".codex", "AGENTS.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".agents", "skills"))
-			case AgentClaude:
-				addInstr(filepath.Join(homeDir, ".claude", "CLAUDE.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".claude", "skills"))
-			case AgentCursor:
-				addSkillRoot(filepath.Join(homeDir, ".cursor", "skills"))
-			case AgentAntigravity:
-				addInstr(filepath.Join(homeDir, ".gemini", "GEMINI.md"), "markdown")
-				addSkillRoot(filepath.Join(homeDir, ".gemini", "config", "skills"))
-			}
+	for _, agent := range resolvedAgents {
+		spec := agentByID[agent]
+		target := spec.targetForScope(scope)
+		if target.InstructionPath != "" {
+			addInstr(filepath.Join(baseDir, filepath.FromSlash(target.InstructionPath)), target.InstructionFormat)
+		}
+		if target.SkillDir != "" {
+			addSkillRoot(filepath.Join(baseDir, filepath.FromSlash(target.SkillDir)))
 		}
 	}
 
-	return scope, stateKey, instrTargets, skillRoots, nil
+	return scope, stateKey, resolvedAgents, autoFallback, instrTargets, skillRoots, nil
+}
+
+func isHashTrackedRuleFile(filePath string, scope Scope, record config.SyncRecord) bool {
+	if _, ok := record.FileHashes[filepath.Clean(filePath)]; ok {
+		return true
+	}
+	slashed := filepath.ToSlash(filePath)
+	for _, spec := range agentRegistry {
+		target := spec.targetForScope(scope)
+		if target.InstructionPath == "" || !isHashTrackedFormat(target.InstructionFormat) {
+			continue
+		}
+		if slashed == target.InstructionPath || strings.HasSuffix(slashed, "/"+target.InstructionPath) {
+			return true
+		}
+	}
+	return false
 }
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
@@ -279,7 +579,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("brain cannot be nil")
 	}
 
-	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
+	scope, stateKey, resolvedAgents, autoFallback, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +633,11 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	res := &Result{DryRun: opts.DryRun}
+	res := &Result{
+		Agents:       resolvedAgents,
+		AutoFallback: autoFallback,
+		DryRun:       opts.DryRun,
+	}
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)
 
@@ -349,7 +653,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		if writeErr != nil {
 			return nil, writeErr
 		}
-		if target.format == "cursor-mdc" {
+		if isHashTrackedFormat(target.format) {
 			newFileHashes[filepath.Clean(target.path)] = writtenHash
 		}
 		res.InstructionFiles = append(res.InstructionFiles, target.path)
@@ -456,10 +760,10 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 }
 
 // Unsync removes Relic-managed instruction blocks, skill directories owned by Relic
-// (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
-// files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
+// (containing .relic-managed and recorded in sync-state.json), unmodified hash-tracked
+// rule files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
-	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
+	scope, stateKey, _, _, instrTargets, _, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +792,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			return nil, fmt.Errorf("read %q: %w", filePath, readErr)
 		}
 
-		if strings.HasSuffix(filepath.ToSlash(filePath), ".cursor/rules/relic.mdc") {
+		if isHashTrackedRuleFile(filePath, scope, record) {
 			expectedHash := record.FileHashes[filepath.Clean(filePath)]
 			actualHash := sha256Hex(rawBytes)
 			if expectedHash == "" || actualHash != expectedHash {
@@ -756,8 +1060,8 @@ func writeInstructionFile(path, combined, format string) (string, error) {
 		return "", fmt.Errorf("create directory for %q: %w", path, err)
 	}
 
-	if format == "cursor-mdc" {
-		content := []byte(cursorRuleHeader + "\n\n" + strings.TrimSpace(combined) + "\n")
+	if header, ok := frontmatterRuleHeaders[format]; ok {
+		content := []byte(header + "\n\n" + strings.TrimSpace(combined) + "\n")
 		if err := os.WriteFile(path, content, 0o644); err != nil {
 			return "", fmt.Errorf("write %q: %w", path, err)
 		}

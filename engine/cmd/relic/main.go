@@ -257,7 +257,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintf(stdout, "Usage: relic sync [--project | --global] [--agents %s] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]\n", agentsFlagUsage())
 		return 0
 	}
 	if err != nil {
@@ -277,6 +277,9 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if res.AutoFallback {
+		fmt.Fprintf(stdout, "Note: no agent directories detected; falling back to default agents (%s)\n", formatAgentList(res.Agents))
+	}
 	if res.DryRun {
 		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
 	} else {
@@ -321,7 +324,7 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+			fmt.Fprintf(stdout, "Usage: relic unsync [--project | --global] [--agents %s] [--dry-run]\n", agentsFlagUsage())
 			return 0
 		case arg == "--project":
 			opts.Scope = syncer.ScopeProject
@@ -964,6 +967,18 @@ func isHelpFlag(arg string) bool {
 	return arg == "-h" || arg == "--help"
 }
 
+func agentsFlagUsage() string {
+	return syncer.SupportedAgentsCSV() + ",all,auto"
+}
+
+func formatAgentList(agents []syncer.Agent) string {
+	names := make([]string, len(agents))
+	for i, a := range agents {
+		names[i] = string(a)
+	}
+	return strings.Join(names, ", ")
+}
+
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "relic — Git-first personal AI engineering brain & skill manager")
 	fmt.Fprintln(w, "")
@@ -971,8 +986,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
-	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+	fmt.Fprintf(w, "  relic sync [--project | --global] [--agents %s] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]\n", agentsFlagUsage())
+	fmt.Fprintf(w, "  relic unsync [--project | --global] [--agents %s] [--dry-run]\n", agentsFlagUsage())
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
