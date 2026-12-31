@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NCG77/relic/engine/internal/fsutil"
 	"github.com/NCG77/relic/engine/internal/gitops"
 )
 
@@ -303,39 +304,10 @@ func checkNoSymlinks(projectDir string) error {
 }
 
 func writeAtomic(projectDir, content string) (string, error) {
-	dir := filepath.Join(filepath.Clean(projectDir), DirName)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create %q: %w", dir, err)
+	target := Path(projectDir)
+	if err := fsutil.WriteFileAtomic(target, []byte(content), 0o700, 0o600, ".memory-*.tmp"); err != nil {
+		return "", err
 	}
-	target := filepath.Join(dir, FileName)
-
-	tmp, err := os.CreateTemp(dir, ".memory-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("create temp memory file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("chmod temp memory file: %w", err)
-	}
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("write temp memory file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("close temp memory file: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return "", fmt.Errorf("replace %q: %w", target, err)
-	}
-	cleanup = false
 	return target, nil
 }
 

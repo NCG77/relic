@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/NCG77/relic/engine/internal/fsutil"
 )
 
 const (
@@ -82,42 +83,6 @@ func readStyleFileWithDefault(stylePath string, createDefault bool, header strin
 	return strings.ReplaceAll(strings.TrimPrefix(string(data), "\uFEFF"), "\r\n", "\n"), nil
 }
 
-func writeStyleAtomic(stylePath, content string) error {
-	dir := filepath.Dir(stylePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create directory for %q: %w", stylePath, err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".style-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file for %q: %w", stylePath, err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if _, err := tmp.Write([]byte(content)); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, stylePath); err != nil {
-		return fmt.Errorf("replace %q: %w", stylePath, err)
-	}
-	cleanup = false
-	return nil
-}
-
 // AppendRule adds a bullet rule under section in stylePath (creating STYLE.md if absent).
 // It returns added=false when an equivalent rule already exists in the file.
 func AppendRule(stylePath, section, rule string) (added bool, err error) {
@@ -179,7 +144,7 @@ func AppendRulesWithHeader(stylePath, section string, rules []string, header str
 	}
 
 	updated := insertRulesIntoSection(raw, cleanSection, toAdd, header)
-	if err := writeStyleAtomic(stylePath, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(stylePath, []byte(updated), 0o755, 0o644, ".style-*.tmp"); err != nil {
 		return 0, "", err
 	}
 	return len(toAdd), updated, nil
@@ -209,7 +174,7 @@ func ForgetRule(stylePath, match string) (removedRule string, err error) {
 
 	out := append(lines[:idx], lines[idx+1:]...)
 	updated := strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
-	if err := writeStyleAtomic(stylePath, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(stylePath, []byte(updated), 0o755, 0o644, ".style-*.tmp"); err != nil {
 		return "", err
 	}
 	return oldText, nil
@@ -253,7 +218,7 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 	if hasSection {
 		without := append(lines[:idx], lines[idx+1:]...)
 		updated := insertRuleIntoSection(strings.Join(without, "\n")+"\n", cleanSection, cleanNew)
-		if err := writeStyleAtomic(stylePath, updated); err != nil {
+		if err := fsutil.WriteFileAtomic(stylePath, []byte(updated), 0o755, 0o644, ".style-*.tmp"); err != nil {
 			return "", err
 		}
 		return matchedText, nil
@@ -262,7 +227,7 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 	leadingWS := lines[idx][:len(lines[idx])-len(strings.TrimLeft(lines[idx], " \t"))]
 	lines[idx] = leadingWS + "- " + cleanNew
 	updated := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
-	if err := writeStyleAtomic(stylePath, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(stylePath, []byte(updated), 0o755, 0o644, ".style-*.tmp"); err != nil {
 		return "", err
 	}
 	return matchedText, nil

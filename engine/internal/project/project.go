@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/NCG77/relic/engine/internal/config"
+	"github.com/NCG77/relic/engine/internal/fsutil"
 	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/style"
@@ -325,7 +326,7 @@ func Init(brainDir, slug string) ([]string, error) {
 		} else if !os.IsNotExist(statErr) {
 			return nil, fmt.Errorf("stat %q: %w", p, statErr)
 		}
-		if err := writeAtomic(p, defaults[filename]); err != nil {
+		if err := fsutil.WriteFileAtomic(p, []byte(defaults[filename]), 0o755, 0o644, ".project-*.tmp"); err != nil {
 			return nil, err
 		}
 		created = append(created, p)
@@ -376,7 +377,7 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 	if len(rendered) > MaxBytes {
 		return "", fmt.Errorf("project status exceeds maximum size of %d bytes", MaxBytes)
 	}
-	if err := writeAtomic(target, rendered); err != nil {
+	if err := fsutil.WriteFileAtomic(target, []byte(rendered), 0o755, 0o644, ".project-*.tmp"); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -432,7 +433,7 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	if len(updated) > MaxBytes {
 		return "", fmt.Errorf("project status exceeds maximum size of %d bytes", MaxBytes)
 	}
-	if err := writeAtomic(target, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(target, []byte(updated), 0o755, 0o644, ".project-*.tmp"); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -478,7 +479,7 @@ func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 	if len(updated) > MaxBytes {
 		return "", fmt.Errorf("project plan exceeds maximum size of %d bytes", MaxBytes)
 	}
-	if err := writeAtomic(target, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(target, []byte(updated), 0o755, 0o644, ".project-*.tmp"); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -556,7 +557,7 @@ func AppendDecisions(brainDir, slug string, texts []string, agent string) (path 
 	if len(updated) > MaxBytes {
 		return "", 0, fmt.Errorf("project decisions exceed maximum size of %d bytes", MaxBytes)
 	}
-	if err := writeAtomic(target, updated); err != nil {
+	if err := fsutil.WriteFileAtomic(target, []byte(updated), 0o755, 0o644, ".project-*.tmp"); err != nil {
 		return "", 0, err
 	}
 	return target, len(entries), nil
@@ -703,42 +704,6 @@ func readOptionalFile(path string) (string, error) {
 		return "", fmt.Errorf("read %q: %w", path, err)
 	}
 	return normalizeLineEndings(strings.TrimPrefix(string(data), "\uFEFF")), nil
-}
-
-func writeAtomic(target, content string) error {
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create directory %q: %w", dir, err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".project-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file for %q: %w", target, err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("replace %q: %w", target, err)
-	}
-	cleanup = false
-	return nil
 }
 
 func extractDecisionBody(line string) (string, bool) {

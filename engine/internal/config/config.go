@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/NCG77/relic/engine/internal/fsutil"
 )
 
 // BrainEntry describes a registered local or cloned GitHub brain repository.
@@ -179,45 +181,12 @@ func SaveSyncState(st *SyncState) error {
 }
 
 func writeJSONAtomic(path string, v any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode json: %w", err)
 	}
 	data = append(data, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".relic-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace %q: %w", path, err)
-	}
-	cleanup = false
-	return nil
+	return fsutil.WriteFileAtomic(path, data, 0o700, 0o600, ".relic-*.tmp")
 }
 
 // ActiveEntry returns the currently active BrainEntry or an error if none is configured.
