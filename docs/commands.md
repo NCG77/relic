@@ -8,7 +8,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 
 | Command | Synopsis | Default / Aliases |
 | :--- | :--- | :--- |
-| `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
+| `init` | `relic init [dir] [--from <url\|path>] [--branch <b>] [--no-git] [--use]` | `dir` defaults to `.`; `-b` alias for `--branch`; runs `git init` (unless `--no-git`) & activates first brain (or `--use`) |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
 | `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
@@ -55,11 +55,13 @@ relic --help
 ## Brain Setup & Switching
 
 ### `relic init`
-Scaffold a new personal brain repository from the embedded `starter-brain/` blueprint (works offline) or copy from another repo/branch.
+Scaffold a new personal brain repository from the embedded `starter-brain/` blueprint (works offline) or copy from another repo/branch. By default, `relic init` runs `git init`, creates an initial commit for the scaffolded files (when the target is not already in a Git repository), and activates the new brain automatically if no active brain is set.
 
 ```bash
 relic init my-brain
 relic init .
+relic init scratch-brain --no-git
+relic init work-brain --use
 relic init my-brain --from https://github.com/NCG77/relic
 relic init work-brain --from owner/my-brain --branch work
 relic init work-brain --from owner/my-brain -b work
@@ -77,8 +79,8 @@ relic use ./my-brain --branch work
 relic use https://github.com/NCG77/relic
 
 # Specific branch (inline or flag)
-relic use NCG77/relic@personal
-relic use NCG77/relic --branch personal
+relic use owner/my-brain@work
+relic use owner/my-brain --branch work
 
 # Specific branch + subpath inside a repo
 relic use https://github.com/owner/repo/tree/work/my-brain
@@ -87,7 +89,7 @@ relic use https://github.com/owner/repo/tree/work/my-brain
 relic use git@github.com:owner/my-brain.git
 
 # Explicitly pull latest updates from origin
-relic use NCG77/relic@personal --refresh
+relic use owner/my-brain@work --refresh
 ```
 
 **Supported source formats:** `https://github.com/<owner>/<repo>[.git]`, `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]`, `git@github.com:<owner>/<repo>[.git]`, `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected.)
@@ -126,9 +128,9 @@ relic sync --project --agents claude,cursor
 relic sync --project --agents gemini
 
 # Sync only skills belonging to a profile
-relic sync --project --exclude --profile ui
-relic sync --project --exclude --profile planning
-relic sync --project --exclude --profile security
+relic sync --project --exclude --profile core
+relic sync --project --exclude --profile coding
+relic sync --project --exclude --profile docs
 relic sync --project --exclude --profile review
 
 # Preview exact sync writes, skips, and exclude entries without modifying disk
@@ -145,7 +147,7 @@ relic sync --project --project-name my-app
 relic sync --project --no-project-memory
 
 # One-off sync from another repo/branch without switching active brain
-relic sync --project --exclude --source NCG77/relic --branch personal --refresh
+relic sync --project --exclude --source owner/my-brain --branch work --refresh
 ```
 
 | Agent Flag | `--project` Targets | `--global` Targets |
@@ -283,7 +285,7 @@ relic mcp
 relic mcp --allow-writes
 
 # Pin default source and branch
-relic mcp --source NCG77/relic --branch personal
+relic mcp --source owner/my-brain --branch work
 relic mcp --source ./my-brain -b work
 ```
 
@@ -294,7 +296,7 @@ relic mcp --source ./my-brain -b work
   "mcpServers": {
     "relic": {
       "command": "relic",
-      "args": ["mcp", "--source", "NCG77/relic", "--branch", "personal"]
+      "args": ["mcp", "--source", "owner/my-brain", "--branch", "work"]
     }
   }
 }
@@ -338,17 +340,16 @@ relic mcp --source ./my-brain -b work
 
 ## Common Recipes
 
-### Use a Live Branch (`NCG77/relic@personal`) in Any Project
-```powershell
-relic use NCG77/relic@personal
-cd path\to\your-project
+### Use a Remote Brain Branch (`owner/my-brain@work`) in Any Project
+```bash
+relic use owner/my-brain@work
+cd path/to/your-project
 relic sync --project --exclude
 ```
 
-### Edit & Push Updates Back to Your `personal` Branch (Using a Worktree)
-```powershell
-git -C path\to\Relic worktree add ..\relic-personal personal
-relic use path\to\relic-personal
+### Edit & Push Updates Back to Your Brain Repo
+```bash
+relic use ./my-brain --branch work
 relic learn "Your new preference here."
 relic push
 ```

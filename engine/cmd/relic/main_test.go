@@ -309,7 +309,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	targetRepo := filepath.Join(t.TempDir(), "target-repo")
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"init", targetRepo}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"init", targetRepo, "--no-git"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("init targetRepo failed: %s", stderr.String())
 	}
 	writeCLIFile(t, filepath.Join(targetRepo, "projects", "demo", "STATUS.md"), "# Status\n\n- Goal: Main branch goal\n")
@@ -802,11 +802,15 @@ func runTestGitOutput(t *testing.T, dir string, args ...string) string {
 
 func initGitRepo(t *testing.T, dir string) {
 	t.Helper()
-	runTestGit(t, dir, "init")
+	if _, err := os.Stat(filepath.Join(dir, ".git")); os.IsNotExist(err) {
+		runTestGit(t, dir, "init")
+	}
 	runTestGit(t, dir, "config", "user.email", "test@example.com")
 	runTestGit(t, dir, "config", "user.name", "Test User")
 	runTestGit(t, dir, "add", ".")
-	runTestGit(t, dir, "commit", "-m", "initial brain")
+	if status := runTestGitOutput(t, dir, "status", "--porcelain"); status != "" {
+		runTestGit(t, dir, "commit", "-m", "initial brain")
+	}
 }
 
 func firstMCPText(res *mcp.CallToolResult) string {
@@ -1070,4 +1074,214 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 
 	cancel()
 	<-serverErr
+}
+
+func TestCLI_InitGitAndActivation(t *testing.T) {
+	t.Run("default_git_init_auto_activate_learn_and_push", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		writeCLIFile(t, globalCfg, "[user]\n\tname = Test User\n\temail = test@example.com\n")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		brainDir := filepath.Join(t.TempDir(), "my-brain")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init exit code = %d, stderr = %s", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr on default init: %s", stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "Initialized Git repository and created initial commit.") {
+			t.Fatalf("expected git init confirmation, got:\n%s", out)
+		}
+		if !strings.Contains(out, "relic sync --project") || !strings.Contains(out, "relic sync --global") {
+			t.Fatalf("expected sync next-step hint, got:\n%s", out)
+		}
+
+		if head := runTestGitOutput(t, brainDir, "rev-parse", "--short", "HEAD"); head == "" {
+			t.Fatal("expected initial commit in initialized brain")
+		}
+
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("config.Load() error: %v", err)
+		}
+		if cfg.ActiveBrain == "" {
+			t.Fatal("expected first init brain to be auto-activated")
+		}
+
+		// Sync directly after init without calling `relic use`.
+		projectDir := t.TempDir()
+		origWD, _ := os.Getwd()
+		if err := os.Chdir(projectDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"sync", "--project"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("sync right after init failed: code=%d stderr=%s", code, stderr.String())
+		}
+
+		// Configure a bare remote, then run `relic learn` + `relic push`.
+		remoteDir := filepath.Join(t.TempDir(), "remote.git")
+		runTestGit(t, "", "init", "--bare", remoteDir)
+		branch := runTestGitOutput(t, brainDir, "rev-parse", "--abbrev-ref", "HEAD")
+		runTestGit(t, brainDir, "remote", "add", "origin", remoteDir)
+		runTestGit(t, brainDir, "push", "-u", "origin", branch)
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"learn", "Prefer table-driven unit tests."}, &stdout, &stderr); code != 0 {
+			t.Fatalf("learn failed: code=%d stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "committed locally") {
+			t.Fatalf("expected learn to commit locally, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"push"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("push failed: code=%d stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Pushed") {
+			t.Fatalf("expected push confirmation, got: %q", stdout.String())
+		}
+	})
+
+	t.Run("no_git_flag_skips_git_init", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "no-git-brain")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", brainDir, "--no-git"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init --no-git exit code = %d, stderr = %s", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(brainDir, "AGENTS.md")); err != nil {
+			t.Fatalf("expected AGENTS.md to be created: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(brainDir, ".git")); !os.IsNotExist(err) {
+			t.Fatalf("expected no .git directory with --no-git, stat err=%v", err)
+		}
+	})
+
+	t.Run("preserves_existing_active_brain_unless_use_flag_set", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		writeCLIFile(t, globalCfg, "[user]\n\tname = Test User\n\temail = test@example.com\n")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		firstDir := filepath.Join(t.TempDir(), "first-brain")
+		secondDir := filepath.Join(t.TempDir(), "second-brain")
+		thirdDir := filepath.Join(t.TempDir(), "third-brain")
+		var stdout, stderr bytes.Buffer
+
+		if code := run([]string{"init", firstDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init firstDir failed: %s", stderr.String())
+		}
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstActive := cfg.ActiveBrain
+
+		// Second init without --use keeps first brain active and prints `relic use <absDir>`.
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"init", secondDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init secondDir failed: %s", stderr.String())
+		}
+		cfg, err = config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ActiveBrain != firstActive {
+			t.Fatalf("ActiveBrain changed from %q to %q without --use", firstActive, cfg.ActiveBrain)
+		}
+		absSecond, _ := filepath.Abs(secondDir)
+		if !strings.Contains(stdout.String(), "Next: relic use "+absSecond) {
+			t.Fatalf("expected next-step hint for relic use, got:\n%s", stdout.String())
+		}
+
+		// Third init with --use switches active brain and prints `relic sync --project`.
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"init", thirdDir, "--use"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init thirdDir --use failed: %s", stderr.String())
+		}
+		cfg, err = config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.ActiveBrain == firstActive {
+			t.Fatalf("expected --use to switch ActiveBrain away from %q", firstActive)
+		}
+		if !strings.Contains(stdout.String(), "relic sync --project") {
+			t.Fatalf("expected sync hint with --use, got:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("missing_git_identity_warns_and_exits_zero", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+		writeCLIFile(t, emptyCfg, "")
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_AUTHOR_NAME", "")
+		t.Setenv("GIT_AUTHOR_EMAIL", "")
+		t.Setenv("GIT_COMMITTER_NAME", "")
+		t.Setenv("GIT_COMMITTER_EMAIL", "")
+		t.Setenv("EMAIL", "")
+
+		brainDir := filepath.Join(t.TempDir(), "no-id-brain")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init with missing git identity should exit 0, got %d; stderr=%s", code, stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(brainDir, "AGENTS.md")); err != nil {
+			t.Fatalf("expected scaffolded AGENTS.md to remain: %v", err)
+		}
+		if !strings.Contains(stderr.String(), "warning:") || !strings.Contains(stderr.String(), "commit -m") {
+			t.Fatalf("expected warning with manual commit command, got stderr:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("use_prints_sync_next_steps_and_help_lists_flags", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "use-hint-brain")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", brainDir, "--no-git"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init failed: %s", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("use failed: %s", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "relic sync --project") || !strings.Contains(stdout.String(), "relic sync --global") {
+			t.Fatalf("expected use output to include sync --project and sync --global hints, got:\n%s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"init", "--help"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init --help failed: code=%d", code)
+		}
+		if !strings.Contains(stdout.String(), "--no-git") || !strings.Contains(stdout.String(), "--use") {
+			t.Fatalf("init --help missing --no-git/--use: %s", stdout.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"--help"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("--help failed: code=%d", code)
+		}
+		if !strings.Contains(stdout.String(), "--no-git") || !strings.Contains(stdout.String(), "--use") {
+			t.Fatalf("--help missing --no-git/--use: %s", stdout.String())
+		}
+	})
 }

@@ -12,7 +12,7 @@ No web app, no database, and no background HTTP server required.
 Your Brain Repo (or NCG77/relic starter-brain blueprint)
   │   AGENTS.md + STYLE.md + skills/<name>/SKILL.md
   │
-  ├──► relic init [dir] [--from <url|path>]              ──► scaffolds full blueprint (embedded starter-brain)
+  ├──► relic init [dir] [--from <url|path>] [--no-git] [--use] ──► scaffolds starter-brain, runs git init, activates first brain
   ├──► relic use <url | owner/repo[@branch] | path>      ──► clones & pins brain (manual pull with diff)
   ├──► relic sync [--project | --global] [--exclude]     ──► safe sync (.relic-managed, skips scripts/ by default)
   ├──► relic unsync [--project | --global]               ──► removes Relic-managed blocks & marked skills cleanly
@@ -59,10 +59,13 @@ See [docs/usage.md](./docs/usage.md) for checksum verification, `PATH` setup, an
 `NCG77/relic` stays the clean parent engine + `starter-brain` blueprint. Create your own isolated brain repo (zero `engine/` code inside, no merge conflicts) and use branches for different workflows (`main`, `work`, etc.):
 
 ```bash
-# Scaffold the full starter-brain blueprint offline (embedded inside relic)
+# Scaffold the full starter-brain blueprint offline, initialize Git with an initial commit,
+# and activate automatically when no active brain is set
 relic init my-brain
-cd my-brain && git init && git add . && git commit -m "init brain"
-relic use .
+
+# Optional: skip Git initialization (--no-git) or switch to the new brain immediately (--use)
+relic init scratch-brain --no-git
+relic init work-brain --use
 ```
 
 Or point directly at a GitHub URL, branch, or subpath:
@@ -215,7 +218,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 
 | Command | Description |
 | :--- | :--- |
-| `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
+| `relic init [dir] [--from <url\|path>] [--branch <b>] [--no-git] [--use]` | Scaffold the embedded `starter-brain` blueprint or copy via `--from`, initialize Git (unless `--no-git`), and activate if first brain or `--use` (`-b`) |
 | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
 | `relic list` | List registered brains (`*` marks active; alias: `ls`) |
 | `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |

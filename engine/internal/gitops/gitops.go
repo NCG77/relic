@@ -273,6 +273,27 @@ func SwitchBranch(repoDir, branch string) error {
 	return err
 }
 
+// InitAndCommit initializes a new Git repository in dir (when dir is not already
+// inside a Git working tree) and creates an initial commit for relPaths.
+// It returns initialized=true if `git init` succeeded and committed=true if the
+// initial commit succeeded.
+func InitAndCommit(dir string, relPaths []string, message string) (initialized, committed bool, err error) {
+	if IsGitRepo(dir) {
+		return false, false, nil
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, ".git")); statErr == nil {
+		return false, false, nil
+	}
+	if _, err := runGit(dir, "init"); err != nil {
+		return false, false, err
+	}
+	if len(relPaths) == 0 {
+		return true, false, nil
+	}
+	committed, err = CommitFiles(dir, relPaths, message)
+	return true, committed, err
+}
+
 // CommitFile stages relPath in repoDir and creates a local commit only when staged diffs exist.
 func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
 	return CommitFiles(repoDir, []string{relPath}, message)

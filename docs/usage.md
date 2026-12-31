@@ -103,16 +103,18 @@ relic --help
 Keep `NCG77/relic` untouched as the parent engine + blueprint. Create your own clean repository containing only your Markdown brain (no `engine/` code, zero merge conflicts):
 
 ```bash
-# Scaffolds the full starter-brain blueprint (embedded inside relic — works offline)
+# Scaffolds the full starter-brain blueprint (embedded inside relic — works offline),
+# initializes Git with an initial commit, and activates it automatically if no brain is active yet
 relic init my-brain
-cd my-brain
-git init
-git add .
-git commit -m "init personal brain"
+
+# Optional: skip Git setup (--no-git) or switch your active brain immediately (--use)
+relic init scratch-brain --no-git
+relic init work-brain --use
 ```
 
 *(Optional)* Create a private or public GitHub repository and push it:
 ```bash
+cd my-brain
 git remote add origin https://github.com/<your-username>/my-brain.git
 git branch -M main
 git push -u origin main
@@ -142,6 +144,8 @@ my-brain/
 ---
 
 ## Step 3: Point Relic at Your Brain (or Any Public Repo / Branch)
+
+If you just ran `relic init my-brain` for the first time, your brain is already active and ready for Step 4. Use `relic use` whenever you want to switch brains, switch branches, or point at an existing local or GitHub repository:
 
 ```bash
 # Use your local clone (recommended for saving STYLE.md updates and pushing to GitHub)

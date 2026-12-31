@@ -80,13 +80,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runInit(args []string, stdout, stderr io.Writer) int {
 	dir := "."
 	var fromSource, branch string
+	var noGit, forceUse bool
 	var positional []string
+
+	const usage = "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--no-git] [--use]"
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+			fmt.Fprintln(stdout, usage)
 			return 0
 		case arg == "--from" || strings.HasPrefix(arg, "--from="):
 			val, nextIdx, err := readFlagValue(args, i, "--from")
@@ -105,6 +108,10 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 			}
 			i = nextIdx
 			branch = val
+		case arg == "--no-git":
+			noGit = true
+		case arg == "--use":
+			forceUse = true
 		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
 			return 2
@@ -114,7 +121,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(positional) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+		fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	if len(positional) == 1 {
@@ -141,6 +148,16 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	absDir, _ := filepath.Abs(dir)
 	if len(created) == 0 {
 		fmt.Fprintf(stdout, "Brain already initialized at %s\n", absDir)
+		if forceUse {
+			entry, _, _, _, useErr := useSource(absDir, "", false)
+			if useErr != nil {
+				fmt.Fprintf(stderr, "warning: could not activate brain at %s: %v\n", absDir, useErr)
+				fmt.Fprintf(stdout, "\nNext: relic use %s\n", absDir)
+				return 0
+			}
+			fmt.Fprintf(stdout, "Activated brain %q (%s)\n", entry.Name, entry.EffectiveBrainDir())
+			fmt.Fprintln(stdout, "\nNext: relic sync --project  (or `relic sync --global`)")
+		}
 		return 0
 	}
 
@@ -148,7 +165,48 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	for _, rel := range created {
 		fmt.Fprintf(stdout, "  + %s\n", rel)
 	}
-	fmt.Fprintf(stdout, "\nNext: relic use %s\n", absDir)
+
+	if !noGit && !gitops.IsGitRepo(absDir) {
+		initialized, committed, gitErr := gitops.InitAndCommit(absDir, created, "init relic brain")
+		if gitErr != nil {
+			if initialized {
+				fmt.Fprintf(stderr, "warning: initialized git repository at %s, but initial commit failed: %v\n", absDir, gitErr)
+				fmt.Fprintf(stderr, "Configure git user.name and user.email, then run:\n  git -C %s commit -m \"init relic brain\"\n", absDir)
+			} else {
+				fmt.Fprintf(stderr, "warning: could not initialize git repository at %s: %v\n", absDir, gitErr)
+				fmt.Fprintf(stderr, "To initialize manually, run:\n  cd %s && git init && git add . && git commit -m \"init relic brain\"\n", absDir)
+			}
+		} else if initialized && committed {
+			fmt.Fprintln(stdout, "Initialized Git repository and created initial commit.")
+		}
+	}
+
+	shouldActivate := forceUse
+	if !shouldActivate {
+		cfg, cfgErr := config.Load()
+		if cfgErr != nil {
+			fmt.Fprintf(stderr, "warning: could not load config to check active brain: %v\n", cfgErr)
+		} else if strings.TrimSpace(cfg.ActiveBrain) == "" {
+			shouldActivate = true
+		}
+	}
+
+	activated := false
+	if shouldActivate {
+		entry, _, _, _, useErr := useSource(absDir, "", false)
+		if useErr != nil {
+			fmt.Fprintf(stderr, "warning: could not activate brain at %s: %v\n", absDir, useErr)
+		} else {
+			activated = true
+			fmt.Fprintf(stdout, "Activated brain %q (%s)\n", entry.Name, entry.EffectiveBrainDir())
+		}
+	}
+
+	if activated {
+		fmt.Fprintln(stdout, "\nNext: relic sync --project  (or `relic sync --global`)")
+	} else {
+		fmt.Fprintf(stdout, "\nNext: relic use %s\n", absDir)
+	}
 	return 0
 }
 
@@ -207,6 +265,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "%s brain %q (%s)\n", action, entry.Name, entry.EffectiveBrainDir())
 	fmt.Fprintf(stdout, "  Skills: %d | Style rules: %d\n", len(brain.Skills), style.CountRules(brain.StyleMD))
 	printBudgetWarnings(stderr, brain.StyleMD)
+	fmt.Fprintln(stdout, "\nNext: relic sync --project  (or `relic sync --global`)")
 	return 0
 }
 
@@ -968,7 +1027,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "relic — Git-first personal AI engineering brain & skill manager")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--no-git] [--use]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
 	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")

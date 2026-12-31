@@ -315,6 +315,112 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 	})
 }
 
+func TestGitOps_InitAndCommit(t *testing.T) {
+	t.Run("fresh_dir_commits_only_specified_files", func(t *testing.T) {
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		writeFile(t, globalCfg, "[user]\n\tname = Test User\n\temail = test@example.com\n")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+		dir := filepath.Join(t.TempDir(), "my-brain")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "AGENTS.md"), "# Agents\n")
+		writeFile(t, filepath.Join(dir, "STYLE.md"), "# Style\n")
+		writeFile(t, filepath.Join(dir, "untracked.txt"), "keep untracked\n")
+
+		initialized, committed, err := InitAndCommit(dir, []string{"AGENTS.md", "STYLE.md"}, "init relic brain")
+		if err != nil {
+			t.Fatalf("InitAndCommit() unexpected error: %v", err)
+		}
+		if !initialized || !committed {
+			t.Fatalf("InitAndCommit() = (initialized=%v, committed=%v), want (true, true)", initialized, committed)
+		}
+		if !IsGitRepo(dir) {
+			t.Fatal("expected IsGitRepo(dir) to be true")
+		}
+		if head := HeadCommit(dir); head == "" {
+			t.Fatal("expected non-empty HeadCommit after InitAndCommit")
+		}
+
+		trackedOut, err := exec.Command("git", "-C", dir, "ls-files").CombinedOutput()
+		if err != nil {
+			t.Fatalf("git ls-files failed: %v\n%s", err, string(trackedOut))
+		}
+		tracked := string(trackedOut)
+		if !strings.Contains(tracked, "AGENTS.md") || !strings.Contains(tracked, "STYLE.md") {
+			t.Fatalf("expected AGENTS.md and STYLE.md tracked, got:\n%s", tracked)
+		}
+		if strings.Contains(tracked, "untracked.txt") {
+			t.Fatalf("untracked.txt must not be committed, got:\n%s", tracked)
+		}
+	})
+
+	t.Run("skips_existing_repo_and_parent_repo", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "parent-repo")
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, parent, "init")
+		runTestGit(t, parent, "config", "user.email", "test@example.com")
+		runTestGit(t, parent, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(parent, "README.md"), "# Parent\n")
+		runTestGit(t, parent, "add", "README.md")
+		runTestGit(t, parent, "commit", "-m", "parent initial")
+		parentHead := HeadCommit(parent)
+
+		subDir := filepath.Join(parent, "sub-brain")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(subDir, "AGENTS.md"), "# Sub\n")
+
+		initialized, committed, err := InitAndCommit(subDir, []string{"AGENTS.md"}, "init relic brain")
+		if err != nil || initialized || committed {
+			t.Fatalf("InitAndCommit(subDir) = (%v, %v, %v), want (false, false, nil)", initialized, committed, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(subDir, ".git")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no nested .git directory in subDir, statErr=%v", statErr)
+		}
+		if got := HeadCommit(parent); got != parentHead {
+			t.Fatalf("parent HEAD changed from %s to %s", parentHead, got)
+		}
+	})
+
+	t.Run("missing_git_identity_returns_initialized_without_commit", func(t *testing.T) {
+		emptyCfg := filepath.Join(t.TempDir(), "empty.gitconfig")
+		writeFile(t, emptyCfg, "")
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_AUTHOR_NAME", "")
+		t.Setenv("GIT_AUTHOR_EMAIL", "")
+		t.Setenv("GIT_COMMITTER_NAME", "")
+		t.Setenv("GIT_COMMITTER_EMAIL", "")
+		t.Setenv("EMAIL", "")
+
+		dir := filepath.Join(t.TempDir(), "no-id-brain")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "AGENTS.md"), "# Agents\n")
+
+		initialized, committed, err := InitAndCommit(dir, []string{"AGENTS.md"}, "init relic brain")
+		if err == nil {
+			t.Fatal("expected error when Git author identity is missing")
+		}
+		if !initialized || committed {
+			t.Fatalf("InitAndCommit() = (initialized=%v, committed=%v), want (true, false)", initialized, committed)
+		}
+		if !IsGitRepo(dir) {
+			t.Fatal("expected .git repository to remain initialized")
+		}
+		if _, readErr := os.ReadFile(filepath.Join(dir, "AGENTS.md")); readErr != nil {
+			t.Fatalf("expected scaffolded AGENTS.md to remain intact: %v", readErr)
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
