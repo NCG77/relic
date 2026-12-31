@@ -47,11 +47,18 @@ const (
 var DefaultAgents = []Agent{AgentClaude, AgentCursor, AgentCodex, AgentAntigravity}
 
 const (
-	relicStartMarker   = "<!-- relic:start -->"
-	relicEndMarker     = "<!-- relic:end -->"
+	// RelicStartMarker marks the beginning of a Relic-managed instruction block.
+	RelicStartMarker = "<!-- relic:start -->"
+	// RelicEndMarker marks the end of a Relic-managed instruction block.
+	RelicEndMarker = "<!-- relic:end -->"
+	// CursorRuleHeader is the YAML frontmatter header written to Relic-managed Cursor rules.
+	CursorRuleHeader = "---\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
+
+	relicStartMarker   = RelicStartMarker
+	relicEndMarker     = RelicEndMarker
 	excludeStartMarker = "# relic:start"
 	excludeEndMarker   = "# relic:end"
-	cursorRuleHeader   = "---\ndescription: Relic engineering standards and personal coding style\nalwaysApply: true\n---"
+	cursorRuleHeader   = CursorRuleHeader
 
 	// ManagedMarkerFile identifies skill directories created and owned by Relic.
 	ManagedMarkerFile    = ".relic-managed"
@@ -268,6 +275,36 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 	}
 
 	return scope, stateKey, instrTargets, skillRoots, nil
+}
+
+// ResolveAgentTargets returns the normalized scope, instruction file paths, and skill root directories
+// for the given options, reusing the exact target mapping used by Sync and Unsync.
+func ResolveAgentTargets(opts Options, skipPath string) (Scope, []string, []string, error) {
+	scope, _, instrTargets, skillRoots, err := resolveTargets(opts, skipPath)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	instrPaths := make([]string, 0, len(instrTargets))
+	for _, t := range instrTargets {
+		instrPaths = append(instrPaths, t.path)
+	}
+	return scope, instrPaths, skillRoots, nil
+}
+
+// HasManagedMarker reports whether dir contains a valid Relic .relic-managed sentinel file.
+func HasManagedMarker(dir string) bool {
+	return hasManagedMarker(dir)
+}
+
+// IsBlockedScriptFile reports whether path is an executable or non-allowlisted file that should
+// be skipped unless scripts are explicitly allowed.
+func IsBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
+	return isBlockedScriptFile(path, mode)
+}
+
+// SwapDir atomically swaps stageDir into dstDir, rolling back if replacement fails.
+func SwapDir(stageDir, dstDir string) error {
+	return swapDir(stageDir, dstDir)
 }
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.

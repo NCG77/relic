@@ -40,6 +40,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "init":
 		return runInit(args[1:], stdout, stderr)
+	case "import":
+		return runImport(args[1:], stdout, stderr)
 	case "use":
 		return runUse(args[1:], stdout, stderr)
 	case "list", "ls":
@@ -969,6 +971,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+	fmt.Fprintln(w, "  relic import [--project | --global] [--agents claude,cursor,codex,antigravity,copilot] [--target <brain-dir>] [--dry-run] [--force] [--allow-scripts]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
 	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")

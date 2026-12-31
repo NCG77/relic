@@ -9,6 +9,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | Command | Synopsis | Default / Aliases |
 | :--- | :--- | :--- |
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
+| `import` | `relic import [--project \| --global] [--agents <list>] [--target <dir>] [--dry-run] [--force] [--allow-scripts]` | `--project` default; `-g` for `--global`; imports existing agent configs into active or `--target` brain |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
 | `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
@@ -64,6 +65,41 @@ relic init my-brain --from https://github.com/NCG77/relic
 relic init work-brain --from owner/my-brain --branch work
 relic init work-brain --from owner/my-brain -b work
 ```
+
+### `relic import`
+Migrate existing project or global AI agent instruction files and unmanaged skill directories into the active Relic brain or a target brain directory (`--target`). Original source files are never modified or deleted.
+
+```bash
+# Preview discovered project instruction files, skills, and conflicts without writing
+relic import --dry-run
+
+# Import project agent configs into the active Relic brain
+relic import
+
+# Import project agent configs into a new or specific brain directory
+relic import --target ./my-brain
+
+# Import global home-directory configs for specific agents
+relic import --global --agents claude,codex,antigravity
+relic import -g --agents claude,gemini --target ./my-brain
+
+# Overwrite conflicting imported sections in AGENTS.md and existing skills/<slug>/ dirs
+relic import --force
+
+# Include scripts/ and executable files when importing skill folders (skipped by default)
+relic import --allow-scripts
+```
+
+- **Cleaning & normalization**: Strips `<!-- relic:start --> ... <!-- relic:end -->` blocks and Cursor `.mdc` YAML frontmatter before merging into `AGENTS.md` under `## Imported from <source>` headings, skips `.relic-managed` skill folders and Relic-generated `.cursor/rules/relic.mdc`, and normalizes imported skills into valid `skills/<slug>/SKILL.md` with YAML frontmatter.
+- **Validation & safety**: Validates the resulting brain with `relic validate` rules automatically, refuses symlinks, and skips `scripts/` or executable files unless `--allow-scripts` is passed.
+
+| Agent Flag | `--project` Sources | `--global` Sources |
+| :--- | :--- | :--- |
+| `claude` | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
+| `cursor` | `.cursorrules`, `.cursor/rules/*.mdc`, `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
+| `codex` | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
+| `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
+| `copilot` | `.github/copilot-instructions.md` | *(none)* |
 
 ### `relic use`
 Register a local clone or clone a public GitHub repo (**stays pinned** at the cloned commit — no silent auto-pull).
