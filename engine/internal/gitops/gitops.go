@@ -37,7 +37,7 @@ func newGitCmd(dir string, args ...string) *exec.Cmd {
 func isUnsafeRepoLocalConfigKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	switch k {
-	case "core.sshcommand", "core.gitproxy", "credential.helper", "gpg.program":
+	case "core.sshcommand", "core.gitproxy", "credential.helper", "gpg.program", "gpg.ssh.defaultkeycommand":
 		return true
 	}
 	if strings.HasPrefix(k, "credential.") && strings.HasSuffix(k, ".helper") {
