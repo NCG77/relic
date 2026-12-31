@@ -34,8 +34,8 @@ jobs:
         if: matrix.language == 'go'
         uses: actions/setup-go@v7
         with:
-          go-version-file: engine/go.mod
-          go-version-file-latest-patch: true
+          go-version: "1.27"
+          check-latest: true
           cache-dependency-path: engine/go.sum
 
       - name: Initialize CodeQL
