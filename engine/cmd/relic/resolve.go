@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NCG77/relic/engine/internal/config"
@@ -14,13 +16,38 @@ import (
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
+var (
+	configMu             sync.Mutex
+	cloneOrPullFunc      = gitops.CloneOrPullContext
+	validateBrainDirFunc = skill.ValidateBrainDir
+)
+
+func loadConfigLocked() (*config.Config, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	return config.Load()
+}
+
+func updateConfigLocked(fn func(*config.Config) error) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if err := fn(cfg); err != nil {
+		return err
+	}
+	return config.Save(cfg)
+}
+
 func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
 	parsed, err := config.ParseSource(raw, branchOverride)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
 
-	cfg, err := config.Load()
+	cfg, err := loadConfigLocked()
 	if err != nil {
 		return nil, nil, false, false, err
 	}
@@ -32,7 +59,7 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 
 	var cloned, pulled bool
 	if parsed.IsRemote {
-		cloned, pulled, err = gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
+		cloned, pulled, err = cloneOrPullFunc(context.Background(), parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 		if err != nil {
 			return nil, nil, false, false, err
 		}
@@ -66,18 +93,30 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 		IsRemote:     parsed.IsRemote,
 		LastPulledAt: lastPulled,
 	}
-	cfg.ActiveBrain = entry.Name
-	cfg.Brains[entry.Name] = entry
-
-	if err := config.Save(cfg); err != nil {
+	if err := updateConfigLocked(func(latest *config.Config) error {
+		latest.ActiveBrain = entry.Name
+		latest.Brains[entry.Name] = entry
+		return nil
+	}); err != nil {
 		return nil, nil, cloned, pulled, err
 	}
 	return &entry, brain, cloned, pulled, nil
 }
 
 func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	return resolveBrainContext(context.Background(), sourceOverride, branchOverride, forceRefresh)
+}
+
+func resolveBrainContext(ctx context.Context, sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	trimmed := strings.TrimSpace(sourceOverride)
-	cfg, err := config.Load()
+	cfg, err := loadConfigLocked()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -94,7 +133,7 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 		}
 
 		if parsed.IsRemote {
-			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
+			cloned, pulled, cloneErr := cloneOrPullFunc(ctx, parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 			if cloneErr != nil {
 				return nil, nil, cloneErr
 			}
@@ -113,17 +152,22 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 				if brainDir, subErr := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath); subErr == nil {
 					entry.BrainDir = brainDir
 				}
-				cfg.Brains[entry.Name] = entry
-				if saveErr := config.Save(cfg); saveErr != nil {
+				if saveErr := updateConfigLocked(func(latest *config.Config) error {
+					latest.Brains[entry.Name] = entry
+					return nil
+				}); saveErr != nil {
 					return nil, nil, fmt.Errorf("save config: %w", saveErr)
 				}
 			}
-		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
-			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
+		} else if parsed.Branch != "" && gitops.IsGitRepoContext(ctx, parsed.LocalPath) {
+			if err := gitops.SwitchBranchContext(ctx, parsed.LocalPath, parsed.Branch); err != nil {
 				return nil, nil, err
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		brainDir, err := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath)
 		if err != nil {
 			return nil, nil, err
@@ -150,19 +194,25 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 		return nil, nil, err
 	}
 	if entry.IsRemote && forceRefresh {
-		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, true)
+		cloned, pulled, cloneErr := cloneOrPullFunc(ctx, entry.CloneURL, entry.LocalPath, entry.Branch, true)
 		if cloneErr != nil {
 			return nil, nil, cloneErr
 		}
 		if cloned || pulled {
 			entry.LastPulledAt = time.Now().UTC()
-			cfg.Brains[entry.Name] = *entry
-			if saveErr := config.Save(cfg); saveErr != nil {
+			updatedEntry := *entry
+			if saveErr := updateConfigLocked(func(latest *config.Config) error {
+				latest.Brains[updatedEntry.Name] = updatedEntry
+				return nil
+			}); saveErr != nil {
 				return nil, nil, fmt.Errorf("save config: %w", saveErr)
 			}
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	brainDir, err := config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
 	if err != nil {
 		return nil, nil, err
@@ -177,7 +227,7 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 }
 
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {
-	brain, valErrs, err := skill.ValidateBrainDir(dir)
+	brain, valErrs, err := validateBrainDirFunc(dir)
 	if err != nil {
 		return nil, err
 	}

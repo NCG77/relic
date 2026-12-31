@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
@@ -143,13 +145,141 @@ func runMCP(args []string, stderr io.Writer) int {
 	return 0
 }
 
+type resolvedBrain struct {
+	entry *config.BrainEntry
+	brain *skill.Brain
+}
+
+type flightState struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int
+	done    bool
+}
+
+type brainCoordinator struct {
+	mu      sync.Mutex
+	locks   map[string]*sync.RWMutex
+	flights map[string]*flightState
+	group   singleflight.Group
+}
+
+func newBrainCoordinator() *brainCoordinator {
+	return &brainCoordinator{
+		locks:   make(map[string]*sync.RWMutex),
+		flights: make(map[string]*flightState),
+	}
+}
+
+func (c *brainCoordinator) lockFor(key string) *sync.RWMutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rw, ok := c.locks[key]
+	if !ok {
+		rw = &sync.RWMutex{}
+		c.locks[key] = rw
+	}
+	return rw
+}
+
+func (c *brainCoordinator) resolveRead(ctx context.Context, sfKey string, fn func(context.Context) (*config.BrainEntry, *skill.Brain, error)) (*config.BrainEntry, *skill.Brain, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	c.mu.Lock()
+	st := c.flights[sfKey]
+	if st == nil || st.done {
+		opCtx, opCancel := context.WithCancel(context.Background())
+		st = &flightState{
+			ctx:     opCtx,
+			cancel:  opCancel,
+			waiters: 1,
+		}
+		c.flights[sfKey] = st
+	} else {
+		st.waiters++
+	}
+	flight := st
+	ch := c.group.DoChan(sfKey, func() (any, error) {
+		defer func() {
+			c.mu.Lock()
+			flight.done = true
+			if c.flights[sfKey] == flight {
+				delete(c.flights, sfKey)
+			}
+			c.group.Forget(sfKey)
+			c.mu.Unlock()
+			flight.cancel()
+		}()
+		entry, brain, err := fn(flight.ctx)
+		if err != nil {
+			return nil, err
+		}
+		return resolvedBrain{entry: entry, brain: brain}, nil
+	})
+	c.mu.Unlock()
+
+	select {
+	case res := <-ch:
+		c.mu.Lock()
+		flight.waiters--
+		c.mu.Unlock()
+		if res.Err != nil {
+			return nil, nil, res.Err
+		}
+		rb := res.Val.(resolvedBrain)
+		return rb.entry, rb.brain, nil
+	case <-ctx.Done():
+		c.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && !flight.done {
+			flight.done = true
+			if c.flights[sfKey] == flight {
+				delete(c.flights, sfKey)
+			}
+			c.group.Forget(sfKey)
+			flight.cancel()
+		}
+		c.mu.Unlock()
+		return nil, nil, ctx.Err()
+	}
+}
+
+func resolveBrainKeys(source, branch string) (lockKey, baseSFKey string, err error) {
+	trimmed := strings.TrimSpace(source)
+	if trimmed != "" {
+		parsed, err := config.ParseSource(trimmed, branch)
+		if err != nil {
+			return "", "", err
+		}
+		lk := filepath.Clean(parsed.LocalPath)
+		return lk, lk + "\x00" + parsed.Branch + "\x00" + parsed.Subpath, nil
+	}
+	cfg, err := loadConfigLocked()
+	if err != nil {
+		return "", "", err
+	}
+	entry, err := config.ActiveEntry(cfg)
+	if err != nil {
+		return "", "", err
+	}
+	lk := filepath.Clean(entry.LocalPath)
+	return lk, lk + "\x00" + entry.Branch + "\x00" + entry.Subpath, nil
+}
+
 func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "relic",
 		Version: "0.2.1",
 	}, nil)
 
-	resolveForTool := func(source, branch string, refresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	coord := newBrainCoordinator()
+
+	resolveForTool := func(ctx context.Context, source, branch string, refresh bool) (*config.BrainEntry, *skill.Brain, func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		effectiveSource := strings.TrimSpace(source)
 		if effectiveSource == "" {
 			effectiveSource = defaultSource
@@ -158,17 +288,46 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if effectiveBranch == "" {
 			effectiveBranch = defaultBranch
 		}
-		return resolveBrain(effectiveSource, effectiveBranch, refresh)
+		lockKey, baseSFKey, err := resolveBrainKeys(effectiveSource, effectiveBranch)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		rw := coord.lockFor(lockKey)
+		rw.RLock()
+
+		sfKey := fmt.Sprintf("%s\x00%t", baseSFKey, refresh)
+		entry, brain, err := coord.resolveRead(ctx, sfKey, func(opCtx context.Context) (*config.BrainEntry, *skill.Brain, error) {
+			return resolveBrainContext(opCtx, effectiveSource, effectiveBranch, refresh)
+		})
+		if err != nil {
+			rw.RUnlock()
+			return nil, nil, nil, err
+		}
+		return entry, brain, rw.RUnlock, nil
+	}
+
+	lockWriteForTool := func(ctx context.Context) (func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lockKey, _, err := resolveBrainKeys(defaultSource, defaultBranch)
+		if err != nil {
+			return nil, err
+		}
+		rw := coord.lockFor(lockKey)
+		rw.Lock()
+		return rw.Unlock, nil
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_style",
 		Description: "Load the user's personal coding style (STYLE.md) and engineering rules (AGENTS.md) from the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		combined := brain.CombinedInstructions()
 		if strings.TrimSpace(combined) == "" {
 			return textResult(fmt.Sprintf("Brain %q has no AGENTS.md or STYLE.md instructions.", entry.Name)), nil, nil
@@ -182,26 +341,28 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_skills",
 		Description: "List all available skills and profiles in the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		return textResult(formatSkillsIndex(entry.Name, brain)), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "load_skill",
 		Description: "Load the full SKILL.md instructions for a specific skill from the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in loadSkillInput) (*mcp.CallToolResult, any, error) {
 		skillName := strings.TrimSpace(in.SkillName)
 		if skillName == "" {
 			return nil, nil, errors.New("skill_name must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		for _, s := range brain.Skills {
 			if s.Name == skillName {
 				content, readErr := readSafeSkillFile(brain.Dir, s.FilePath)
@@ -217,15 +378,16 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "load_profile",
 		Description: "Load merged AGENTS.md, STYLE.md, and all enabled skills matching a profile (e.g. coding, review, docs).",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadProfileInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in loadProfileInput) (*mcp.CallToolResult, any, error) {
 		profile := strings.TrimSpace(in.Profile)
 		if profile == "" {
 			return nil, nil, errors.New("profile must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		var matched []*skill.Skill
 		for _, s := range brain.Skills {
 			if !s.DisableModelInvocation && slices.Contains(s.Profiles, profile) {
@@ -248,7 +410,10 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_project_memory",
 		Description: "Load the current project's cross-agent handoff memory (.relic/memory.md) so you can seamlessly resume work from another coding agent.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -266,11 +431,12 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_projects",
 		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		slugs, err := project.List(brain.Dir)
 		if err != nil {
 			return nil, nil, err
@@ -289,11 +455,12 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_project_context",
 		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, unlock, err := resolveForTool(ctx, in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer unlock()
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -302,15 +469,15 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		ctx, exists, err := project.Read(brain.Dir, slug)
+		projCtx, exists, err := project.Read(brain.Dir, slug)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !exists || !ctx.HasContent() {
+		if !exists || !projCtx.HasContent() {
 			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
 		}
 		if strings.TrimSpace(in.File) != "" {
-			filename, content, fileErr := ctx.FileContent(in.File)
+			filename, content, fileErr := projCtx.FileContent(in.File)
 			if fileErr != nil {
 				return nil, nil, fileErr
 			}
@@ -319,7 +486,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			}
 			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
 		}
-		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, in.IncludeBrain)), nil, nil
+		return textResult(project.RenderBundle(brain.CombinedInstructions(), projCtx, in.IncludeBrain)), nil, nil
 	})
 
 	if !allowWrites {
@@ -329,7 +496,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_style_rule",
 		Description: "Save a new personal coding-style rule into the active Relic brain's STYLE.md and commit it locally.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveStyleRuleInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in saveStyleRuleInput) (*mcp.CallToolResult, any, error) {
 		rule := strings.TrimSpace(in.Rule)
 		if rule == "" {
 			return nil, nil, errors.New("rule must not be empty")
@@ -339,7 +506,13 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			section = "General"
 		}
 
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		unlock, err := lockWriteForTool(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
+
+		entry, brain, err := resolveBrainContext(ctx, defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -351,7 +524,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			return textResult(fmt.Sprintf("Rule already exists in %s.", brain.StylePath)), nil, nil
 		}
 
-		msg := commitStyleForMCP(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section))
+		msg := commitStyleForMCP(ctx, entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section))
 		if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
 			if warnings := style.CheckBudget(string(updated)); len(warnings) > 0 {
 				msg += " Budget warning: " + strings.Join(warnings, " ")
@@ -363,8 +536,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "forget_style_rule",
 		Description: "Remove a single matching coding-style rule from the active Relic brain's STYLE.md and commit locally.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in forgetStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in forgetStyleRuleInput) (*mcp.CallToolResult, any, error) {
+		unlock, err := lockWriteForTool(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
+
+		entry, brain, err := resolveBrainContext(ctx, defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -372,15 +551,21 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		msg := commitStyleForMCP(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath))
+		msg := commitStyleForMCP(ctx, entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath))
 		return textResult(msg), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "replace_style_rule",
 		Description: "Replace a single matching coding-style rule in the active Relic brain's STYLE.md and commit locally.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in replaceStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in replaceStyleRuleInput) (*mcp.CallToolResult, any, error) {
+		unlock, err := lockWriteForTool(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
+
+		entry, brain, err := resolveBrainContext(ctx, defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -388,14 +573,17 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		msg := commitStyleForMCP(entry, brain, "style: update "+in.NewRule, fmt.Sprintf("Replaced %q with %q in %s", oldText, in.NewRule, brain.StylePath))
+		msg := commitStyleForMCP(ctx, entry, brain, "style: update "+in.NewRule, fmt.Sprintf("Replaced %q with %q in %s", oldText, in.NewRule, brain.StylePath))
 		return textResult(msg), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_memory",
 		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (hidden in .git/info/exclude by default) so another coding agent can resume seamlessly.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -427,8 +615,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_context",
 		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
+		unlock, err := lockWriteForTool(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer unlock()
+
+		entry, brain, err := resolveBrainContext(ctx, defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -513,7 +707,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		rels := relativePaths(entry.LocalPath, changedFiles)
-		msg := commitProjectForMCP(entry, rels, "project("+slug+"): update memory", fmt.Sprintf("Updated project %q (%s)", slug, strings.Join(rels, ", ")))
+		msg := commitProjectForMCP(ctx, entry, rels, "project("+slug+"): update memory", fmt.Sprintf("Updated project %q (%s)", slug, strings.Join(rels, ", ")))
 		if len(styleWarnings) > 0 {
 			msg += " Budget warning: " + strings.Join(styleWarnings, " ")
 		}
@@ -569,13 +763,13 @@ func relativeStylePath(repoRoot, stylePath string) string {
 	return "STYLE.md"
 }
 
-func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
+func commitStyleForMCP(ctx context.Context, entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
 	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
-	return commitProjectForMCP(entry, []string{relStyle}, commitMsg, summary)
+	return commitProjectForMCP(ctx, entry, []string{relStyle}, commitMsg, summary)
 }
 
-func commitProjectForMCP(entry *config.BrainEntry, relPaths []string, commitMsg, summary string) string {
-	committed, commitErr := gitops.CommitFiles(entry.LocalPath, relPaths, commitMsg)
+func commitProjectForMCP(ctx context.Context, entry *config.BrainEntry, relPaths []string, commitMsg, summary string) string {
+	committed, commitErr := gitops.CommitFilesContext(ctx, entry.LocalPath, relPaths, commitMsg)
 	if commitErr != nil {
 		return fmt.Sprintf("%s (git commit warning: %v).", summary, commitErr)
 	}
@@ -588,7 +782,7 @@ func commitProjectForMCP(entry *config.BrainEntry, relPaths []string, commitMsg,
 	msg.WriteString(".")
 	if entry.IsRemote {
 		fmt.Fprintf(&msg, " Note: %q is a cached clone of %s; use a local clone via `relic use <path>` if you want to push.", entry.Name, entry.Source)
-	} else if gitops.IsGitRepo(entry.LocalPath) {
+	} else if gitops.IsGitRepoContext(ctx, entry.LocalPath) {
 		msg.WriteString(" Run `relic push` when ready to push to GitHub.")
 	}
 	return msg.String()

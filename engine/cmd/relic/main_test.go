@@ -3,14 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/NCG77/relic/engine/internal/config"
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
@@ -713,4 +721,413 @@ func TestCLI_ProjectLifecycleAndExport(t *testing.T) {
 	if strings.Contains(string(fileBytes), "Personal Coding Style") || !strings.Contains(string(fileBytes), "Build API") {
 		t.Fatalf("unexpected --project-only export:\n%s", string(fileBytes))
 	}
+}
+
+func setupLocalBareRemoteBrain(tb testing.TB) (remoteDir, cachedDir string) {
+	tb.Helper()
+	tb.Setenv("RELIC_HOME", tb.TempDir())
+
+	remoteDir = filepath.Join(tb.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		tb.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(tb.TempDir(), "seed")
+	if out, err := exec.Command("git", "clone", remoteDir, seedDir).CombinedOutput(); err != nil {
+		tb.Fatalf("git clone failed: %v\n%s", err, string(out))
+	}
+	for _, args := range [][]string{
+		{"-C", seedDir, "config", "user.email", "test@example.com"},
+		{"-C", seedDir, "config", "user.name", "Test User"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			tb.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", seedDir}, &stdout, &stderr); code != 0 {
+		tb.Fatalf("init failed: %s", stderr.String())
+	}
+	for _, args := range [][]string{
+		{"-C", seedDir, "add", "."},
+		{"-C", seedDir, "commit", "-m", "seed brain"},
+		{"-C", seedDir, "push", "-u", "origin", "HEAD"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			tb.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	cachedDir = filepath.Join(tb.TempDir(), "cached-brain")
+	if out, err := exec.Command("git", "clone", "--depth", "1", remoteDir, cachedDir).CombinedOutput(); err != nil {
+		tb.Fatalf("git clone cached failed: %v\n%s", err, string(out))
+	}
+	cfg := &config.Config{
+		ActiveBrain: "test-remote",
+		Brains: map[string]config.BrainEntry{
+			"test-remote": {
+				Name:      "test-remote",
+				Source:    "https://github.com/test/remote",
+				CloneURL:  remoteDir,
+				LocalPath: cachedDir,
+				BrainDir:  cachedDir,
+				IsRemote:  true,
+			},
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		tb.Fatalf("config.Save failed: %v", err)
+	}
+	return remoteDir, cachedDir
+}
+
+func TestMCP_ConcurrentRefreshCoalescesWithSingleflight(t *testing.T) {
+	setupLocalBareRemoteBrain(t)
+
+	origCloneOrPull := cloneOrPullFunc
+	origValidate := validateBrainDirFunc
+	t.Cleanup(func() {
+		cloneOrPullFunc = origCloneOrPull
+		validateBrainDirFunc = origValidate
+	})
+
+	var fetchCount atomic.Int32
+	var validateCount atomic.Int32
+	cloneOrPullFunc = func(ctx context.Context, repoURL, destDir, branch string, forcePull bool) (bool, bool, error) {
+		fetchCount.Add(1)
+		// Brief pause ensures all 10 concurrent requests overlap in-flight.
+		time.Sleep(50 * time.Millisecond)
+		return origCloneOrPull(ctx, repoURL, destDir, branch, forcePull)
+	}
+	validateBrainDirFunc = func(dir string) (*skill.Brain, []skill.ValidationError, error) {
+		validateCount.Add(1)
+		return origValidate(dir)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-serverErr
+	}()
+
+	const concurrency = 10
+	tools := []string{"get_style", "list_skills", "list_projects"}
+	var wg sync.WaitGroup
+	errCh := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		toolName := tools[i%len(tools)]
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      name,
+				Arguments: map[string]any{"refresh": true},
+			})
+			if callErr != nil {
+				errCh <- fmt.Errorf("%s failed: %w", name, callErr)
+				return
+			}
+			if strings.TrimSpace(firstMCPText(res)) == "" {
+				errCh <- fmt.Errorf("%s returned empty text", name)
+			}
+		}(toolName)
+	}
+	wg.Wait()
+	close(errCh)
+	for callErr := range errCh {
+		t.Fatal(callErr)
+	}
+
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced git fetch across %d concurrent reads, got %d", concurrency, got)
+	}
+	if got := validateCount.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced validation pass across %d concurrent reads, got %d", concurrency, got)
+	}
+}
+
+func TestMCP_CanceledCallerDoesNotAbortSharedRefresh(t *testing.T) {
+	setupLocalBareRemoteBrain(t)
+
+	origCloneOrPull := cloneOrPullFunc
+	t.Cleanup(func() { cloneOrPullFunc = origCloneOrPull })
+
+	var fetchCount atomic.Int32
+	started := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	cloneOrPullFunc = func(ctx context.Context, repoURL, destDir, branch string, forcePull bool) (bool, bool, error) {
+		fetchCount.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-unblock:
+		case <-ctx.Done():
+			return false, false, ctx.Err()
+		}
+		return origCloneOrPull(ctx, repoURL, destDir, branch, forcePull)
+	}
+
+	coord := newBrainCoordinator()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2 := context.Background()
+
+	_, baseSFKey, err := resolveBrainKeys("", "")
+	if err != nil {
+		t.Fatalf("resolveBrainKeys error: %v", err)
+	}
+	sfKey := baseSFKey + "\x00true"
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, _, callErr := coord.resolveRead(ctx1, sfKey, func(opCtx context.Context) (*config.BrainEntry, *skill.Brain, error) {
+			return resolveBrainContext(opCtx, "", "", true)
+		})
+		err1Ch <- callErr
+	}()
+
+	<-started
+
+	err2Ch := make(chan error, 1)
+	go func() {
+		_, brain, callErr := coord.resolveRead(ctx2, sfKey, func(opCtx context.Context) (*config.BrainEntry, *skill.Brain, error) {
+			return resolveBrainContext(opCtx, "", "", true)
+		})
+		if callErr == nil && (brain == nil || strings.TrimSpace(brain.CombinedInstructions()) == "") {
+			callErr = errors.New("expected non-empty brain instructions")
+		}
+		err2Ch <- callErr
+	}()
+
+	// Wait briefly so caller 2 joins the in-flight singleflight call.
+	time.Sleep(30 * time.Millisecond)
+
+	cancelAt := time.Now()
+	cancel1()
+
+	select {
+	case err1 := <-err1Ch:
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("expected caller 1 to receive context.Canceled, got: %v", err1)
+		}
+		if elapsed := time.Since(cancelAt); elapsed > 250*time.Millisecond {
+			t.Fatalf("canceled caller 1 took %v to return, want <= 250ms", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled caller 1 did not return promptly")
+	}
+
+	close(unblock)
+
+	select {
+	case err2 := <-err2Ch:
+		if err2 != nil {
+			t.Fatalf("expected caller 2 to succeed after caller 1 canceled, got: %v", err2)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("caller 2 did not complete")
+	}
+
+	if got := fetchCount.Load(); got != 1 {
+		t.Fatalf("expected 1 fetch for shared refresh, got %d", got)
+	}
+}
+
+func TestMCP_ConcurrentWritesSerializeCleanly(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "concurrent-rw-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projDir := t.TempDir()
+	runTestGit(t, projDir, "init")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-serverErr
+	}()
+
+	const numStyleWrites = 5
+	const numProjWrites = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, numStyleWrites+numProjWrites)
+
+	for i := 0; i < numStyleWrites; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rule := fmt.Sprintf("Concurrent style rule %d.", idx)
+			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "save_style_rule",
+				Arguments: map[string]any{"section": "General", "rule": rule},
+			})
+			if callErr != nil {
+				errCh <- fmt.Errorf("save_style_rule %d error: %w", idx, callErr)
+				return
+			}
+			text := firstMCPText(res)
+			if strings.Contains(text, "git commit warning") {
+				errCh <- fmt.Errorf("save_style_rule %d hit git commit warning: %s", idx, text)
+			}
+		}()
+	}
+
+	for i := 0; i < numProjWrites; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dec := fmt.Sprintf("Concurrent decision %d", idx)
+			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name: "save_project_context",
+				Arguments: map[string]any{
+					"project":     "concurrent-app",
+					"project_dir": projDir,
+					"decisions":   []string{dec},
+					"agent":       "test",
+				},
+			})
+			if callErr != nil {
+				errCh <- fmt.Errorf("save_project_context %d error: %w", idx, callErr)
+				return
+			}
+			text := firstMCPText(res)
+			if strings.Contains(text, "git commit warning") {
+				errCh <- fmt.Errorf("save_project_context %d hit git commit warning: %s", idx, text)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for callErr := range errCh {
+		t.Fatal(callErr)
+	}
+
+	styleBytes, err := os.ReadFile(filepath.Join(brainDir, "STYLE.md"))
+	if err != nil {
+		t.Fatalf("read STYLE.md: %v", err)
+	}
+	for i := 0; i < numStyleWrites; i++ {
+		want := fmt.Sprintf("Concurrent style rule %d.", i)
+		if !strings.Contains(string(styleBytes), want) {
+			t.Fatalf("STYLE.md missing %q:\n%s", want, string(styleBytes))
+		}
+	}
+
+	decBytes, err := os.ReadFile(filepath.Join(brainDir, "projects", "concurrent-app", "DECISIONS.md"))
+	if err != nil {
+		t.Fatalf("read DECISIONS.md: %v", err)
+	}
+	for i := 0; i < numProjWrites; i++ {
+		want := fmt.Sprintf("Concurrent decision %d", i)
+		if !strings.Contains(string(decBytes), want) {
+			t.Fatalf("DECISIONS.md missing %q:\n%s", want, string(decBytes))
+		}
+	}
+
+	statusOut, err := exec.Command("git", "-C", brainDir, "status", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status failed: %v\n%s", err, string(statusOut))
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("expected all concurrent updates to be committed, dirty status:\n%s", string(statusOut))
+	}
+}
+
+func BenchmarkMCPConcurrentRefresh(b *testing.B) {
+	setupLocalBareRemoteBrain(b)
+
+	origCloneOrPull := cloneOrPullFunc
+	b.Cleanup(func() { cloneOrPullFunc = origCloneOrPull })
+
+	var fetchCount atomic.Int64
+	cloneOrPullFunc = func(ctx context.Context, repoURL, destDir, branch string, forcePull bool) (bool, bool, error) {
+		fetchCount.Add(1)
+		return origCloneOrPull(ctx, repoURL, destDir, branch, forcePull)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "bench-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		b.Fatalf("client.Connect error: %v", err)
+	}
+	defer func() {
+		_ = session.Close()
+		cancel()
+		<-serverErr
+	}()
+
+	const concurrency = 10
+	fetchCount.Store(0)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var wg sync.WaitGroup
+		errCh := make(chan error, concurrency)
+		for g := 0; g < concurrency; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+					Name:      "get_style",
+					Arguments: map[string]any{"refresh": true},
+				})
+				if callErr != nil {
+					errCh <- callErr
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for callErr := range errCh {
+			b.Fatalf("get_style failed: %v", callErr)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(fetchCount.Load())/float64(b.N), "fetches/op")
 }

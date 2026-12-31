@@ -1,11 +1,16 @@
 package gitops
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGitOps_PinnedClonePullDiffCommitAndPush(t *testing.T) {
@@ -174,6 +179,111 @@ func TestGitOps_NonGitAndDetachedHead(t *testing.T) {
 	runTestGit(t, repo, "checkout", "--detach", "HEAD")
 	if got := CurrentBranch(repo); got != "" {
 		t.Fatalf("expected empty CurrentBranch on detached HEAD, got %q", got)
+	}
+}
+
+func TestGitOps_ContextCancelAndTimeout(t *testing.T) {
+	// Verify default network timeout is applied only when context has no deadline.
+	netCtx, netCancel := withNetworkTimeout(context.Background())
+	defer netCancel()
+	dl, ok := netCtx.Deadline()
+	if !ok {
+		t.Fatal("expected withNetworkTimeout to set a deadline")
+	}
+	if remaining := time.Until(dl); remaining <= 0 || remaining > DefaultNetworkTimeout+time.Second {
+		t.Fatalf("unexpected default network timeout remaining: %v", remaining)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shortCancel()
+	preservedCtx, preservedCancel := withNetworkTimeout(shortCtx)
+	defer preservedCancel()
+	pdl, _ := preservedCtx.Deadline()
+	sdl, _ := shortCtx.Deadline()
+	if !pdl.Equal(sdl) {
+		t.Fatalf("expected existing deadline %v to be preserved, got %v", sdl, pdl)
+	}
+
+	// Set up a stalled HTTP server simulating a hung Git remote.
+	reqArrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqArrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	// 1. Cancel a slow CloneOrPullContext call and verify prompt return with context.Canceled.
+	cloneCtx, cloneCancel := context.WithCancel(context.Background())
+	cloneDone := make(chan error, 1)
+	go func() {
+		_, _, err := CloneOrPullContext(cloneCtx, srv.URL+"/repo.git", filepath.Join(t.TempDir(), "slow-clone"), "", false)
+		cloneDone <- err
+	}()
+
+	select {
+	case <-reqArrived:
+	case <-time.After(5 * time.Second):
+		cloneCancel()
+		t.Fatal("timed out waiting for git clone request to reach stalled server")
+	}
+
+	cancelAt := time.Now()
+	cloneCancel()
+
+	select {
+	case err := <-cloneDone:
+		elapsed := time.Since(cancelAt)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from CloneOrPullContext, got: %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("CloneOrPullContext took %v to return after cancel, want <= 500ms", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloneOrPullContext hung after context cancellation")
+	}
+
+	// 2. Time out a slow PullWithSummaryContext call and verify prompt return with context.DeadlineExceeded.
+	repoDir := t.TempDir()
+	runTestGit(t, repoDir, "init")
+	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repoDir, "STYLE.md"), "# Style\n")
+	runTestGit(t, repoDir, "add", "STYLE.md")
+	runTestGit(t, repoDir, "commit", "-m", "init")
+	runTestGit(t, repoDir, "remote", "add", "origin", srv.URL+"/repo.git")
+
+	pullTimeout := 150 * time.Millisecond
+	pullCtx, pullCancel := context.WithTimeout(context.Background(), pullTimeout)
+	defer pullCancel()
+
+	start := time.Now()
+	_, err := PullWithSummaryContext(pullCtx, repoDir, false)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from PullWithSummaryContext, got: %v", err)
+	}
+	if elapsed > pullTimeout+500*time.Millisecond {
+		t.Fatalf("PullWithSummaryContext took %v (timeout %v), want within 500ms of deadline", elapsed, pullTimeout)
+	}
+
+	// 3. CommitFilesContext respects an already-canceled context.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	writeFile(t, filepath.Join(repoDir, "STYLE.md"), "# Style updated\n")
+	committed, err := CommitFilesContext(canceledCtx, repoDir, []string{"STYLE.md"}, "should not commit")
+	if !errors.Is(err, context.Canceled) || committed {
+		t.Fatalf("expected CommitFilesContext with canceled ctx to fail with context.Canceled, got committed=%v err=%v", committed, err)
 	}
 }
 
