@@ -384,7 +384,7 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 
 // AppendStatusNote appends a single-line bullet under section in STATUS.md.
 func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (string, error) {
-	cleaned, err := sanitizeBullet(text)
+	cleaned, err := memory.SanitizeLine(text)
 	if err != nil {
 		return "", err
 	}
@@ -395,7 +395,7 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	if err != nil {
 		return "", err
 	}
-	canonical := normalizeStatusSection(section)
+	canonical := memory.NormalizeSection(section)
 
 	existing, err := readOptionalFile(target)
 	if err != nil {
@@ -403,30 +403,10 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	}
 	var updated string
 	if strings.TrimSpace(existing) == "" {
-		entry := memory.Entry{
-			Agent:     sanitizeMeta(agent),
-			UpdatedAt: time.Now().UTC(),
-		}
-		if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
-			if b := gitops.CurrentBranch(projectDir); b != "" {
-				entry.Branch = b
-			}
-		}
-		switch canonical {
-		case memory.SectionGoal:
-			entry.Goal = cleaned
-		case memory.SectionDecisions:
-			entry.Decisions = []string{cleaned}
-		case memory.SectionCompleted:
-			entry.Completed = []string{cleaned}
-		case memory.SectionBlockers:
-			entry.Blockers = []string{cleaned}
-		default:
-			entry.NextSteps = []string{cleaned}
-		}
+		entry := memory.NewSingleNoteEntry(canonical, cleaned, agent, projectDir)
 		updated = strings.Replace(memory.Render(entry), "# Project Memory & Handoff", "# Project Status: "+slug, 1)
 	} else {
-		updated = insertStatusBullet(existing, canonical, cleaned, agent, projectDir)
+		updated = memory.InsertBullet(existing, canonical, cleaned, agent, projectDir)
 	}
 
 	if len(updated) > MaxBytes {
@@ -500,7 +480,7 @@ func AppendDecisions(brainDir, slug string, texts []string, agent string) (path 
 	}
 	cleaned := make([]string, len(texts))
 	for i, raw := range texts {
-		c, err := sanitizeBullet(raw)
+		c, err := memory.SanitizeLine(raw)
 		if err != nil {
 			return "", 0, err
 		}
@@ -531,7 +511,7 @@ func AppendDecisions(brainDir, slug string, texts []string, agent string) (path 
 
 	datePrefix := time.Now().UTC().Format("2006-01-02")
 	agentSuffix := ""
-	if a := sanitizeMeta(agent); a != "" {
+	if a := memory.SanitizeMeta(agent); a != "" {
 		agentSuffix = fmt.Sprintf(" (%s)", a)
 	}
 
@@ -758,101 +738,7 @@ func extractDecisionBody(line string) (string, bool) {
 	return body, body != ""
 }
 
-func sanitizeBullet(raw string) (string, error) {
-	if strings.ContainsAny(raw, "\r\n\x00") {
-		return "", errors.New("note must be a single line without NUL or newline characters")
-	}
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") {
-		s = strings.TrimSpace(s[2:])
-	}
-	if s == "" || s == "-" || s == "*" {
-		return "", errors.New("note must not be empty")
-	}
-	return s, nil
-}
-
-func sanitizeMeta(raw string) string {
-	s := strings.ReplaceAll(raw, "|", "/")
-	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, "\n", "")
-	s = strings.ReplaceAll(s, "\x00", "")
-	return strings.TrimSpace(s)
-}
-
 func normalizeLineEndings(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
-}
-
-func normalizeStatusSection(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "next", "next steps", "next_steps", "todo":
-		return memory.SectionNext
-	case "goal", "current goal", "current_goal":
-		return memory.SectionGoal
-	case "decision", "decisions", "context", "decisions & context":
-		return memory.SectionDecisions
-	case "done", "completed", "completed so far":
-		return memory.SectionCompleted
-	case "blocker", "blockers", "notes", "blockers & notes":
-		return memory.SectionBlockers
-	default:
-		return strings.TrimSpace(raw)
-	}
-}
-
-func insertStatusBullet(existing, section, bullet, agent, projectDir string) string {
-	norm := normalizeLineEndings(existing)
-	lines := strings.Split(norm, "\n")
-
-	metaParts := []string{"Updated: " + time.Now().UTC().Format(time.RFC3339)}
-	if a := sanitizeMeta(agent); a != "" {
-		metaParts = append(metaParts, "Agent: "+a)
-	}
-	if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
-		if br := sanitizeMeta(gitops.CurrentBranch(projectDir)); br != "" {
-			metaParts = append(metaParts, "Branch: "+br)
-		}
-	}
-	metaLine := "> " + strings.Join(metaParts, " | ")
-	for i, line := range lines {
-		if strings.HasPrefix(line, "> Updated:") {
-			lines[i] = metaLine
-			break
-		}
-	}
-
-	targetHeading := "## " + section
-	headingIdx := -1
-	for i, line := range lines {
-		if strings.EqualFold(strings.TrimSpace(line), targetHeading) {
-			headingIdx = i
-			break
-		}
-	}
-	if headingIdx == -1 {
-		out := strings.TrimRight(strings.Join(lines, "\n"), "\n")
-		return out + "\n\n" + targetHeading + "\n\n- " + bullet + "\n"
-	}
-
-	insertAt := len(lines)
-	for i := headingIdx + 1; i < len(lines); i++ {
-		if strings.HasPrefix(lines[i], "## ") {
-			insertAt = i
-			break
-		}
-	}
-	for insertAt > headingIdx+1 && strings.TrimSpace(lines[insertAt-1]) == "" {
-		insertAt--
-	}
-
-	var out []string
-	out = append(out, lines[:insertAt]...)
-	out = append(out, "- "+bullet)
-	if insertAt < len(lines) {
-		out = append(out, "")
-		out = append(out, lines[insertAt:]...)
-	}
-	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
 }

@@ -420,6 +420,69 @@ func BenchmarkAppendStyleRule_Sequential50(b *testing.B) {
 	}
 }
 
+func TestAppendStatusNote_BlankProjectDirAndLineEndings(t *testing.T) {
+	t.Run("creates new STATUS.md without git lookup when projectDir is blank", func(t *testing.T) {
+		brainDir := t.TempDir()
+		p, err := AppendStatusNote(brainDir, "demo-app", "goal", "- Ship v2", "claude | agent", "   ")
+		if err != nil {
+			t.Fatalf("AppendStatusNote error: %v", err)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(data)
+		for _, want := range []string{
+			"# Project Status: demo-app",
+			"Agent: claude / agent",
+			"## Current Goal",
+			"Ship v2",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("STATUS.md missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "Branch:") {
+			t.Fatalf("expected no Branch metadata when projectDir is blank, got:\n%s", got)
+		}
+	})
+
+	t.Run("normalizes CRLF and CR endings and handles section aliases", func(t *testing.T) {
+		brainDir := t.TempDir()
+		target, err := FilePath(brainDir, "demo-app", FileStatus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		initial := "# Project Status: demo-app\r\n\r\n> Updated: 2026-01-01T00:00:00Z\r\n\r\n## Next Steps\r\r- First step\r"
+		if err := os.WriteFile(target, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := AppendStatusNote(brainDir, "demo-app", "todo", "Second step", "codex", ""); err != nil {
+			t.Fatalf("AppendStatusNote error: %v", err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(data)
+		if strings.Contains(got, "\r") {
+			t.Fatalf("expected normalized LF line endings, got CR in:\n%q", got)
+		}
+		for _, want := range []string{"- First step", "- Second step", "Agent: codex"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("STATUS.md missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "Branch:") {
+			t.Fatalf("expected no Branch metadata when projectDir is empty, got:\n%s", got)
+		}
+	})
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmdArgs := append([]string{"-C", dir}, args...)

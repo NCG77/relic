@@ -111,11 +111,11 @@ func Save(projectDir string, entry Entry) (string, error) {
 // AppendNote adds a single-line bullet under section in .relic/memory.md,
 // creating the file if it does not yet exist.
 func AppendNote(projectDir, section, text, agent string) (string, error) {
-	cleaned, err := sanitizeLine(text)
+	cleaned, err := SanitizeLine(text)
 	if err != nil {
 		return "", err
 	}
-	canonicalSection := normalizeSection(section)
+	canonicalSection := NormalizeSection(section)
 
 	existing, exists, err := Read(projectDir)
 	if err != nil {
@@ -124,36 +124,44 @@ func AppendNote(projectDir, section, text, agent string) (string, error) {
 
 	var updated string
 	if !exists || strings.TrimSpace(existing) == "" {
-		entry := Entry{
-			Agent:     sanitizeMeta(agent),
-			UpdatedAt: time.Now().UTC(),
-		}
-		if gitops.IsGitRepo(projectDir) {
-			if b := gitops.CurrentBranch(projectDir); b != "" {
-				entry.Branch = b
-			}
-		}
-		switch canonicalSection {
-		case SectionGoal:
-			entry.Goal = cleaned
-		case SectionDecisions:
-			entry.Decisions = []string{cleaned}
-		case SectionCompleted:
-			entry.Completed = []string{cleaned}
-		case SectionBlockers:
-			entry.Blockers = []string{cleaned}
-		default:
-			entry.NextSteps = []string{cleaned}
-		}
+		entry := NewSingleNoteEntry(canonicalSection, cleaned, agent, projectDir)
 		updated = Render(entry)
 	} else {
-		updated = insertBullet(existing, canonicalSection, cleaned, agent, projectDir)
+		updated = InsertBullet(existing, canonicalSection, cleaned, agent, projectDir)
 	}
 
 	if len(updated) > MaxBytes {
 		return "", fmt.Errorf("project memory exceeds maximum size of %d bytes", MaxBytes)
 	}
 	return writeAtomic(projectDir, updated)
+}
+
+// NewSingleNoteEntry constructs an initial handoff Entry with a single note in
+// the normalized target section, sanitized agent metadata, UTC timestamp, and
+// the current Git branch when projectDir is a non-empty Git repository path.
+func NewSingleNoteEntry(section, text, agent, projectDir string) Entry {
+	entry := Entry{
+		Agent:     SanitizeMeta(agent),
+		UpdatedAt: time.Now().UTC(),
+	}
+	if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
+		if b := gitops.CurrentBranch(projectDir); b != "" {
+			entry.Branch = b
+		}
+	}
+	switch NormalizeSection(section) {
+	case SectionGoal:
+		entry.Goal = text
+	case SectionDecisions:
+		entry.Decisions = []string{text}
+	case SectionCompleted:
+		entry.Completed = []string{text}
+	case SectionBlockers:
+		entry.Blockers = []string{text}
+	default:
+		entry.NextSteps = []string{text}
+	}
+	return entry
 }
 
 // Clear removes .relic/memory.md (and .relic/ only if empty) and cleans its git exclude block.
@@ -191,10 +199,10 @@ func Render(entry Entry) string {
 		ts = time.Now().UTC()
 	}
 	meta := []string{"Updated: " + ts.UTC().Format(time.RFC3339)}
-	if a := sanitizeMeta(entry.Agent); a != "" {
+	if a := SanitizeMeta(entry.Agent); a != "" {
 		meta = append(meta, "Agent: "+a)
 	}
-	if br := sanitizeMeta(entry.Branch); br != "" {
+	if br := SanitizeMeta(entry.Branch); br != "" {
 		meta = append(meta, "Branch: "+br)
 	}
 	fmt.Fprintf(&b, "> %s\n", strings.Join(meta, " | "))
@@ -345,7 +353,7 @@ func validateEntry(e Entry) error {
 	}
 	for _, list := range [][]string{e.Decisions, e.Completed, e.NextSteps, e.Blockers} {
 		for _, item := range list {
-			if _, err := sanitizeLine(item); err != nil {
+			if _, err := SanitizeLine(item); err != nil {
 				return err
 			}
 		}
@@ -360,7 +368,8 @@ func validateEntry(e Entry) error {
 	return nil
 }
 
-func sanitizeLine(raw string) (string, error) {
+// SanitizeLine trims a single-line handoff bullet and strips an optional leading "- " or "* ".
+func SanitizeLine(raw string) (string, error) {
 	if strings.ContainsAny(raw, "\r\n\x00") {
 		return "", errors.New("memory note must be a single line without NUL or newline characters")
 	}
@@ -374,7 +383,9 @@ func sanitizeLine(raw string) (string, error) {
 	return s, nil
 }
 
-func sanitizeMeta(raw string) string {
+// SanitizeMeta normalizes metadata values for handoff headers by replacing pipes
+// and stripping NUL and newline characters.
+func SanitizeMeta(raw string) string {
 	s := strings.ReplaceAll(raw, "|", "/")
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", "")
@@ -382,7 +393,8 @@ func sanitizeMeta(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func normalizeSection(raw string) string {
+// NormalizeSection maps common section aliases to canonical handoff Markdown headings.
+func NormalizeSection(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "next", "next steps", "next_steps", "todo":
 		return SectionNext
@@ -407,7 +419,7 @@ func normalizeSection(raw string) string {
 func writeListSection(b *strings.Builder, heading string, items []string) {
 	var clean []string
 	for _, item := range items {
-		if trimmed, err := sanitizeLine(item); err == nil {
+		if trimmed, err := SanitizeLine(item); err == nil {
 			clean = append(clean, trimmed)
 		}
 	}
@@ -420,16 +432,19 @@ func writeListSection(b *strings.Builder, heading string, items []string) {
 	}
 }
 
-func insertBullet(existing, section, bullet, agent, projectDir string) string {
+// InsertBullet appends a single-line bullet under section in an existing handoff Markdown
+// document, refreshing the "> Updated:" metadata line and normalizing CRLF/CR line endings.
+func InsertBullet(existing, section, bullet, agent, projectDir string) string {
 	norm := strings.ReplaceAll(existing, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
 	lines := strings.Split(norm, "\n")
 
 	metaParts := []string{"Updated: " + time.Now().UTC().Format(time.RFC3339)}
-	if a := sanitizeMeta(agent); a != "" {
+	if a := SanitizeMeta(agent); a != "" {
 		metaParts = append(metaParts, "Agent: "+a)
 	}
-	if gitops.IsGitRepo(projectDir) {
-		if br := sanitizeMeta(gitops.CurrentBranch(projectDir)); br != "" {
+	if strings.TrimSpace(projectDir) != "" && gitops.IsGitRepo(projectDir) {
+		if br := SanitizeMeta(gitops.CurrentBranch(projectDir)); br != "" {
 			metaParts = append(metaParts, "Branch: "+br)
 		}
 	}
