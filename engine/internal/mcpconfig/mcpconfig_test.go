@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -495,7 +496,7 @@ func TestMalformedConfigSafety(t *testing.T) {
 		Agents:    []syncer.Agent{syncer.AgentClaude},
 		Command:   "relic",
 	})
-	if err == nil || !strings.Contains(err.Error(), badJSONPath) {
+	if err == nil || !errorMentionsPath(err, badJSONPath) {
 		t.Fatalf("expected error mentioning %q, got: %v", badJSONPath, err)
 	}
 	afterJSON, _ := os.ReadFile(badJSONPath)
@@ -514,13 +515,31 @@ func TestMalformedConfigSafety(t *testing.T) {
 		Agents:    []syncer.Agent{syncer.AgentCodex},
 		Command:   "relic",
 	})
-	if err == nil || !strings.Contains(err.Error(), badTOMLPath) {
+	if err == nil || !errorMentionsPath(err, badTOMLPath) {
 		t.Fatalf("expected error mentioning %q, got: %v", badTOMLPath, err)
 	}
 	afterTOML, _ := os.ReadFile(badTOMLPath)
 	if string(afterTOML) != badTOML {
 		t.Fatalf("malformed TOML file was overwritten: %q", string(afterTOML))
 	}
+
+	// 3. Windows-style backslash paths in malformed config errors.
+	winJSONPath := `C:\Users\dev\.mcp.json`
+	if _, _, err := mergeJSONConfig(winJSONPath, []byte(badJSON), true, "relic", []string{"mcp"}); err == nil || !errorMentionsPath(err, winJSONPath) {
+		t.Fatalf("expected JSON error mentioning %q, got: %v", winJSONPath, err)
+	}
+	winTOMLPath := `C:\Users\dev\.codex\config.toml`
+	if _, _, err := mergeCodexTOML(winTOMLPath, badTOML, "relic", []string{"mcp"}); err == nil || !errorMentionsPath(err, winTOMLPath) {
+		t.Fatalf("expected TOML error mentioning %q, got: %v", winTOMLPath, err)
+	}
+}
+
+func errorMentionsPath(err error, path string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, path) || strings.Contains(msg, strconv.Quote(path))
 }
 
 func writeFile(t *testing.T, path, content string) {
