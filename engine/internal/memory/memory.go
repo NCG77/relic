@@ -33,14 +33,6 @@ const (
 	SectionBlockers  = "Blockers & Notes"
 )
 
-var orderedSections = []string{
-	SectionGoal,
-	SectionDecisions,
-	SectionCompleted,
-	SectionNext,
-	SectionBlockers,
-}
-
 // Entry represents a structured cross-agent handoff snapshot for a project repository.
 type Entry struct {
 	Goal      string
@@ -395,11 +387,6 @@ func normalizeSection(raw string) string {
 	case "blocker", "blockers", "notes", "blockers & notes":
 		return SectionBlockers
 	default:
-		for _, s := range orderedSections {
-			if strings.EqualFold(s, strings.TrimSpace(raw)) {
-				return s
-			}
-		}
 		return strings.TrimSpace(raw)
 	}
 }

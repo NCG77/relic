@@ -79,7 +79,6 @@ var allowedSkillFileNames = map[string]bool{
 }
 
 var executableMagicHeaders = [][]byte{
-	[]byte("#!"),
 	{0x7f, 'E', 'L', 'F'},    // ELF
 	{'M', 'Z'},               // PE / DOS executable
 	{0xfe, 0xed, 0xfa, 0xce}, // Mach-O 32-bit big-endian

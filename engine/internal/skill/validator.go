@@ -66,7 +66,6 @@ type Brain struct {
 	AgentsMD     string
 	StylePath    string
 	StyleMD      string
-	ProjectsDir  string
 	ProjectNames []string
 	Skills       []*Skill
 }
@@ -426,8 +425,8 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		return brain.Skills[i].Name < brain.Skills[j].Name
 	})
 
-	brain.ProjectsDir = filepath.Join(dir, "projects")
-	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
+	projectsDir := filepath.Join(dir, "projects")
+	projNames, projErrs := validateProjectsDir(projectsDir)
 	brain.ProjectNames = projNames
 	errs = append(errs, projErrs...)
 

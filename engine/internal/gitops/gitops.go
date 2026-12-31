@@ -121,7 +121,6 @@ type PullResult struct {
 	BeforeSHA string
 	AfterSHA  string
 	Updated   bool
-	DryRun    bool
 	Commits   string
 	DiffStat  string
 }
@@ -233,7 +232,6 @@ func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
 	res := &PullResult{
 		BeforeSHA: shortSHA(before),
 		AfterSHA:  shortSHA(after),
-		DryRun:    dryRun,
 	}
 	if before == after {
 		return res, nil

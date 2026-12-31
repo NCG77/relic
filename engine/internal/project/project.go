@@ -601,16 +601,13 @@ func RenderProject(ctx *Context) string {
 		return ""
 	}
 	var sections []string
-	for _, pair := range []struct {
-		name string
-		body string
-	}{
-		{FileStatus, ctx.Status},
-		{FilePlan, ctx.Plan},
-		{FileDecisions, ctx.Decisions},
-		{FileStyle, ctx.Style},
+	for _, body := range []string{
+		ctx.Status,
+		ctx.Plan,
+		ctx.Decisions,
+		ctx.Style,
 	} {
-		trimmed := strings.TrimSpace(pair.body)
+		trimmed := strings.TrimSpace(body)
 		if trimmed == "" {
 			continue
 		}
