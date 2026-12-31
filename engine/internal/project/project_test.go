@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/NCG77/relic/engine/internal/memory"
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestValidateAndSanitizeSlug(t *testing.T) {
@@ -171,9 +172,7 @@ func TestProject_RejectsSymlinks(t *testing.T) {
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(projDir, FileStatus)); err != nil {
-		t.Skipf("symlink creation unavailable: %v", err)
-	}
+	testutil.RequireSymlink(t, outside, filepath.Join(projDir, FileStatus))
 	if _, _, err := Read(brainDir, "demo"); err == nil {
 		t.Fatal("expected Read to reject symlinked STATUS.md")
 	}
@@ -186,6 +185,121 @@ func TestProject_RejectsSymlinks(t *testing.T) {
 	if _, _, _, err := AppendStyleRules(brainDir, "demo", "General", []string{"Keep diffs small."}); err == nil {
 		t.Fatal("expected AppendStyleRules to reject symlinked project file")
 	}
+
+	t.Run("symlinked projects root rejected", func(t *testing.T) {
+		bDir := t.TempDir()
+		outsideRoot := t.TempDir()
+		testutil.RequireSymlink(t, outsideRoot, Root(bDir))
+
+		if _, err := List(bDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("List on symlinked projects/ err = %v, want symlink error", err)
+		}
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Read on symlinked projects/ err = %v, want symlink error", err)
+		}
+		if _, err := Init(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Init on symlinked projects/ err = %v, want symlink error", err)
+		}
+		if _, err := SaveStatus(bDir, "demo", memory.Entry{Goal: "x"}, ""); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("SaveStatus on symlinked projects/ err = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("blocking file at projects root rejected", func(t *testing.T) {
+		bDir := t.TempDir()
+		if err := os.WriteFile(Root(bDir), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := List(bDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("List on file at projects/ err = %v, want not a directory error", err)
+		}
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Read on file at projects/ err = %v, want not a directory error", err)
+		}
+		if _, err := Init(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Init on file at projects/ err = %v, want not a directory error", err)
+		}
+	})
+
+	t.Run("symlinked project directory skipped by List and rejected by Read and Init", func(t *testing.T) {
+		bDir := t.TempDir()
+		if err := os.MkdirAll(Root(bDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideProj := t.TempDir()
+		testutil.RequireSymlink(t, outsideProj, filepath.Join(Root(bDir), "demo"))
+
+		slugs, err := List(bDir)
+		if err != nil {
+			t.Fatalf("List unexpected error: %v", err)
+		}
+		if len(slugs) != 0 {
+			t.Fatalf("List returned symlinked project dir: %v", slugs)
+		}
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Read on symlinked project dir err = %v, want symlink error", err)
+		}
+		if _, err := Init(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Init on symlinked project dir err = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("blocking file at project directory skipped by List and rejected by Read and Init", func(t *testing.T) {
+		bDir := t.TempDir()
+		if err := os.MkdirAll(Root(bDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(Root(bDir), "demo"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		slugs, err := List(bDir)
+		if err != nil {
+			t.Fatalf("List unexpected error: %v", err)
+		}
+		if len(slugs) != 0 {
+			t.Fatalf("List returned blocking file as project: %v", slugs)
+		}
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Read on file at project dir err = %v, want not a directory error", err)
+		}
+		if _, err := Init(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Init on file at project dir err = %v, want not a directory error", err)
+		}
+	})
+
+	t.Run("broken symlink at STATUS.md rejected", func(t *testing.T) {
+		bDir := t.TempDir()
+		pDir := filepath.Join(Root(bDir), "demo")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		missingTarget := filepath.Join(t.TempDir(), "missing.md")
+		testutil.RequireSymlink(t, missingTarget, filepath.Join(pDir, FileStatus))
+
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Read on broken symlink STATUS.md err = %v, want symlink error", err)
+		}
+		if _, err := SaveStatus(bDir, "demo", memory.Entry{Goal: "x"}, ""); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("SaveStatus on broken symlink STATUS.md err = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("directory blocking STATUS.md rejected", func(t *testing.T) {
+		bDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(Root(bDir), "demo", FileStatus), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Read(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("Read on directory blocking STATUS.md err = %v, want non-regular error", err)
+		}
+		if _, err := Init(bDir, "demo"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("Init on directory blocking STATUS.md err = %v, want is a directory error", err)
+		}
+		if _, err := SaveStatus(bDir, "demo", memory.Entry{Goal: "x"}, ""); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("SaveStatus on directory blocking STATUS.md err = %v, want is a directory error", err)
+		}
+	})
 }
 
 func TestAppendDecisions_BatchBehaviorAndParity(t *testing.T) {

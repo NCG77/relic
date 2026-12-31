@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestStyle_FullLifecycleAndSecurity(t *testing.T) {
@@ -117,18 +119,63 @@ func TestStyle_RejectsSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "real.md")
 	link := filepath.Join(dir, "STYLE.md")
-	if err := os.WriteFile(target, []byte("# Real\n"), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte("# Real\n\n## General\n\n- Keep functions small.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlink creation unavailable: %v", err)
+	testutil.RequireSymlink(t, target, link)
+	if _, err := AppendRule(link, "General", "Should refuse symlink."); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("AppendRule on symlink err = %v, want symlink error", err)
 	}
-	if _, err := AppendRule(link, "General", "Should refuse symlink."); err == nil {
-		t.Fatal("expected AppendRule to refuse symlinked STYLE.md")
+	if _, _, err := AppendRules(link, "General", []string{"Should refuse symlink."}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("AppendRules on symlink err = %v, want symlink error", err)
 	}
-	if _, _, err := AppendRules(link, "General", []string{"Should refuse symlink."}); err == nil {
-		t.Fatal("expected AppendRules to refuse symlinked STYLE.md")
+	if _, err := ForgetRule(link, "Keep functions small"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ForgetRule on symlink err = %v, want symlink error", err)
 	}
+	if _, err := ReplaceRule(link, "Keep functions small", "Keep helpers focused.", ""); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("ReplaceRule on symlink err = %v, want symlink error", err)
+	}
+
+	t.Run("broken symlink at STYLE.md rejected", func(t *testing.T) {
+		brokenDir := t.TempDir()
+		brokenLink := filepath.Join(brokenDir, "STYLE.md")
+		missingTarget := filepath.Join(t.TempDir(), "missing.md")
+		testutil.RequireSymlink(t, missingTarget, brokenLink)
+
+		if _, err := AppendRule(brokenLink, "General", "Rule."); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("AppendRule on broken symlink err = %v, want symlink error", err)
+		}
+		if _, _, err := AppendRules(brokenLink, "General", []string{"Rule."}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("AppendRules on broken symlink err = %v, want symlink error", err)
+		}
+		if _, err := ForgetRule(brokenLink, "Rule"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("ForgetRule on broken symlink err = %v, want symlink error", err)
+		}
+		if _, err := ReplaceRule(brokenLink, "Rule", "New rule.", ""); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("ReplaceRule on broken symlink err = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("directory blocking STYLE.md rejected", func(t *testing.T) {
+		blockDir := t.TempDir()
+		styleAsDir := filepath.Join(blockDir, "STYLE.md")
+		if err := os.MkdirAll(styleAsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := AppendRule(styleAsDir, "General", "Rule."); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("AppendRule on directory err = %v, want is a directory error", err)
+		}
+		if _, _, err := AppendRules(styleAsDir, "General", []string{"Rule."}); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("AppendRules on directory err = %v, want is a directory error", err)
+		}
+		if _, err := ForgetRule(styleAsDir, "Rule"); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("ForgetRule on directory err = %v, want is a directory error", err)
+		}
+		if _, err := ReplaceRule(styleAsDir, "Rule", "New rule.", ""); err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("ReplaceRule on directory err = %v, want is a directory error", err)
+		}
+	})
 }
 
 func TestAppendRules_BatchBehaviorAndParity(t *testing.T) {

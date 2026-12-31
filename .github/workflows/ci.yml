@@ -38,8 +38,23 @@ jobs:
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+      - name: Verify symlink privilege (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $probeDir = Join-Path $env:RUNNER_TEMP "relic-symlink-probe"
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          $target = Join-Path $probeDir "target.txt"
+          $link = Join-Path $probeDir "link.txt"
+          Set-Content -Path $target -Value "ok"
+          Remove-Item -Path $link -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
+          Remove-Item -Path $probeDir -Recurse -Force
+
       - name: Test (Windows)
         if: runner.os == 'Windows'
+        env:
+          RELIC_REQUIRE_SYMLINKS: "1"
         run: go test -v -count=1 ./...
 
       - name: Build & validate starter-brain (Unix)

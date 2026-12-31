@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/NCG77/relic/engine/internal/skill"
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestParseAgents(t *testing.T) {
@@ -268,9 +269,7 @@ func TestSync_AtomicStagePreservesExistingOnSourceSymlinkFailure(t *testing.T) {
 	srcSkillDir := filepath.Dir(brain.Skills[0].FilePath)
 	secret := filepath.Join(t.TempDir(), "secret.txt")
 	writeTestFile(t, secret, "SECRET")
-	if err := os.Symlink(secret, filepath.Join(srcSkillDir, "leak.txt")); err != nil {
-		t.Skipf("symlink creation unavailable: %v", err)
-	}
+	testutil.RequireSymlink(t, secret, filepath.Join(srcSkillDir, "leak.txt"))
 
 	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err == nil {
 		t.Fatal("expected Sync() to reject symlink inside source skill")
@@ -387,9 +386,7 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 			t.Fatalf("git init failed: %v\n%s", err, string(out))
 		}
 		linkRepo := filepath.Join(t.TempDir(), "repo-link")
-		if err := os.Symlink(realRepo, linkRepo); err != nil {
-			t.Skipf("symlink creation unavailable: %v", err)
-		}
+		testutil.RequireSymlink(t, realRepo, linkRepo)
 		res, err := Sync(brain, Options{
 			Scope:     ScopeProject,
 			TargetDir: linkRepo,
@@ -693,6 +690,189 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
 	}
+}
+
+func TestSyncAndUnsync_SymlinkAndFileTypeGuards(t *testing.T) {
+	t.Run("dry-run and write reject symlinked and broken-symlink instruction files", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+
+		// Valid symlink target.
+		projectDir := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside-claude.md")
+		writeTestFile(t, outside, "CANARY")
+		testutil.RequireSymlink(t, outside, filepath.Join(projectDir, "CLAUDE.md"))
+
+		for _, dryRun := range []bool{true, false} {
+			_, err := Sync(brain, Options{
+				Scope:     ScopeProject,
+				TargetDir: projectDir,
+				Agents:    []Agent{AgentClaude},
+				DryRun:    dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("Sync(DryRun=%v) on symlinked CLAUDE.md err = %v, want symlink error", dryRun, err)
+			}
+		}
+		gotOutside, err := os.ReadFile(outside)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotOutside) != "CANARY" {
+			t.Fatalf("outside symlink target was modified: got %q, want %q", string(gotOutside), "CANARY")
+		}
+
+		// Broken/dangling symlink target.
+		brokenProjectDir := t.TempDir()
+		missingTarget := filepath.Join(t.TempDir(), "does-not-exist.md")
+		testutil.RequireSymlink(t, missingTarget, filepath.Join(brokenProjectDir, "CLAUDE.md"))
+
+		for _, dryRun := range []bool{true, false} {
+			_, err := Sync(brain, Options{
+				Scope:     ScopeProject,
+				TargetDir: brokenProjectDir,
+				Agents:    []Agent{AgentClaude},
+				DryRun:    dryRun,
+			})
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("Sync(DryRun=%v) on broken symlink CLAUDE.md err = %v, want symlink error", dryRun, err)
+			}
+		}
+	})
+
+	t.Run("checkDestinationOwnership rejects symlink and non-directory skill targets", func(t *testing.T) {
+		dir := t.TempDir()
+
+		outsideDir := t.TempDir()
+		linkTarget := filepath.Join(dir, "link-skill")
+		testutil.RequireSymlink(t, outsideDir, linkTarget)
+
+		danglingTarget := filepath.Join(dir, "dangling-skill")
+		testutil.RequireSymlink(t, filepath.Join(t.TempDir(), "missing-dir"), danglingTarget)
+
+		fileTarget := filepath.Join(dir, "file-skill")
+		writeTestFile(t, fileTarget, "not a dir")
+
+		for _, force := range []bool{false, true} {
+			canReplace, reason, err := checkDestinationOwnership(linkTarget, force)
+			if err != nil || canReplace || reason != "destination is a symlink" {
+				t.Fatalf("checkDestinationOwnership(symlink, force=%v) = (%v, %q, %v), want (false, %q, nil)",
+					force, canReplace, reason, err, "destination is a symlink")
+			}
+
+			canReplace, reason, err = checkDestinationOwnership(danglingTarget, force)
+			if err != nil || canReplace || reason != "destination is a symlink" {
+				t.Fatalf("checkDestinationOwnership(dangling, force=%v) = (%v, %q, %v), want (false, %q, nil)",
+					force, canReplace, reason, err, "destination is a symlink")
+			}
+
+			canReplace, reason, err = checkDestinationOwnership(fileTarget, force)
+			if err != nil || canReplace || reason != "destination exists and is not a directory" {
+				t.Fatalf("checkDestinationOwnership(file, force=%v) = (%v, %q, %v), want (false, %q, nil)",
+					force, canReplace, reason, err, "destination exists and is not a directory")
+			}
+		}
+
+		// Verify Sync skips symlinked and file-blocked skill destinations even with Force=true.
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+			"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+		})
+		projectDir := t.TempDir()
+		skillRoot := filepath.Join(projectDir, ".claude", "skills")
+		if err := os.MkdirAll(skillRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RequireSymlink(t, outsideDir, filepath.Join(skillRoot, "alpha"))
+		writeTestFile(t, filepath.Join(skillRoot, "beta"), "blocking file")
+
+		res, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+			Force:     true,
+		})
+		if err != nil {
+			t.Fatalf("Sync() unexpected error: %v", err)
+		}
+		if res.SkillsSynced != 0 || len(res.SkippedSkills) != 2 {
+			t.Fatalf("SkillsSynced=%d SkippedSkills=%v, want 0 synced and 2 skipped", res.SkillsSynced, res.SkippedSkills)
+		}
+	})
+
+	t.Run("Unsync skips symlinked instruction files and skill directories", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+		projectDir := t.TempDir()
+		if _, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+		}); err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+
+		// Replace synced CLAUDE.md with a symlink to an outside canary file containing Relic markers.
+		claudePath := filepath.Join(projectDir, "CLAUDE.md")
+		if err := os.Remove(claudePath); err != nil {
+			t.Fatal(err)
+		}
+		outsideFile := filepath.Join(t.TempDir(), "canary-claude.md")
+		canaryFileContent := relicStartMarker + "\nCANARY\n" + relicEndMarker + "\n"
+		writeTestFile(t, outsideFile, canaryFileContent)
+		testutil.RequireSymlink(t, outsideFile, claudePath)
+
+		// Replace synced skill directory with a symlink to an outside managed-looking directory.
+		skillDst := filepath.Join(projectDir, ".claude", "skills", "alpha")
+		if err := os.RemoveAll(skillDst); err != nil {
+			t.Fatal(err)
+		}
+		outsideSkillDir := t.TempDir()
+		writeTestFile(t, filepath.Join(outsideSkillDir, ManagedMarkerFile), "managed-by: relic\n")
+		writeTestFile(t, filepath.Join(outsideSkillDir, "canary.txt"), "KEEP")
+		testutil.RequireSymlink(t, outsideSkillDir, skillDst)
+
+		unsyncRes, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: projectDir,
+			Agents:    []Agent{AgentClaude},
+		})
+		if err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		if len(unsyncRes.RemovedFiles) != 0 || len(unsyncRes.CleanedFiles) != 0 {
+			t.Fatalf("expected symlinked CLAUDE.md to be skipped, removed=%v cleaned=%v",
+				unsyncRes.RemovedFiles, unsyncRes.CleanedFiles)
+		}
+		if info, err := os.Lstat(claudePath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlinked CLAUDE.md to remain untouched, err=%v", err)
+		}
+		gotCanaryFile, err := os.ReadFile(outsideFile)
+		if err != nil || string(gotCanaryFile) != canaryFileContent {
+			t.Fatalf("outside instruction file modified: data=%q err=%v", string(gotCanaryFile), err)
+		}
+
+		if len(unsyncRes.RemovedDirs) != 0 {
+			t.Fatalf("expected symlinked skill dir not to be removed, removed=%v", unsyncRes.RemovedDirs)
+		}
+		if len(unsyncRes.SkippedDirs) != 1 || filepath.Clean(unsyncRes.SkippedDirs[0]) != filepath.Clean(skillDst) {
+			t.Fatalf("SkippedDirs = %v, want [%q]", unsyncRes.SkippedDirs, skillDst)
+		}
+		if info, err := os.Lstat(skillDst); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected symlinked skill dir to remain untouched, err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outsideSkillDir, "canary.txt")); err != nil {
+			t.Fatalf("outside skill directory canary deleted: %v", err)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

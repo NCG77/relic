@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestValidateSkill_Names(t *testing.T) {
@@ -240,9 +242,7 @@ func TestValidateBrainDir(t *testing.T) {
 		dir := t.TempDir()
 		secret := filepath.Join(t.TempDir(), "secret.md")
 		writeTestFile(t, secret, "# Secret\n")
-		if err := os.Symlink(secret, filepath.Join(dir, "AGENTS.md")); err != nil {
-			t.Skipf("symlink creation unavailable: %v", err)
-		}
+		testutil.RequireSymlink(t, secret, filepath.Join(dir, "AGENTS.md"))
 		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Ok.\n---\n\n# Ok\n")
 
 		_, errs, err := ValidateBrainDir(dir)

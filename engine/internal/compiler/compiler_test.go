@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestCompile_GeneratesOutputsAndProfiles(t *testing.T) {
@@ -208,9 +210,7 @@ func TestCompile_RejectsSymlinkedOutputs(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(target, link); err != nil {
-			t.Skipf("symlink creation unavailable: %v", err)
-		}
+		testutil.RequireSymlink(t, target, link)
 	}
 
 	t.Run("symlinked dist directory", func(t *testing.T) {

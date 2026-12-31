@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestSaveReadAppendClearAndGitExclude(t *testing.T) {
@@ -91,12 +93,96 @@ func TestValidationAndSymlinkRejection(t *testing.T) {
 
 	outside := t.TempDir()
 	linkDir := filepath.Join(dir, DirName)
-	if err := os.Symlink(outside, linkDir); err != nil {
-		t.Skipf("symlink creation unavailable: %v", err)
+	testutil.RequireSymlink(t, outside, linkDir)
+	if _, _, err := Read(dir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Read on symlinked .relic err = %v, want symlink error", err)
 	}
-	if _, err := Save(dir, Entry{Goal: "blocked"}); err == nil {
-		t.Fatal("expected symlinked .relic directory to be rejected")
+	if _, err := Save(dir, Entry{Goal: "blocked"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Save on symlinked .relic err = %v, want symlink error", err)
 	}
+
+	t.Run("rejects symlinked memory.md", func(t *testing.T) {
+		proj := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proj, DirName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outsideFile := filepath.Join(t.TempDir(), "secret.md")
+		if err := os.WriteFile(outsideFile, []byte("SECRET"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RequireSymlink(t, outsideFile, Path(proj))
+
+		if _, _, err := Read(proj); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Read on symlinked memory.md err = %v, want symlink error", err)
+		}
+		if _, err := Save(proj, Entry{Goal: "blocked"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Save on symlinked memory.md err = %v, want symlink error", err)
+		}
+		got, err := os.ReadFile(outsideFile)
+		if err != nil || string(got) != "SECRET" {
+			t.Fatalf("outside file modified: data=%q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("rejects dangling symlink at memory.md", func(t *testing.T) {
+		proj := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proj, DirName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		missingTarget := filepath.Join(t.TempDir(), "missing.md")
+		testutil.RequireSymlink(t, missingTarget, Path(proj))
+
+		if _, _, err := Read(proj); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Read on dangling memory.md err = %v, want symlink error", err)
+		}
+		if _, err := Save(proj, Entry{Goal: "blocked"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("Save on dangling memory.md err = %v, want symlink error", err)
+		}
+	})
+
+	t.Run("rejects directory at .relic/memory.md", func(t *testing.T) {
+		proj := t.TempDir()
+		if err := os.MkdirAll(Path(proj), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Read(proj); err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("Read on directory at memory.md err = %v, want non-regular error", err)
+		}
+	})
+
+	t.Run("rejects regular file at .relic", func(t *testing.T) {
+		proj := t.TempDir()
+		if err := os.WriteFile(filepath.Join(proj, DirName), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Read(proj); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Read on file at .relic err = %v, want not a directory error", err)
+		}
+		if _, err := Save(proj, Entry{Goal: "blocked"}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("Save on file at .relic err = %v, want not a directory error", err)
+		}
+	})
+
+	t.Run("rejects oversized memory.md above MaxBytes", func(t *testing.T) {
+		proj := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proj, DirName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		memPath := Path(proj)
+		f, err := os.Create(memPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(memPath, MaxBytes+1); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Read(proj); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("Read on oversized memory.md err = %v, want exceeds maximum size error", err)
+		}
+	})
 }
 
 func initGit(t *testing.T, dir string) {

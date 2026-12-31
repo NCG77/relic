@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestParseSource_BranchesSubpathsAndSecurity(t *testing.T) {
@@ -206,6 +208,69 @@ func TestResolveBrainSubdir_AutoDetectAndEscapeGuard(t *testing.T) {
 	if resolvedRoot != realRoot {
 		t.Fatalf("expected root AGENTS.md precedence, got %q want %q", resolvedRoot, realRoot)
 	}
+
+	t.Run("rejects escaping explicit subpath symlink", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		outside := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outside, "AGENTS.md"), []byte("# Outside\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RequireSymlink(t, outside, filepath.Join(repoRoot, "linked-brain"))
+
+		_, err := ResolveBrainSubdir(repoRoot, "linked-brain")
+		if err == nil || !strings.Contains(err.Error(), "escapes repository root") {
+			t.Fatalf("ResolveBrainSubdir escaping symlink err = %v, want escape error", err)
+		}
+	})
+
+	t.Run("ignores escaping starter-brain symlink", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		outsideStarter := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outsideStarter, "AGENTS.md"), []byte("# Outside Starter\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RequireSymlink(t, outsideStarter, filepath.Join(repoRoot, "starter-brain"))
+
+		got, err := ResolveBrainSubdir(repoRoot, "")
+		if err != nil {
+			t.Fatalf("ResolveBrainSubdir unexpected error: %v", err)
+		}
+		wantRoot, err := filepath.EvalSymlinks(repoRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != wantRoot {
+			t.Fatalf("ResolveBrainSubdir followed escaping starter-brain symlink: got %q, want %q", got, wantRoot)
+		}
+	})
+
+	t.Run("ignores symlinked root AGENTS.md and falls through to starter-brain", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		starter := filepath.Join(repoRoot, "starter-brain")
+		if err := os.MkdirAll(starter, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(starter, "AGENTS.md"), []byte("# Starter\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outsideAgents := filepath.Join(t.TempDir(), "AGENTS.md")
+		if err := os.WriteFile(outsideAgents, []byte("# Outside\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RequireSymlink(t, outsideAgents, filepath.Join(repoRoot, "AGENTS.md"))
+
+		got, err := ResolveBrainSubdir(repoRoot, "")
+		if err != nil {
+			t.Fatalf("ResolveBrainSubdir unexpected error: %v", err)
+		}
+		wantStarter, err := filepath.EvalSymlinks(starter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != wantStarter {
+			t.Fatalf("ResolveBrainSubdir treated symlinked root AGENTS.md as regular file: got %q, want %q", got, wantStarter)
+		}
+	})
 }
 
 func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {

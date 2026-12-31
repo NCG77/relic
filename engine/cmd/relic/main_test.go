@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NCG77/relic/engine/internal/config"
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
@@ -825,9 +826,7 @@ func TestRelativeStylePath_SymlinkedRepo(t *testing.T) {
 	writeCLIFile(t, styleFile, "# Style\n")
 
 	linkRoot := filepath.Join(t.TempDir(), "brain-link")
-	if err := os.Symlink(realRoot, linkRoot); err != nil {
-		t.Skipf("symlink creation unavailable: %v", err)
-	}
+	testutil.RequireSymlink(t, realRoot, linkRoot)
 
 	realStyle, err := filepath.EvalSymlinks(styleFile)
 	if err != nil {
