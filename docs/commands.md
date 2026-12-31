@@ -11,8 +11,9 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--diff] [--backup] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--diff` previews unified diffs without writing; `--backup` saves pre-sync snapshot |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
+| `backup` | `relic backup [list \| restore <id\|latest> [--dry-run]]` | Alias: `backups`; default subcommand: `list`; manages `$RELIC_HOME/backups/` snapshots |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
@@ -134,6 +135,12 @@ relic sync --project --exclude --profile review
 # Preview exact sync writes, skips, and exclude entries without modifying disk
 relic sync --project --exclude --dry-run
 
+# Preview unified diffs of instruction files and skill dir additions/updates without modifying disk
+relic sync --project --diff
+
+# Save a pre-sync backup snapshot under $RELIC_HOME/backups/<timestamp>/ before writing
+relic sync --project --backup
+
 # Explicitly overwrite existing unmanaged skill dirs with the same name
 relic sync --project --force
 
@@ -163,6 +170,16 @@ relic unsync --project --dry-run
 relic unsync --project
 relic unsync --global
 relic unsync --project --agents claude,cursor
+```
+
+### `relic backup`
+Lists or restores pre-sync backup snapshots stored under `$RELIC_HOME/backups/<timestamp>/` (created via `relic sync --backup` or by setting `"auto_backup": true` in `$RELIC_HOME/config.json`). Each snapshot records `metadata.json` with original paths and target directory, and both backup and restore enforce symlink-safety and target-directory confinement checks.
+
+```bash
+relic backup list
+relic backup restore latest --dry-run
+relic backup restore latest
+relic backup restore 20261231T190722Z
 ```
 
 ---

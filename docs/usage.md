@@ -182,6 +182,14 @@ Sync merged `AGENTS.md` + `STYLE.md` + active `skills/` into a project or global
 # Preview changes without modifying disk
 relic sync --project --exclude --dry-run
 
+# Preview unified diffs of instruction files and skill changes without modifying disk
+relic sync --project --diff
+
+# Sync with a pre-sync backup snapshot for quick rollback (or set "auto_backup": true in $RELIC_HOME/config.json)
+relic sync --project --backup
+relic backup list
+relic backup restore latest
+
 # Sync into the current project (all 4 agents)
 relic sync --project
 

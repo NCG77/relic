@@ -1071,3 +1071,109 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_SyncDiffAndBackupRestore(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "diff-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Diff Brain\n\nRule one.\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	agentsPath := filepath.Join(projectDir, "AGENTS.md")
+	writeCLIFile(t, agentsPath, "# Local Team Rules\n\nKeep PRs focused.\n")
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. relic sync --diff previews unified diff and skill summary without mutating files.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codex,claude", "--diff"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --diff exit=%d stderr=%s", code, stderr.String())
+	}
+	diffOut := stdout.String()
+	for _, want := range []string{
+		"Diff preview for brain",
+		"--- a/AGENTS.md",
+		"+++ b/AGENTS.md",
+		"+<!-- relic:start -->",
+		"--- /dev/null",
+		"+++ b/CLAUDE.md",
+		"Skill directories:",
+		"(added,",
+	} {
+		if !strings.Contains(diffOut, want) {
+			t.Fatalf("sync --diff output missing %q:\n%s", want, diffOut)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("sync --diff must not create CLAUDE.md")
+	}
+
+	// 2. relic sync --backup creates a pre-sync snapshot and syncs.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codex,claude", "--backup"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --backup exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Backup snapshot saved:") {
+		t.Fatalf("expected backup confirmation, got:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); err != nil {
+		t.Fatalf("expected CLAUDE.md to exist after sync: %v", err)
+	}
+
+	// 3. relic backup list shows the snapshot.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"backup", "list"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("backup list exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "scope=project") || !strings.Contains(stdout.String(), projectDir) {
+		t.Fatalf("unexpected backup list output:\n%s", stdout.String())
+	}
+
+	// 4. relic backup restore latest rolls back AGENTS.md and removes CLAUDE.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"backup", "restore", "latest"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("backup restore exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Restored snapshot") {
+		t.Fatalf("unexpected restore output:\n%s", stdout.String())
+	}
+	gotAgents, err := os.ReadFile(agentsPath)
+	if err != nil || string(gotAgents) != "# Local Team Rules\n\nKeep PRs focused.\n" {
+		t.Fatalf("AGENTS.md not restored: %q err=%v", string(gotAgents), err)
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("expected CLAUDE.md to be removed after restore")
+	}
+
+	// 5. auto_backup: true in config.json automatically triggers backup on sync.
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.AutoBackup = true
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "codex"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync with auto_backup exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Backup snapshot saved:") {
+		t.Fatalf("expected auto_backup to create snapshot, got:\n%s", stdout.String())
+	}
+}

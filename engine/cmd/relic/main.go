@@ -48,6 +48,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSync(args[1:], stdout, stderr)
 	case "unsync":
 		return runUnsync(args[1:], stdout, stderr)
+	case "backup", "backups":
+		return runBackup(args[1:], stdout, stderr)
 	case "handoff", "memory":
 		return runHandoff(args[1:], stdout, stderr)
 	case "project", "proj":
@@ -257,7 +259,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--diff] [--backup] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -271,22 +273,60 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	opts.BrainName = entry.Name
+	if !opts.Backup && !opts.DryRun && !opts.Diff {
+		if cfg, cfgErr := config.Load(); cfgErr == nil && cfg.AutoBackup {
+			opts.Backup = true
+		}
+	}
+
 	res, err := syncer.Sync(brain, opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	if res.DryRun {
-		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+	if res.Diff {
+		fmt.Fprintf(stdout, "Diff preview for brain %q (%d skill(s), scope: %s) — no files modified:\n", entry.Name, res.SkillsSynced, opts.Scope)
+		for _, fd := range res.FileDiffs {
+			if fd.Status == "unchanged" {
+				fmt.Fprintf(stdout, "  = %s (unchanged)\n", fd.Path)
+				continue
+			}
+			fmt.Fprint(stdout, fd.Unified)
+			if !strings.HasSuffix(fd.Unified, "\n") {
+				fmt.Fprintln(stdout)
+			}
+		}
+		if len(res.SkillDiffs) > 0 {
+			fmt.Fprintln(stdout, "Skill directories:")
+			for _, sd := range res.SkillDiffs {
+				switch sd.Status {
+				case "added":
+					fmt.Fprintf(stdout, "  + %s (added, %d file(s))\n", sd.Dir, len(sd.AddedFiles))
+				case "updated":
+					fmt.Fprintf(stdout, "  ~ %s (updated: +%d ~%d -%d file(s))\n", sd.Dir, len(sd.AddedFiles), len(sd.UpdatedFiles), len(sd.RemovedFiles))
+				default:
+					fmt.Fprintf(stdout, "  = %s (unchanged)\n", sd.Dir)
+				}
+			}
+		}
 	} else {
-		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
-	}
-	for _, f := range res.InstructionFiles {
-		fmt.Fprintf(stdout, "  - %s\n", f)
-	}
-	for _, d := range res.SkillDirs {
-		fmt.Fprintf(stdout, "  - %s\n", d)
+		if res.DryRun {
+			fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+		} else {
+			fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
+		}
+		for _, f := range res.InstructionFiles {
+			fmt.Fprintf(stdout, "  - %s\n", f)
+		}
+		for _, d := range res.SkillDirs {
+			fmt.Fprintf(stdout, "  - %s\n", d)
+		}
+		if res.BackupID != "" {
+			fmt.Fprintf(stdout, "Backup snapshot saved: %s (%s)\n", res.BackupID, res.BackupDir)
+			fmt.Fprintf(stdout, "Restore with: relic backup restore %s\n", res.BackupID)
+		}
 	}
 	if len(res.SkippedSkills) > 0 {
 		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
@@ -301,7 +341,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if res.ExcludeFile != "" && len(res.ExcludeEntries) > 0 {
-		if res.DryRun {
+		if res.DryRun || res.Diff {
 			fmt.Fprintf(stdout, "Would exclude %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
 		} else {
 			fmt.Fprintf(stdout, "Excluded %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)
@@ -419,6 +459,10 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			opts.AllowScripts = true
 		case arg == "--dry-run":
 			opts.DryRun = true
+		case arg == "--diff":
+			opts.Diff = true
+		case arg == "--backup":
+			opts.Backup = true
 		case arg == "--no-project-memory":
 			opts.NoProjectMemory = true
 		case arg == "--refresh":
@@ -971,8 +1015,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--diff] [--backup] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+	fmt.Fprintln(w, "  relic backup [list | restore <snapshot-id | latest> [--dry-run]]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)

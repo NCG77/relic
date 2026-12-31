@@ -14,8 +14,9 @@ Your Brain Repo (or NCG77/relic starter-brain blueprint)
   │
   ├──► relic init [dir] [--from <url|path>]              ──► scaffolds full blueprint (embedded starter-brain)
   ├──► relic use <url | owner/repo[@branch] | path>      ──► clones & pins brain (manual pull with diff)
-  ├──► relic sync [--project | --global] [--exclude]     ──► safe sync (.relic-managed, skips scripts/ by default)
+  ├──► relic sync [--project | --global] [--diff] [--backup] [--exclude] ──► safe sync (.relic-managed, diff preview & snapshots)
   ├──► relic unsync [--project | --global]               ──► removes Relic-managed blocks & marked skills cleanly
+  ├──► relic backup [list | restore <id|latest>]         ──► lists & restores pre-sync backup snapshots
   ├──► relic handoff save / note / show / clear          ──► local cross-agent memory (.relic/memory.md)
   ├──► relic project init / status / plan / decide / style / export ──► brain-backed shared project memory (projects/<slug>/)
   ├──► relic learn / forget / replace                    ──► manages STYLE.md + local git commit
@@ -84,6 +85,16 @@ Remote GitHub clones are stored under `~/.relic/brains/` (override root with `RE
 ### 3. Sync Into Your Coding Agents (and Stealth Mode for Team Repos)
 
 ```bash
+# Preview exact unified diffs of instruction files and skill changes without writing
+relic sync --project --diff
+
+# Create a pre-sync backup snapshot in $RELIC_HOME/backups/<timestamp>/ before syncing
+relic sync --project --backup
+
+# List snapshots or roll back the latest (or a specific) snapshot
+relic backup list
+relic backup restore latest
+
 # Sync into current repository (Claude Code, Cursor, Codex, Antigravity)
 relic sync --project
 
@@ -218,8 +229,9 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
 | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
 | `relic list` | List registered brains (`*` marks active; alias: `ls`) |
-| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
+| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--diff] [--backup] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--diff` previews unified diffs without writing; `--backup` saves a pre-sync snapshot) |
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
+| `relic backup [list\|restore <id\|latest>] [--dry-run]` | List or restore pre-sync backup snapshots stored in `$RELIC_HOME/backups/` (alias: `backups`) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
 | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
 | `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |

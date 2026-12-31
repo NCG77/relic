@@ -39,6 +39,7 @@ func (e BrainEntry) EffectiveBrainDir() string {
 type Config struct {
 	ActiveBrain string                `json:"active_brain"`
 	Brains      map[string]BrainEntry `json:"brains"`
+	AutoBackup  bool                  `json:"auto_backup,omitempty"`
 }
 
 // SyncRecord tracks Relic-managed files and skills written to a target directory.
@@ -99,6 +100,15 @@ func SyncStatePath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, "sync-state.json"), nil
+}
+
+// BackupsDir returns the path to the pre-sync backups directory inside RelicHome.
+func BackupsDir() (string, error) {
+	home, err := RelicHome()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "backups"), nil
 }
 
 // Load reads config.json, returning an initialized empty Config if it does not exist yet.
