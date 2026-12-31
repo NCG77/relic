@@ -65,8 +65,16 @@ jobs:
             Write-Host "::error::Expected CGO_ENABLED=1 for Go -race on Windows, got '$cgo'."
             exit 1
           }
-          go test -v -race -covermode=atomic -coverprofile=coverage.out -count=1 ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $gccPath = (Get-Command gcc).Source
+          $gccVer = (gcc --version | Select-Object -First 1)
+          $testOut = go test -v -race -covermode=atomic -coverprofile=coverage.out -count=1 ./... 2>&1
+          $code = $LASTEXITCODE
+          $testOut | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $summary = ($testOut | Select-Object -First 10) -join " | "
+            Write-Host "::error::gcc=$gccPath ($gccVer) exit=$code output=$summary"
+            exit $code
+          }
 
       - name: Coverage summary & floor check
         shell: bash
