@@ -3,9 +3,10 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -230,11 +231,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	names := make([]string, 0, len(cfg.Brains))
-	for name := range cfg.Brains {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(cfg.Brains))
 	for _, name := range names {
 		entry := cfg.Brains[name]
 		marker := " "
@@ -877,19 +874,11 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Compiled %s -> %s\n", res.Brain.Dir, res.OutDir)
 	fmt.Fprintf(stdout, "  - %s\n", res.BrainFull)
 	fmt.Fprintf(stdout, "  - %s\n", res.LLMsTxt)
-	profiles := make([]string, 0, len(res.ProfileFiles))
-	for profile := range res.ProfileFiles {
-		profiles = append(profiles, profile)
-	}
-	sort.Strings(profiles)
+	profiles := slices.Sorted(maps.Keys(res.ProfileFiles))
 	for _, profile := range profiles {
 		fmt.Fprintf(stdout, "  - %s (%s)\n", res.ProfileFiles[profile], profile)
 	}
-	projects := make([]string, 0, len(res.ProjectFiles))
-	for slug := range res.ProjectFiles {
-		projects = append(projects, slug)
-	}
-	sort.Strings(projects)
+	projects := slices.Sorted(maps.Keys(res.ProjectFiles))
 	for _, slug := range projects {
 		fmt.Fprintf(stdout, "  - %s (project: %s)\n", res.ProjectFiles[slug], slug)
 	}

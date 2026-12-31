@@ -6,7 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 )
 
 //go:embed all:brain
@@ -54,6 +54,6 @@ func CopyTo(destDir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(created)
+	slices.Sort(created)
 	return created, nil
 }

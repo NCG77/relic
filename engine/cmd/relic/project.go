@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/NCG77/relic/engine/internal/config"
@@ -919,7 +919,7 @@ func relativePaths(repoRoot string, absPaths []string) []string {
 			rels = append(rels, rel)
 		}
 	}
-	sort.Strings(rels)
+	slices.Sort(rels)
 	return rels
 }
 

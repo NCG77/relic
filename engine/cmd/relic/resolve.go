@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -289,7 +289,7 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 		}
 	}
 
-	sort.Strings(created)
+	slices.Sort(created)
 	return created, nil
 }
 

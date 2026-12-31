@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/NCG77/relic/engine/internal/config"
@@ -396,10 +395,10 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	res.SkillsSynced = len(syncedSkillNames)
 	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
-	sort.Strings(res.InstructionFiles)
-	sort.Strings(res.SkillDirs)
-	sort.Strings(res.SkippedSkills)
-	sort.Strings(res.SkippedScripts)
+	slices.Sort(res.InstructionFiles)
+	slices.Sort(res.SkillDirs)
+	slices.Sort(res.SkippedSkills)
+	slices.Sort(res.SkippedScripts)
 
 	if opts.DryRun {
 		if opts.Exclude && scope == ScopeProject {
@@ -577,11 +576,11 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		}
 	}
 
-	sort.Strings(res.RemovedFiles)
-	sort.Strings(res.CleanedFiles)
-	sort.Strings(res.SkippedFiles)
-	sort.Strings(res.RemovedDirs)
-	sort.Strings(res.SkippedDirs)
+	slices.Sort(res.RemovedFiles)
+	slices.Sort(res.CleanedFiles)
+	slices.Sort(res.SkippedFiles)
+	slices.Sort(res.RemovedDirs)
+	slices.Sort(res.SkippedDirs)
 	return res, nil
 }
 
@@ -681,7 +680,7 @@ func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string
 		addRel(d, true)
 	}
 	patterns = dedupeStrings(patterns)
-	sort.Strings(patterns)
+	slices.Sort(patterns)
 	return excludeFile, patterns, nil
 }
 

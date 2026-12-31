@@ -1,11 +1,12 @@
 package skill
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -352,10 +353,6 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		return nil, nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-
 	seenNames := make(map[string]string)
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -422,8 +419,8 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		brain.Skills = append(brain.Skills, parsed)
 	}
 
-	sort.Slice(brain.Skills, func(i, j int) bool {
-		return brain.Skills[i].Name < brain.Skills[j].Name
+	slices.SortFunc(brain.Skills, func(a, b *Skill) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	brain.ProjectsDir = filepath.Join(dir, "projects")
@@ -469,9 +466,6 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 			Message: fmt.Sprintf("cannot read projects directory: %v", err),
 		}}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
 
 	var names []string
 	var errs []ValidationError

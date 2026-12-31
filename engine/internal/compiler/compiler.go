@@ -4,9 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/NCG77/relic/engine/internal/project"
@@ -53,11 +54,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	activeSkills := filterActiveSkills(brain.Skills)
 	profileMap := groupByProfile(activeSkills)
 
-	profileNames := make([]string, 0, len(profileMap))
-	for name := range profileMap {
-		profileNames = append(profileNames, name)
-	}
-	sort.Strings(profileNames)
+	profileNames := slices.Sorted(maps.Keys(profileMap))
 
 	combinedInstructions := brain.CombinedInstructions()
 	brainFullContent := renderCompiledBundle(combinedInstructions, activeSkills)
@@ -116,7 +113,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			compiledProjects = append(compiledProjects, slug)
 		}
 	}
-	sort.Strings(compiledProjects)
+	slices.Sort(compiledProjects)
 
 	llmsTxtContent := renderLLMsTxt(brain, profileNames, compiledProjects)
 	llmsTxtPath := filepath.Join(outDir, "llms.txt")

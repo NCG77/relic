@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -247,7 +246,6 @@ func List(brainDir string) ([]string, error) {
 		}
 		slugs = append(slugs, name)
 	}
-	sort.Strings(slugs)
 	return slugs, nil
 }
 
