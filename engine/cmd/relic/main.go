@@ -257,7 +257,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--no-handoff] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -287,6 +287,9 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, d := range res.SkillDirs {
 		fmt.Fprintf(stdout, "  - %s\n", d)
+	}
+	for _, notice := range res.Notices {
+		fmt.Fprintf(stdout, "note: %s\n", notice)
 	}
 	if len(res.SkippedSkills) > 0 {
 		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
@@ -421,6 +424,8 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			opts.DryRun = true
 		case arg == "--no-project-memory":
 			opts.NoProjectMemory = true
+		case arg == "--no-handoff":
+			opts.NoHandoff = true
 		case arg == "--refresh":
 			forceRefresh = true
 		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
@@ -971,10 +976,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--no-handoff] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
-	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
+	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | clear-status | promote | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)

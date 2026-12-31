@@ -16,6 +16,7 @@ import (
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/style"
+	"github.com/NCG77/relic/engine/internal/syncer"
 )
 
 func runProject(args []string, stdout, stderr io.Writer) int {
@@ -38,6 +39,10 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		return runProjectStatus(args[1:], stdout, stderr)
 	case "note":
 		return runProjectNote(args[1:], stdout, stderr)
+	case "clear-status":
+		return runProjectClearStatus(args[1:], stdout, stderr)
+	case "promote":
+		return runProjectPromote(args[1:], stdout, stderr)
 	case "decide":
 		return runProjectDecide(args[1:], stdout, stderr)
 	case "plan":
@@ -59,8 +64,10 @@ func printProjectUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic project init [--project <name>] [--dir <path>] [--push]")
 	fmt.Fprintln(w, "  relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]")
 	fmt.Fprintln(w, "  relic project path [--project <name>] [--dir <path>]")
-	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]`)
-	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"`)
+	fmt.Fprintln(w, `  relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--clear] [--sync] [--push]`)
+	fmt.Fprintln(w, `  relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--sync] [--push] "<text>"`)
+	fmt.Fprintln(w, "  relic project clear-status [--project <name>] [--dir <path>] [--sync] [--push]")
+	fmt.Fprintln(w, "  relic project promote [--project <name>] [--dir <path>] [--clear] [--push]")
 	fmt.Fprintln(w, `  relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"`)
 	fmt.Fprintln(w, `  relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]`)
 	fmt.Fprintln(w, `  relic project style [list | add | replace | forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...`)
@@ -164,11 +171,11 @@ func runProjectInit(args []string, stdout, stderr io.Writer) int {
 	}
 	projDir, _ := project.Dir(brain.Dir, slug)
 	if len(created) == 0 {
-		fmt.Fprintf(stdout, "Project memory %q already initialized at %s\n", slug, projDir)
+		fmt.Fprintf(stdout, "Shared project context %q already initialized at %s\n", slug, projDir)
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "Initialized project memory %q at %s:\n", slug, projDir)
+	fmt.Fprintf(stdout, "Initialized shared project context %q at %s:\n", slug, projDir)
 	for _, p := range created {
 		fmt.Fprintf(stdout, "  + %s\n", filepath.Base(p))
 	}
@@ -226,7 +233,7 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	}
 	if !exists {
 		projDir, _ := project.Dir(brain.Dir, slug)
-		fmt.Fprintf(stdout, "No project memory found for %q (%s).\nRun `relic project init --project %s` to create it.\n", slug, projDir, slug)
+		fmt.Fprintf(stdout, "No shared project context found for %q (%s).\nRun `relic project init --project %s` to create it.\n", slug, projDir, slug)
 		return 0
 	}
 
@@ -245,7 +252,7 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !ctx.HasContent() {
-		fmt.Fprintf(stdout, "Project memory %q exists at %s, but all files are empty.\n", slug, ctx.Dir)
+		fmt.Fprintf(stdout, "Shared project context %q exists at %s, but all files are empty.\n", slug, ctx.Dir)
 		return 0
 	}
 	fmt.Fprint(stdout, project.RenderProject(ctx))
@@ -299,7 +306,7 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 	var entry memory.Entry
 	var projectArg, dirArg string
-	var push bool
+	var push, doSync, clearStatus bool
 	hasWrite := false
 
 	for i := 0; i < len(args); i++ {
@@ -310,6 +317,10 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
+		case arg == "--clear":
+			clearStatus = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -385,10 +396,19 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	if clearStatus && hasWrite {
+		fmt.Fprintln(stderr, "error: --clear cannot be combined with status update flags")
+		return 2
+	}
+
 	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+
+	if clearStatus {
+		return clearProjectStatus(brainEntry, brain, dir, slug, push, doSync, stdout, stderr)
 	}
 
 	if !hasWrite {
@@ -411,13 +431,149 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): update status", fmt.Sprintf("Saved status to %s", savedPath), push, stdout, stderr)
+	if doSync {
+		syncProjectAfterWrite(brain, dir, slug, stdout, stderr)
+	}
+	return 0
+}
+
+func runProjectClearStatus(args []string, stdout, stderr io.Writer) int {
+	var projectArg, dirArg string
+	var push, doSync bool
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			printProjectUsage(stdout)
+			return 0
+		case arg == "--push":
+			push = true
+		case arg == "--sync":
+			doSync = true
+		case arg == "--project" || strings.HasPrefix(arg, "--project="):
+			val, nextIdx, err := readFlagValue(args, i, "--project")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			projectArg = val
+		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
+			val, nextIdx, err := readFlagValue(args, i, "--dir")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			dirArg = val
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return 2
+		}
+	}
+
+	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return clearProjectStatus(brainEntry, brain, dir, slug, push, doSync, stdout, stderr)
+}
+
+func clearProjectStatus(brainEntry *config.BrainEntry, brain *skill.Brain, dir, slug string, push, doSync bool, stdout, stderr io.Writer) int {
+	statusPath, removed, err := project.ClearStatus(brain.Dir, slug)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !removed {
+		fmt.Fprintf(stdout, "No STATUS.md found to clear for project %q.\n", slug)
+		return 0
+	}
+	commitProjectChanges(brainEntry, []string{statusPath}, "project("+slug+"): clear status", fmt.Sprintf("Cleared shared project status %s", statusPath), push, stdout, stderr)
+	if doSync {
+		syncProjectAfterWrite(brain, dir, slug, stdout, stderr)
+	}
+	return 0
+}
+
+func runProjectPromote(args []string, stdout, stderr io.Writer) int {
+	var projectArg, dirArg string
+	var clearLocal, push bool
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			printProjectUsage(stdout)
+			return 0
+		case arg == "--clear":
+			clearLocal = true
+		case arg == "--push":
+			push = true
+		case arg == "--project" || strings.HasPrefix(arg, "--project="):
+			val, nextIdx, err := readFlagValue(args, i, "--project")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			projectArg = val
+		case arg == "--dir" || strings.HasPrefix(arg, "--dir="):
+			val, nextIdx, err := readFlagValue(args, i, "--dir")
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			dirArg = val
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return 2
+		}
+	}
+
+	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	memContent, exists, err := memory.Read(dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if !exists || strings.TrimSpace(memContent) == "" {
+		fmt.Fprintf(stderr, "error: no local handoff found at %s to promote\n", memory.Path(dir))
+		return 1
+	}
+
+	savedPath, err := project.PromoteStatus(brain.Dir, slug, memContent)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): promote local handoff", fmt.Sprintf("Promoted local handoff to shared project context %s", savedPath), push, stdout, stderr)
+
+	if clearLocal {
+		removed, clearErr := memory.Clear(dir)
+		if clearErr != nil {
+			fmt.Fprintf(stderr, "error: promoted status, but failed to clear local handoff: %v\n", clearErr)
+			return 1
+		}
+		if removed {
+			fmt.Fprintf(stdout, "Cleared local handoff: %s\n", memory.Path(dir))
+		}
+	}
 	return 0
 }
 
 func runProjectNote(args []string, stdout, stderr io.Writer) int {
 	section := memory.SectionNext
 	var projectArg, dirArg, agent string
-	var push bool
+	var push, doSync bool
 	var positional []string
 
 	for i := 0; i < len(args); i++ {
@@ -428,6 +584,8 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 			return 0
 		case arg == "--push":
 			push = true
+		case arg == "--sync":
+			doSync = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			val, nextIdx, err := readFlagValue(args, i, "--project")
 			if err != nil {
@@ -471,7 +629,7 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 
 	text := strings.TrimSpace(strings.Join(positional, " "))
 	if text == "" {
-		fmt.Fprintln(stderr, `Usage: relic project note [--project <name>] [--section <name>] [--agent <name>] "<text>"`)
+		fmt.Fprintln(stderr, `Usage: relic project note [--project <name>] [--section <name>] [--agent <name>] [--sync] [--push] "<text>"`)
 		return 2
 	}
 
@@ -487,7 +645,27 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	commitProjectChanges(brainEntry, []string{savedPath}, "project("+slug+"): note "+text, fmt.Sprintf("Added note to %s", savedPath), push, stdout, stderr)
+	if doSync {
+		syncProjectAfterWrite(brain, dir, slug, stdout, stderr)
+	}
 	return 0
+}
+
+func syncProjectAfterWrite(brain *skill.Brain, dir, slug string, stdout, stderr io.Writer) {
+	res, err := syncer.Sync(brain, syncer.Options{
+		Scope:       syncer.ScopeProject,
+		TargetDir:   dir,
+		Agents:      syncer.DefaultAgents,
+		ProjectName: slug,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: shared project context saved, but sync failed: %v\n", err)
+		return
+	}
+	fmt.Fprintf(stdout, "Synced shared project context into %d agent instruction file(s).\n", len(res.InstructionFiles))
+	for _, notice := range res.Notices {
+		fmt.Fprintf(stdout, "note: %s\n", notice)
+	}
 }
 
 func runProjectDecide(args []string, stdout, stderr io.Writer) int {
@@ -847,7 +1025,7 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !exists || !ctx.HasContent() {
-		fmt.Fprintf(stderr, "error: no project memory found for %q in %s\n", slug, project.Root(brain.Dir))
+		fmt.Fprintf(stderr, "error: no shared project context found for %q in %s\n", slug, project.Root(brain.Dir))
 		return 1
 	}
 

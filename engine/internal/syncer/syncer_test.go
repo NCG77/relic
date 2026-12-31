@@ -497,6 +497,104 @@ func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
 	}
 }
 
+func TestSync_NoHandoffAndDualSourcePrecedence(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+	brainDir := t.TempDir()
+	writeTestFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Global Rules\n")
+	writeTestFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+	writeTestFile(t, filepath.Join(brainDir, "projects", "my-proj", "STATUS.md"), "# Project Status: my-proj\n\n## Current Goal\n\nShared goal.\n")
+	writeTestFile(t, filepath.Join(brainDir, "projects", "my-proj", "STYLE.md"), "# Project Code Style: my-proj\n\n- Use zod schemas.\n")
+
+	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	if err != nil || len(valErrs) > 0 {
+		t.Fatalf("ValidateBrainDir failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	projDir := filepath.Join(t.TempDir(), "my-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(projDir, ".relic", "memory.md"), "# Project Memory & Handoff\n\n## Current Goal\n\nLocal handoff goal.\n")
+
+	// 1. Both sources active: override heading + notice.
+	res, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projDir,
+		Agents:    []Agent{AgentClaude},
+	})
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if len(res.Notices) != 1 || !strings.Contains(res.Notices[0], "projects/my-proj/STATUS.md") || !strings.Contains(res.Notices[0], ".relic/memory.md") {
+		t.Fatalf("expected dual-source sync notice, got: %v", res.Notices)
+	}
+	claudeBytes, err := os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(claudeBytes)
+	if !strings.Contains(text, "# Local Session Handoff (Overrides Shared Status)") {
+		t.Fatalf("expected override header in CLAUDE.md:\n%s", text)
+	}
+	if !strings.Contains(text, "Local `.relic/memory.md` takes precedence over shared `projects/my-proj/STATUS.md`") {
+		t.Fatalf("expected precedence note in CLAUDE.md:\n%s", text)
+	}
+	if strings.Contains(text, "# Project Memory & Handoff") {
+		t.Fatalf("expected redundant default handoff H1 to be replaced by override header:\n%s", text)
+	}
+
+	// 2. NoHandoff=true excludes .relic/memory.md while keeping shared project context.
+	noHandoffRes, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projDir,
+		Agents:    []Agent{AgentClaude},
+		NoHandoff: true,
+	})
+	if err != nil {
+		t.Fatalf("Sync with NoHandoff failed: %v", err)
+	}
+	if len(noHandoffRes.Notices) != 0 {
+		t.Fatalf("expected no dual-source notice with NoHandoff=true, got: %v", noHandoffRes.Notices)
+	}
+	claudeBytes, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(claudeBytes)
+	if !strings.Contains(text, "Shared goal.") || !strings.Contains(text, "Use zod schemas.") {
+		t.Fatalf("expected shared project context to remain with NoHandoff=true:\n%s", text)
+	}
+	if strings.Contains(text, "Local handoff goal.") || strings.Contains(text, "Local Session Handoff") {
+		t.Fatalf("expected NoHandoff=true to exclude local handoff:\n%s", text)
+	}
+
+	// 3. Both NoProjectMemory=true and NoHandoff=true yield global-rules-only sync.
+	cleanRes, err := Sync(brain, Options{
+		Scope:           ScopeProject,
+		TargetDir:       projDir,
+		Agents:          []Agent{AgentClaude},
+		NoProjectMemory: true,
+		NoHandoff:       true,
+	})
+	if err != nil {
+		t.Fatalf("Sync with NoProjectMemory+NoHandoff failed: %v", err)
+	}
+	if len(cleanRes.Notices) != 0 {
+		t.Fatalf("expected no notices for global-rules-only sync, got: %v", cleanRes.Notices)
+	}
+	claudeBytes, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(claudeBytes)
+	if !strings.Contains(text, "# Global Rules") {
+		t.Fatalf("expected global rules in CLAUDE.md:\n%s", text)
+	}
+	if strings.Contains(text, "Shared goal.") || strings.Contains(text, "Local handoff goal.") {
+		t.Fatalf("expected neither shared project context nor local handoff:\n%s", text)
+	}
+}
+
 func TestSync_RejectsEmbeddedRelicMarkers(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 

@@ -438,6 +438,74 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 	return target, nil
 }
 
+// ClearStatus removes <brainDir>/projects/<slug>/STATUS.md if it exists.
+func ClearStatus(brainDir, slug string) (path string, removed bool, err error) {
+	if err := checkNoSymlinks(brainDir, slug); err != nil {
+		return "", false, err
+	}
+	target, err := FilePath(brainDir, slug, FileStatus)
+	if err != nil {
+		return "", false, err
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return target, false, nil
+		}
+		return "", false, fmt.Errorf("stat %q: %w", target, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("refusing to remove symlink %q", target)
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("refusing to remove non-regular file %q", target)
+	}
+	if err := os.Remove(target); err != nil {
+		return "", false, fmt.Errorf("remove %q: %w", target, err)
+	}
+	return target, true, nil
+}
+
+// PromoteStatus migrates local handoff Markdown content into <brainDir>/projects/<slug>/STATUS.md.
+func PromoteStatus(brainDir, slug, rawMemory string) (string, error) {
+	if strings.ContainsRune(rawMemory, '\x00') {
+		return "", errors.New("local handoff must not contain NUL bytes")
+	}
+	cleaned := strings.TrimSpace(normalizeLineEndings(strings.TrimPrefix(rawMemory, "\uFEFF")))
+	if cleaned == "" {
+		return "", errors.New("local handoff content must not be empty")
+	}
+	if err := checkNoSymlinks(brainDir, slug); err != nil {
+		return "", err
+	}
+	target, err := FilePath(brainDir, slug, FileStatus)
+	if err != nil {
+		return "", err
+	}
+
+	var promoted string
+	if strings.HasPrefix(cleaned, "# Project Memory & Handoff") {
+		rest := strings.TrimPrefix(cleaned, "# Project Memory & Handoff")
+		if rest == "" || strings.HasPrefix(rest, "\n") {
+			promoted = "# Project Status: " + slug + rest + "\n"
+		} else {
+			promoted = "# Project Status: " + slug + "\n\n" + cleaned + "\n"
+		}
+	} else if strings.HasPrefix(cleaned, "# ") {
+		promoted = cleaned + "\n"
+	} else {
+		promoted = "# Project Status: " + slug + "\n\n" + cleaned + "\n"
+	}
+
+	if len(promoted) > MaxBytes {
+		return "", fmt.Errorf("project status exceeds maximum size of %d bytes", MaxBytes)
+	}
+	if err := writeAtomic(target, promoted); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
 // SavePlan writes or appends Markdown content to <brainDir>/projects/<slug>/PLAN.md.
 func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
 	if strings.ContainsRune(content, '\x00') {

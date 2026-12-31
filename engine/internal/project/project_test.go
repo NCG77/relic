@@ -420,6 +420,66 @@ func BenchmarkAppendStyleRule_Sequential50(b *testing.B) {
 	}
 }
 
+func TestClearStatusAndPromoteStatus(t *testing.T) {
+	brainDir := t.TempDir()
+
+	// ClearStatus when absent returns removed=false without error.
+	if _, removed, err := ClearStatus(brainDir, "demo-app"); err != nil || removed {
+		t.Fatalf("ClearStatus on missing file: removed=%v err=%v", removed, err)
+	}
+
+	raw := "# Project Memory & Handoff\n\n> Updated: 2026-01-01T00:00:00Z | Agent: claude\n\n## Current Goal\n\nShip v2\n\n## Next Steps\n\n- Run tests\n"
+	savedPath, err := PromoteStatus(brainDir, "demo-app", raw)
+	if err != nil {
+		t.Fatalf("PromoteStatus error: %v", err)
+	}
+	data, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.HasPrefix(got, "# Project Status: demo-app\n") {
+		t.Fatalf("expected promoted heading to be '# Project Status: demo-app', got:\n%s", got)
+	}
+	if !strings.Contains(got, "Ship v2") || !strings.Contains(got, "Run tests") {
+		t.Fatalf("promoted STATUS.md missing content:\n%s", got)
+	}
+
+	// Reject empty, NUL, and oversized content.
+	if _, err := PromoteStatus(brainDir, "demo-app", "   \n"); err == nil {
+		t.Fatal("expected PromoteStatus to reject empty content")
+	}
+	if _, err := PromoteStatus(brainDir, "demo-app", "bad\x00content"); err == nil {
+		t.Fatal("expected PromoteStatus to reject NUL bytes")
+	}
+	if _, err := PromoteStatus(brainDir, "demo-app", strings.Repeat("a", MaxBytes+1)); err == nil {
+		t.Fatal("expected PromoteStatus to reject oversized content")
+	}
+
+	// ClearStatus removes existing STATUS.md.
+	if _, removed, err := ClearStatus(brainDir, "demo-app"); err != nil || !removed {
+		t.Fatalf("ClearStatus existing: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(savedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected STATUS.md to be deleted, stat err=%v", err)
+	}
+
+	// Reject symlinks on ClearStatus and PromoteStatus.
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, savedPath); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if _, err := PromoteStatus(brainDir, "demo-app", "Updated status"); err == nil {
+		t.Fatal("expected PromoteStatus to reject symlinked STATUS.md")
+	}
+	if _, _, err := ClearStatus(brainDir, "demo-app"); err == nil {
+		t.Fatal("expected ClearStatus to reject symlinked STATUS.md")
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmdArgs := append([]string{"-C", dir}, args...)

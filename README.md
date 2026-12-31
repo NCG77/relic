@@ -16,8 +16,8 @@ Your Brain Repo (or NCG77/relic starter-brain blueprint)
   ├──► relic use <url | owner/repo[@branch] | path>      ──► clones & pins brain (manual pull with diff)
   ├──► relic sync [--project | --global] [--exclude]     ──► safe sync (.relic-managed, skips scripts/ by default)
   ├──► relic unsync [--project | --global]               ──► removes Relic-managed blocks & marked skills cleanly
-  ├──► relic handoff save / note / show / clear          ──► local cross-agent memory (.relic/memory.md)
-  ├──► relic project init / status / plan / decide / style / export ──► brain-backed shared project memory (projects/<slug>/)
+  ├──► relic handoff save / note / show / clear          ──► local handoff (.relic/memory.md)
+  ├──► relic project init / status / promote / plan / decide / style / export ──► brain-backed shared project context (projects/<slug>/)
   ├──► relic learn / forget / replace                    ──► manages STYLE.md + local git commit
   ├──► relic pull [--dry-run] / relic push               ──► previews & pulls diffs or pushes to GitHub
   └──► relic mcp [--allow-writes]                        ──► local stdio MCP server (read-only by default)
@@ -131,9 +131,9 @@ relic push
 
 Relic warns when `STYLE.md` grows past the recommended soft budget (40 rules / 100 lines) so agent context stays lean.
 
-### 5. Cross-Agent Project Memory & Handoff (`relic handoff`)
+### 5. Local Handoff (`relic handoff`)
 
-Save project state to `.relic/memory.md` when switching agents (e.g., Antigravity → Claude Code) or hitting token limits. It stays hidden from team commits via `.git/info/exclude` unless `--track` is passed:
+Save a quick, untracked local handoff to `.relic/memory.md` when switching agents (e.g., Antigravity → Claude Code) or hitting token limits without committing to your brain repo. It stays hidden from team commits via `.git/info/exclude` unless `--track` is passed:
 
 ```bash
 relic handoff save --agent antigravity --goal "Finish OAuth callback" \
@@ -142,25 +142,39 @@ relic handoff note --section blockers "Refresh token mock expires early"
 relic handoff show
 ```
 
-When `.relic/memory.md` exists, `relic sync --project` appends it inside the synced instruction block (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/relic.mdc`). Projects without it are unchanged.
+When `.relic/memory.md` exists, `relic sync --project` injects it under a `# Local Session Handoff (Overrides Shared Status)` heading inside the synced instruction block (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/relic.mdc`). Pass `--no-handoff` to exclude it during sync. Projects without it are unchanged.
 
-### 5b. Brain-Backed Shared Project Memory (`relic project`)
+### 5b. Shared Project Context (`relic project`)
 
-Store live, Git-versioned project context inside your Relic brain repo at `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`). The slug is auto-detected from the Git `origin` repo name (or folder basename) and can be overridden with `--project <name>`. Updates auto-commit locally just like `STYLE.md`:
+Store live, Git-versioned shared project context inside your Relic brain repo at `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`). The slug is auto-detected from the Git `origin` repo name (or folder basename) and can be overridden with `--project <name>`. Updates auto-commit locally just like `STYLE.md`:
 
 ```bash
 relic project init
-relic project status --goal "Finish OAuth callback" --done "Added PKCE helper" --next "Fix retry test" --agent antigravity
+relic project status --goal "Finish OAuth callback" --done "Added PKCE helper" --next "Fix retry test" --agent antigravity --sync
 relic project decide --agent antigravity "Use PKCE without client secret for CLI login"
 relic project plan --file roadmap.md
 relic project style add --section "Auth" "Always verify state parameter before exchanging code."
+
+# Promote a local handoff (.relic/memory.md) into shared projects/<slug>/STATUS.md (and clear local file)
+relic project promote --clear
+
+# Clear shared STATUS.md when a milestone finishes
+relic project status --clear
 
 # Export one paste-ready bundle (brain + project) for Claude.ai / ChatGPT web
 relic project export --copy
 relic project export --project-only --out handoff.md
 ```
 
-When `projects/<project>/` exists in the active brain, `relic sync --project` auto-injects it after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md` (pass `--no-project-memory` to opt out, or `--project-name <name>` to override the slug). `relic compile` also generates `dist/projects/<project>.md` and lists them under `## Projects` in `dist/llms.txt`.
+When `projects/<project>/` exists in the active brain, `relic sync --project` auto-injects it after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md`. You can suppress each source independently: `--no-project-memory` skips `projects/<project>/`, `--no-handoff` skips `.relic/memory.md`, and passing both yields a global-rules-only sync (pass `--project-name <name>` to override the slug). When both `projects/<project>/STATUS.md` and `.relic/memory.md` exist, `relic sync --project` marks the local handoff block as overriding shared status and prints a notice. `relic compile` also generates `dist/projects/<project>.md` and lists them under `## Projects` in `dist/llms.txt`.
+
+#### When to Use `relic handoff` vs `relic project`
+
+| Use Case | Command | Storage | Git-Versioned? | Sync Opt-Out |
+| :--- | :--- | :--- | :--- | :--- |
+| Fast mid-session agent switch or scratchpad | `relic handoff` | `.relic/memory.md` (local handoff) | No (hidden via `.git/info/exclude`) | `--no-handoff` |
+| Durable roadmap, decisions, project style, or cross-machine status | `relic project` | `projects/<slug>/` (shared project context) | Yes (committed in brain repo) | `--no-project-memory` |
+| Milestone complete — persist local handoff to brain repo | `relic project promote --clear` | Copies `.relic/memory.md` → `projects/<slug>/STATUS.md` | Yes (commits brain repo) | — |
 
 ### 6. Connect via Local Stdio MCP (Optional)
 
@@ -200,14 +214,14 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
 | `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills tagged with `<profile>`. |
-| `get_project_memory` | Read (default) | `project_dir?` | Loads `.relic/memory.md` so the agent can resume work from another agent. |
-| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project folders under `projects/<project>/` in the brain repo. |
-| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
+| `get_project_memory` | Read (default) | `project_dir?` | Loads local handoff (`.relic/memory.md`) so the agent can resume work from another agent. |
+| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project context folders under `projects/<project>/` in the brain repo. |
+| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads shared project context from `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; `include_brain` defaults to `false` in MCP so agents can call `get_style` separately, unlike `relic project export`). |
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a single-line rule to the active brain's `STYLE.md` and commits locally. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
-| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Writes a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
-| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` inside the active brain and commits locally. |
+| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Writes a local handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
+| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates shared project context under `projects/<project>/` and commits locally (`status_decisions` writes to `STATUS.md`; `decisions` appends to `DECISIONS.md`). |
 
 ---
 
@@ -218,10 +232,10 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
 | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
 | `relic list` | List registered brains (`*` marks active; alias: `ls`) |
-| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
+| `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--no-handoff] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, shared project context, and local handoff safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
-| `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
-| `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
+| `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` local handoff state (alias: `memory`) |
+| `relic project [list\|init\|show\|path\|status\|note\|clear-status\|promote\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project context at `projects/<project>/` (alias: `proj`) |
 | `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |
 | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | Replace a matching rule in `STYLE.md` and commit locally (`-s` moves to section) |
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |

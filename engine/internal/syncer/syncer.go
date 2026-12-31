@@ -102,6 +102,7 @@ type Options struct {
 	Profile         string
 	ProjectName     string
 	NoProjectMemory bool
+	NoHandoff       bool
 	Exclude         bool
 	Force           bool
 	AllowScripts    bool
@@ -114,6 +115,7 @@ type Result struct {
 	SkillDirs        []string
 	SkippedSkills    []string
 	SkippedScripts   []string
+	Notices          []string
 	SkillsSynced     int
 	ExcludeFile      string
 	ExcludeEntries   []string
@@ -286,6 +288,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	skills := selectSkills(brain.Skills, opts.Profile)
 	combined := brain.CombinedInstructions()
+	var notices []string
 	if scope == ScopeProject {
 		projectDir := opts.TargetDir
 		if strings.TrimSpace(projectDir) == "" {
@@ -294,6 +297,8 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 			}
 		}
 		if strings.TrimSpace(projectDir) != "" {
+			hasSharedStatus := false
+			sharedSlug := ""
 			if !opts.NoProjectMemory {
 				slug, slugErr := project.ResolveSlug(opts.ProjectName, projectDir)
 				if slugErr != nil {
@@ -306,6 +311,8 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 						return nil, projErr
 					}
 					if hasProj && projCtx.HasContent() {
+						sharedSlug = slug
+						hasSharedStatus = strings.TrimSpace(projCtx.Status) != ""
 						projText := strings.TrimSpace(project.RenderProject(projCtx))
 						if strings.TrimSpace(combined) != "" {
 							combined = strings.TrimRight(combined, "\n") + "\n\n---\n\n" + projText + "\n"
@@ -316,15 +323,24 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				}
 			}
 
-			memText, hasMem, memErr := memory.Read(projectDir)
-			if memErr != nil {
-				return nil, memErr
-			}
-			if hasMem && strings.TrimSpace(memText) != "" {
-				if strings.TrimSpace(combined) != "" {
-					combined = strings.TrimRight(combined, "\n") + "\n\n---\n\n" + strings.TrimSpace(memText) + "\n"
-				} else {
-					combined = strings.TrimSpace(memText) + "\n"
+			if !opts.NoHandoff {
+				memText, hasMem, memErr := memory.Read(projectDir)
+				if memErr != nil {
+					return nil, memErr
+				}
+				if hasMem && strings.TrimSpace(memText) != "" {
+					handoffBlock := formatLocalHandoffBlock(memText, sharedSlug, hasSharedStatus)
+					if strings.TrimSpace(combined) != "" {
+						combined = strings.TrimRight(combined, "\n") + "\n\n---\n\n" + handoffBlock + "\n"
+					} else {
+						combined = handoffBlock + "\n"
+					}
+					if hasSharedStatus {
+						notices = append(notices, fmt.Sprintf(
+							"Both shared project context (projects/%s/STATUS.md) and local handoff (.relic/memory.md) are active; local handoff is labeled as overriding shared status. Pass --no-handoff or --no-project-memory to exclude one, or run `relic project promote --clear`.",
+							sharedSlug,
+						))
+					}
 				}
 			}
 		}
@@ -333,7 +349,10 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	res := &Result{DryRun: opts.DryRun}
+	res := &Result{
+		DryRun:  opts.DryRun,
+		Notices: notices,
+	}
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)
 
@@ -736,6 +755,26 @@ func selectSkills(skills []*skill.Skill, profile string) []*skill.Skill {
 		out = append(out, s)
 	}
 	return out
+}
+
+func formatLocalHandoffBlock(memText, sharedSlug string, hasSharedStatus bool) string {
+	body := strings.TrimSpace(strings.ReplaceAll(memText, "\r\n", "\n"))
+	if strings.HasPrefix(body, "# Project Memory & Handoff") {
+		rest := strings.TrimPrefix(body, "# Project Memory & Handoff")
+		if rest == "" || strings.HasPrefix(rest, "\n") {
+			body = strings.TrimSpace(rest)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("# Local Session Handoff (Overrides Shared Status)\n")
+	if hasSharedStatus {
+		fmt.Fprintf(&b, "\n> Local `.relic/memory.md` takes precedence over shared `projects/%s/STATUS.md` for this session.\n", sharedSlug)
+	}
+	if body != "" {
+		b.WriteString("\n")
+		b.WriteString(body)
+	}
+	return b.String()
 }
 
 func validateInstructionContent(content string) error {

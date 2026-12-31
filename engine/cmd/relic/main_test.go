@@ -1071,3 +1071,318 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCLI_SyncNoHandoffAndDualSourceNotice(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "alpha-svc")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	if code := run([]string{"project", "status", "--dir", projDir, "--goal", "Shared milestone goal"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status failed: %s", stderr.String())
+	}
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "Local session override goal"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save failed: %s", stderr.String())
+	}
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Both active -> override heading + stdout notice.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "note: Both shared project context") {
+		t.Fatalf("expected dual-source notice on stdout, got:\n%s", stdout.String())
+	}
+	claudeMD, err := os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(claudeMD), "# Local Session Handoff (Overrides Shared Status)") ||
+		!strings.Contains(string(claudeMD), "Shared milestone goal") ||
+		!strings.Contains(string(claudeMD), "Local session override goal") {
+		t.Fatalf("unexpected CLAUDE.md with both sources:\n%s", string(claudeMD))
+	}
+
+	// 2. --no-handoff excludes .relic/memory.md, keeps shared project context.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--no-handoff"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --no-handoff failed: code=%d err=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "note: Both shared project context") {
+		t.Fatalf("unexpected dual-source notice with --no-handoff:\n%s", stdout.String())
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(claudeMD), "Shared milestone goal") || strings.Contains(string(claudeMD), "Local session override goal") {
+		t.Fatalf("unexpected CLAUDE.md with --no-handoff:\n%s", string(claudeMD))
+	}
+
+	// 3. --no-project-memory excludes projects/<slug>/, keeps local handoff.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--no-project-memory"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --no-project-memory failed: code=%d err=%s", code, stderr.String())
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(claudeMD), "Shared milestone goal") || !strings.Contains(string(claudeMD), "Local session override goal") {
+		t.Fatalf("unexpected CLAUDE.md with --no-project-memory:\n%s", string(claudeMD))
+	}
+
+	// 4. Both flags -> global rules only.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--agents", "claude", "--no-project-memory", "--no-handoff"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync with both opt-out flags failed: code=%d err=%s", code, stderr.String())
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(claudeMD), "Shared milestone goal") || strings.Contains(string(claudeMD), "Local session override goal") {
+		t.Fatalf("expected global-rules-only sync:\n%s", string(claudeMD))
+	}
+}
+
+func TestCLI_ProjectStatusSyncClearNotePromoteAndLabels(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "payments-api")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	// Empty handoff show & clear use "local handoff".
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "show", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "local handoff") {
+		t.Fatalf("handoff show label mismatch: code=%d out=%q", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"handoff", "clear", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "local handoff") {
+		t.Fatalf("handoff clear label mismatch: code=%d out=%q", code, stdout.String())
+	}
+
+	// Empty project show & init use "shared project context".
+	stdout.Reset()
+	if code := run([]string{"project", "show", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "shared project context") {
+		t.Fatalf("project show label mismatch: code=%d out=%q", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"project", "init", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "shared project context") {
+		t.Fatalf("project init label mismatch: code=%d out=%q", code, stdout.String())
+	}
+
+	// project status --sync updates STATUS.md and syncs into agent files without needing relic handoff.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--goal", "Ship webhooks", "--next", "Verify retries", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status --sync failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Synced shared project context") {
+		t.Fatalf("expected sync confirmation, got: %s", stdout.String())
+	}
+	agentsMD, err := os.ReadFile(filepath.Join(projDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agentsMD), "Ship webhooks") {
+		t.Fatalf("expected AGENTS.md to include synced shared status:\n%s", string(agentsMD))
+	}
+
+	// project note --sync appends to STATUS.md and re-syncs.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "note", "--dir", projDir, "--section", "blockers", "--sync", "Waiting on sandbox key"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project note --sync failed: code=%d err=%s", code, stderr.String())
+	}
+	agentsMD, err = os.ReadFile(filepath.Join(projDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agentsMD), "Waiting on sandbox key") {
+		t.Fatalf("expected AGENTS.md to include synced project note:\n%s", string(agentsMD))
+	}
+
+	// project status --clear cannot be combined with write flags.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--clear", "--goal", "Conflict"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 when combining --clear and --goal, got %d", code)
+	}
+
+	// project status --clear removes STATUS.md and commits deletion.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--clear"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status --clear failed: code=%d err=%s", code, stderr.String())
+	}
+	statusFile := filepath.Join(brainDir, "projects", "payments-api", "STATUS.md")
+	if _, err := os.Stat(statusFile); !os.IsNotExist(err) {
+		t.Fatalf("expected STATUS.md to be removed after --clear, stat err=%v", err)
+	}
+
+	// Save a local handoff, promote without --clear (keeps local file), then promote with --clear (removes local file).
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "Local handoff to promote", "--done", "Added tests", "--agent", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Saved local handoff") {
+		t.Fatalf("expected 'Saved local handoff' output, got: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "promote", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project promote failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "committed locally") {
+		t.Fatalf("expected promote to commit brain repo change, got: %s", stdout.String())
+	}
+	localMem := filepath.Join(projDir, ".relic", "memory.md")
+	if _, err := os.Stat(localMem); err != nil {
+		t.Fatalf("promote without --clear must keep .relic/memory.md: %v", err)
+	}
+	promotedBytes, err := os.ReadFile(statusFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(promotedBytes), "# Project Status: payments-api") || !strings.Contains(string(promotedBytes), "Local handoff to promote") {
+		t.Fatalf("unexpected promoted STATUS.md:\n%s", string(promotedBytes))
+	}
+
+	// Promote with --clear deletes .relic/memory.md.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "note", "--dir", projDir, "Final milestone check"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff note failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "promote", "--dir", projDir, "--clear"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project promote --clear failed: code=%d err=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(localMem); !os.IsNotExist(err) {
+		t.Fatalf("promote --clear must delete .relic/memory.md, stat err=%v", err)
+	}
+	promotedBytes, err = os.ReadFile(statusFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(promotedBytes), "Final milestone check") {
+		t.Fatalf("expected updated promoted STATUS.md:\n%s", string(promotedBytes))
+	}
+	lastCommit := runTestGitOutput(t, brainDir, "log", "-1", "--pretty=%s")
+	if !strings.Contains(lastCommit, "promote local handoff") {
+		t.Fatalf("expected brain repo commit for promote, got %q", lastCommit)
+	}
+
+	// clear-status subcommand works as alias for status --clear.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "clear-status", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project clear-status failed: code=%d err=%s", code, stderr.String())
+	}
+	if _, err := os.Stat(statusFile); !os.IsNotExist(err) {
+		t.Fatalf("expected STATUS.md removed by clear-status")
+	}
+}
+
+func TestMCP_ToolMetadataDistinguishesLocalHandoffAndSharedContext(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	listTools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools error: %v", err)
+	}
+
+	byName := make(map[string]*mcp.Tool, len(listTools.Tools))
+	for _, tool := range listTools.Tools {
+		byName[tool.Name] = tool
+	}
+
+	for _, name := range []string{"get_project_memory", "save_project_memory"} {
+		tool := byName[name]
+		if tool == nil {
+			t.Fatalf("missing tool %q", name)
+		}
+		if !strings.Contains(strings.ToLower(tool.Description), "local handoff") || !strings.Contains(tool.Description, ".relic/memory.md") {
+			t.Errorf("%s description should mention local handoff and .relic/memory.md, got: %q", name, tool.Description)
+		}
+	}
+
+	for _, name := range []string{"list_projects", "get_project_context", "save_project_context"} {
+		tool := byName[name]
+		if tool == nil {
+			t.Fatalf("missing tool %q", name)
+		}
+		if !strings.Contains(strings.ToLower(tool.Description), "shared project context") || !strings.Contains(tool.Description, "projects/<project>/") {
+			t.Errorf("%s description should mention shared project context and projects/<project>/, got: %q", name, tool.Description)
+		}
+	}
+
+	getCtx := byName["get_project_context"]
+	if !strings.Contains(getCtx.Description, "include_brain") || !strings.Contains(getCtx.Description, "relic project export") {
+		t.Errorf("get_project_context description should explain include_brain default vs relic project export, got: %q", getCtx.Description)
+	}
+
+	saveCtx := byName["save_project_context"]
+	if !strings.Contains(saveCtx.Description, "status_decisions") || !strings.Contains(saveCtx.Description, "DECISIONS.md") {
+		t.Errorf("save_project_context description should distinguish status_decisions vs DECISIONS.md, got: %q", saveCtx.Description)
+	}
+
+	cancel()
+	<-serverErr
+}

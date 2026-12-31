@@ -58,44 +58,44 @@ type replaceStyleRuleInput struct {
 }
 
 type getProjectMemoryInput struct {
-	ProjectDir string `json:"project_dir,omitempty" jsonschema:"Optional project directory path (defaults to current working directory)"`
+	ProjectDir string `json:"project_dir,omitempty" jsonschema:"Optional repository directory path containing the local handoff file .relic/memory.md (defaults to current working directory)"`
 }
 
 type saveProjectMemoryInput struct {
-	ProjectDir string   `json:"project_dir,omitempty" jsonschema:"Optional project directory path (defaults to current working directory)"`
-	Goal       string   `json:"goal,omitempty" jsonschema:"Current task or goal for the next agent to resume"`
-	Decisions  []string `json:"decisions,omitempty" jsonschema:"Key architectural or implementation decisions made so far"`
+	ProjectDir string   `json:"project_dir,omitempty" jsonschema:"Optional repository directory path where local handoff .relic/memory.md is written (defaults to current working directory)"`
+	Goal       string   `json:"goal,omitempty" jsonschema:"Current task or goal for the local handoff snapshot"`
+	Decisions  []string `json:"decisions,omitempty" jsonschema:"Session decisions written to local handoff .relic/memory.md (unlike save_project_context, this does not write to brain-backed DECISIONS.md)"`
 	Completed  []string `json:"completed,omitempty" jsonschema:"Completed steps so the next agent does not redo work"`
 	NextSteps  []string `json:"next_steps,omitempty" jsonschema:"Concrete next steps to execute next"`
 	Blockers   []string `json:"blockers,omitempty" jsonschema:"Open blockers, failing tests, or edge cases to watch"`
-	Agent      string   `json:"agent,omitempty" jsonschema:"Agent saving this handoff (e.g. antigravity, claude, cursor, codex)"`
+	Agent      string   `json:"agent,omitempty" jsonschema:"Agent saving this local handoff (e.g. antigravity, claude, cursor, codex)"`
 	Track      bool     `json:"track,omitempty" jsonschema:"If true, do not add .relic/memory.md to .git/info/exclude"`
 }
 
 type getProjectContextInput struct {
-	Project      string `json:"project,omitempty" jsonschema:"Optional project slug under projects/<project>/ in the Relic brain (auto-detected from git origin or folder name if omitted)"`
+	Project      string `json:"project,omitempty" jsonschema:"Optional project slug under brain-backed shared project context projects/<project>/ (auto-detected from git origin or folder name if omitted)"`
 	ProjectDir   string `json:"project_dir,omitempty" jsonschema:"Optional local project directory used to auto-detect the project slug"`
-	File         string `json:"file,omitempty" jsonschema:"Optional single file to load: status, plan, decisions, or style"`
-	IncludeBrain bool   `json:"include_brain,omitempty" jsonschema:"Set true to prepend global AGENTS.md and STYLE.md (defaults to false for MCP)"`
+	File         string `json:"file,omitempty" jsonschema:"Optional single file to load from shared project context: status, plan, decisions, or style"`
+	IncludeBrain bool   `json:"include_brain,omitempty" jsonschema:"Set true to prepend global AGENTS.md and STYLE.md (defaults to false in MCP so agents can call get_style separately, unlike CLI 'relic project export' which includes global brain rules by default)"`
 	Source       string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
 	Branch       string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 	Refresh      bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
 }
 
 type saveProjectContextInput struct {
-	Project         string   `json:"project,omitempty" jsonschema:"Optional project slug under projects/<project>/ (auto-detected if omitted)"`
+	Project         string   `json:"project,omitempty" jsonschema:"Optional project slug under brain-backed shared project context projects/<project>/ (auto-detected if omitted)"`
 	ProjectDir      string   `json:"project_dir,omitempty" jsonschema:"Optional local project directory for slug and branch detection"`
-	Goal            string   `json:"goal,omitempty" jsonschema:"Current goal for STATUS.md"`
-	StatusDecisions []string `json:"status_decisions,omitempty" jsonschema:"Decisions & Context bullets for STATUS.md"`
-	Completed       []string `json:"completed,omitempty" jsonschema:"Completed So Far bullets for STATUS.md"`
-	NextSteps       []string `json:"next_steps,omitempty" jsonschema:"Next Steps bullets for STATUS.md"`
-	Blockers        []string `json:"blockers,omitempty" jsonschema:"Blockers & Notes bullets for STATUS.md"`
-	Decisions       []string `json:"decisions,omitempty" jsonschema:"Timestamped decisions to append to DECISIONS.md"`
-	Plan            string   `json:"plan,omitempty" jsonschema:"Markdown content for PLAN.md (replaces by default, or appends when plan_append is true)"`
+	Goal            string   `json:"goal,omitempty" jsonschema:"Current goal for projects/<project>/STATUS.md"`
+	StatusDecisions []string `json:"status_decisions,omitempty" jsonschema:"Decisions & Context bullets for projects/<project>/STATUS.md (use 'decisions' instead to append to the permanent DECISIONS.md log)"`
+	Completed       []string `json:"completed,omitempty" jsonschema:"Completed So Far bullets for projects/<project>/STATUS.md"`
+	NextSteps       []string `json:"next_steps,omitempty" jsonschema:"Next Steps bullets for projects/<project>/STATUS.md"`
+	Blockers        []string `json:"blockers,omitempty" jsonschema:"Blockers & Notes bullets for projects/<project>/STATUS.md"`
+	Decisions       []string `json:"decisions,omitempty" jsonschema:"Timestamped permanent decisions appended to projects/<project>/DECISIONS.md (use 'status_decisions' instead for STATUS.md)"`
+	Plan            string   `json:"plan,omitempty" jsonschema:"Markdown content for projects/<project>/PLAN.md (replaces by default, or appends when plan_append is true)"`
 	PlanAppend      bool     `json:"plan_append,omitempty" jsonschema:"When true, append plan content to existing PLAN.md instead of replacing"`
 	StyleRules      []string `json:"style_rules,omitempty" jsonschema:"Single-line project-specific coding style rules to append to projects/<project>/STYLE.md"`
 	StyleSection    string   `json:"style_section,omitempty" jsonschema:"Optional section heading for style_rules (default General)"`
-	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
+	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this shared project context update (e.g. antigravity, claude, cursor, codex)"`
 }
 
 func runMCP(args []string, stderr io.Writer) int {
@@ -249,7 +249,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_project_memory",
-		Description: "Load the current project's cross-agent handoff memory (.relic/memory.md) so you can seamlessly resume work from another coding agent.",
+		Description: "Load the local handoff file (.relic/memory.md) in the current repository for fast, untracked session handoffs. Use get_project_context for Git-versioned shared project context under projects/<project>/.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectMemoryInput) (*mcp.CallToolResult, any, error) {
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
@@ -260,14 +260,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			return nil, nil, err
 		}
 		if !exists {
-			return textResult(fmt.Sprintf("No project memory found at %s.", memory.Path(dir))), nil, nil
+			return textResult(fmt.Sprintf("No local handoff found at %s.", memory.Path(dir))), nil, nil
 		}
 		return textResult(content), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_projects",
-		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
+		Description: "List Git-versioned shared project context folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
 		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
 		if err != nil {
@@ -290,7 +290,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_project_context",
-		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
+		Description: "Load Git-versioned shared project context (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain. Defaults include_brain to false so MCP agents can fetch global rules separately via get_style (unlike CLI 'relic project export', which includes global brain rules by default). Use get_project_memory for local .relic/memory.md handoffs.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
 		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
 		if err != nil {
@@ -309,7 +309,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			return nil, nil, err
 		}
 		if !exists || !ctx.HasContent() {
-			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
+			return textResult(fmt.Sprintf("No shared project context found for %q in brain %q.", slug, entry.Name)), nil, nil
 		}
 		if strings.TrimSpace(in.File) != "" {
 			filename, content, fileErr := ctx.FileContent(in.File)
@@ -396,7 +396,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_memory",
-		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (hidden in .git/info/exclude by default) so another coding agent can resume seamlessly.",
+		Description: "Save a local handoff snapshot to .relic/memory.md in the current repository (hidden in .git/info/exclude by default, not committed to the brain repo). Use save_project_context to persist Git-versioned shared project context under projects/<project>/.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
@@ -423,12 +423,12 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 				note = "saved (hidden via .git/info/exclude)"
 			}
 		}
-		return textResult(fmt.Sprintf("Project memory %s at %s.", note, savedPath)), nil, nil
+		return textResult(fmt.Sprintf("Local handoff %s at %s.", note, savedPath)), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_project_context",
-		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
+		Description: "Update Git-versioned shared project context under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally. Use status_decisions for STATUS.md and decisions for the append-only DECISIONS.md log. Use save_project_memory for local .relic/memory.md handoffs.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {

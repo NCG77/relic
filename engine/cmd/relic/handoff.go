@@ -85,7 +85,7 @@ func runHandoffShow(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !exists {
-		fmt.Fprintf(stdout, "No project memory saved in %s.\nRun `relic handoff save --goal \"...\" --next \"...\"` to create one.\n", memory.Path(dir))
+		fmt.Fprintf(stdout, "No local handoff saved in %s.\nRun `relic handoff save --goal \"...\" --next \"...\"` to create one.\n", memory.Path(dir))
 		return 0
 	}
 	fmt.Fprint(stdout, content)
@@ -323,32 +323,32 @@ func runHandoffClear(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !removed {
-		fmt.Fprintln(stdout, "No project memory file found to clear.")
+		fmt.Fprintln(stdout, "No local handoff file found to clear.")
 		return 0
 	}
-	fmt.Fprintf(stdout, "Cleared project memory: %s\n", memory.Path(dir))
+	fmt.Fprintf(stdout, "Cleared local handoff: %s\n", memory.Path(dir))
 	return 0
 }
 
 func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stderr io.Writer) int {
 	if track {
 		_, _ = memory.RemoveGitExclude(dir)
-		fmt.Fprintf(stdout, "Saved project memory (tracked in git): %s\n", savedPath)
+		fmt.Fprintf(stdout, "Saved local handoff (tracked in git): %s\n", savedPath)
 	} else {
 		excluded, err := memory.EnsureGitExclude(dir)
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: saved memory, but failed to update .git/info/exclude: %v\n", err)
+			fmt.Fprintf(stderr, "warning: saved local handoff, but failed to update .git/info/exclude: %v\n", err)
 		} else if excluded {
-			fmt.Fprintf(stdout, "Saved project memory (hidden via .git/info/exclude): %s\n", savedPath)
+			fmt.Fprintf(stdout, "Saved local handoff (hidden via .git/info/exclude): %s\n", savedPath)
 		} else {
-			fmt.Fprintf(stdout, "Saved project memory: %s\n", savedPath)
+			fmt.Fprintf(stdout, "Saved local handoff: %s\n", savedPath)
 		}
 	}
 
 	if doSync {
 		_, brain, err := resolveBrain("", "", false)
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: memory saved, but sync skipped: %v\n", err)
+			fmt.Fprintf(stderr, "warning: local handoff saved, but sync skipped: %v\n", err)
 			return 0
 		}
 		res, err := syncer.Sync(brain, syncer.Options{
@@ -357,10 +357,13 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 			Agents:    syncer.DefaultAgents,
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "warning: memory saved, but sync failed: %v\n", err)
+			fmt.Fprintf(stderr, "warning: local handoff saved, but sync failed: %v\n", err)
 			return 0
 		}
-		fmt.Fprintf(stdout, "Synced project memory into %d agent instruction file(s).\n", len(res.InstructionFiles))
+		fmt.Fprintf(stdout, "Synced local handoff into %d agent instruction file(s).\n", len(res.InstructionFiles))
+		for _, notice := range res.Notices {
+			fmt.Fprintf(stdout, "note: %s\n", notice)
+		}
 	}
 	return 0
 }
