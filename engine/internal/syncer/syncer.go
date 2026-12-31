@@ -13,6 +13,8 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/memory"
+	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -69,15 +71,17 @@ var blockedScriptExts = map[string]bool{
 
 // Options configures how a brain is synced or unsynced across coding agent directories.
 type Options struct {
-	Scope        Scope
-	TargetDir    string
-	HomeDir      string
-	Agents       []Agent
-	Profile      string
-	Exclude      bool
-	Force        bool
-	AllowScripts bool
-	DryRun       bool
+	Scope           Scope
+	TargetDir       string
+	HomeDir         string
+	Agents          []Agent
+	Profile         string
+	ProjectName     string
+	NoProjectMemory bool
+	Exclude         bool
+	Force           bool
+	AllowScripts    bool
+	DryRun          bool
 }
 
 // Result summarizes all instruction files, skill directories, and skipped entries from Sync.
@@ -258,6 +262,49 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 
 	skills := selectSkills(brain.Skills, opts.Profile)
 	combined := brain.CombinedInstructions()
+	if scope == ScopeProject {
+		projectDir := opts.TargetDir
+		if strings.TrimSpace(projectDir) == "" {
+			if cwd, wdErr := os.Getwd(); wdErr == nil {
+				projectDir = cwd
+			}
+		}
+		if strings.TrimSpace(projectDir) != "" {
+			if !opts.NoProjectMemory {
+				slug, slugErr := project.ResolveSlug(opts.ProjectName, projectDir)
+				if slugErr != nil {
+					if strings.TrimSpace(opts.ProjectName) != "" {
+						return nil, slugErr
+					}
+				} else {
+					projCtx, hasProj, projErr := project.Read(brain.Dir, slug)
+					if projErr != nil {
+						return nil, projErr
+					}
+					if hasProj && projCtx.HasContent() {
+						projText := strings.TrimSpace(project.RenderProject(projCtx))
+						if strings.TrimSpace(combined) != "" {
+							combined = strings.TrimRight(combined, "\n") + "\n\n---\n\n" + projText + "\n"
+						} else {
+							combined = projText + "\n"
+						}
+					}
+				}
+			}
+
+			memText, hasMem, memErr := memory.Read(projectDir)
+			if memErr != nil {
+				return nil, memErr
+			}
+			if hasMem && strings.TrimSpace(memText) != "" {
+				if strings.TrimSpace(combined) != "" {
+					combined = strings.TrimRight(combined, "\n") + "\n\n---\n\n" + strings.TrimSpace(memText) + "\n"
+				} else {
+					combined = strings.TrimSpace(memText) + "\n"
+				}
+			}
+		}
+	}
 	res := &Result{DryRun: opts.DryRun}
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)

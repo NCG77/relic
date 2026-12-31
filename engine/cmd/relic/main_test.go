@@ -217,7 +217,7 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	want := []string{"get_style", "list_skills", "load_profile", "load_skill"}
+	want := []string{"get_project_context", "get_project_memory", "get_style", "list_projects", "list_skills", "load_profile", "load_skill"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("read-only MCP tools = %v, want %v", names, want)
 	}
@@ -227,6 +227,18 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 		Arguments: map[string]any{"rule": "Should fail in read-only mode."},
 	}); err == nil {
 		t.Fatal("expected save_style_rule to be rejected when allowWrites=false")
+	}
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "save_project_memory",
+		Arguments: map[string]any{"goal": "Should fail in read-only mode."},
+	}); err == nil {
+		t.Fatal("expected save_project_memory to be rejected when allowWrites=false")
+	}
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "save_project_context",
+		Arguments: map[string]any{"project": "demo", "goal": "Should fail in read-only mode."},
+	}); err == nil {
+		t.Fatal("expected save_project_context to be rejected when allowWrites=false")
 	}
 
 	cancel()
@@ -295,6 +307,67 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 	})
 	if err != nil || len(forgetRes.Content) == 0 || !strings.Contains(forgetRes.Content[0].(*mcp.TextContent).Text, "Removed") {
 		t.Fatalf("forget_style_rule failed: err=%v text=%q", err, firstMCPText(forgetRes))
+	}
+
+	projDir := t.TempDir()
+	runTestGit(t, projDir, "init")
+	saveMemRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_memory",
+		Arguments: map[string]any{
+			"project_dir": projDir,
+			"goal":        "Finish billing webhook",
+			"next_steps":  []string{"Add signature verification test"},
+			"agent":       "antigravity",
+		},
+	})
+	if err != nil || !strings.Contains(firstMCPText(saveMemRes), "hidden via .git/info/exclude") {
+		t.Fatalf("save_project_memory failed: err=%v text=%q", err, firstMCPText(saveMemRes))
+	}
+	getMemRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_memory",
+		Arguments: map[string]any{"project_dir": projDir},
+	})
+	if err != nil || !strings.Contains(firstMCPText(getMemRes), "Finish billing webhook") {
+		t.Fatalf("get_project_memory failed: err=%v text=%q", err, firstMCPText(getMemRes))
+	}
+
+	saveProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_project_context",
+		Arguments: map[string]any{
+			"project":     "billing-api",
+			"project_dir": projDir,
+			"goal":        "Complete Stripe retries",
+			"next_steps":  []string{"Add idempotency key check"},
+			"decisions":   []string{"Use exponential backoff with jitter"},
+			"plan":        "## Phase 1\n\n- Webhook retry queue",
+			"style_rules": []string{"Validate webhook signatures before parsing JSON."},
+			"agent":       "antigravity",
+		},
+	})
+	if err != nil || !strings.Contains(firstMCPText(saveProjRes), "local git commit") {
+		t.Fatalf("save_project_context failed: err=%v text=%q", err, firstMCPText(saveProjRes))
+	}
+	listProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_projects"})
+	if err != nil || !strings.Contains(firstMCPText(listProjRes), "billing-api") {
+		t.Fatalf("list_projects failed: err=%v text=%q", err, firstMCPText(listProjRes))
+	}
+	getProjRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "billing-api"},
+	})
+	projText := firstMCPText(getProjRes)
+	if err != nil || !strings.Contains(projText, "Complete Stripe retries") || !strings.Contains(projText, "exponential backoff") || !strings.Contains(projText, "Webhook retry queue") || !strings.Contains(projText, "Validate webhook signatures") {
+		t.Fatalf("get_project_context failed: err=%v text=%q", err, projText)
+	}
+	if strings.Contains(projText, "Personal Coding Style") {
+		t.Fatalf("get_project_context should omit brain rules by default:\n%s", projText)
+	}
+	getProjFullRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "billing-api", "include_brain": true},
+	})
+	if err != nil || !strings.Contains(firstMCPText(getProjFullRes), "Personal Coding Style") {
+		t.Fatalf("get_project_context include_brain=true failed: err=%v text=%q", err, firstMCPText(getProjFullRes))
 	}
 
 	cancel()
@@ -505,5 +578,139 @@ func TestRelativeStylePath_SymlinkedRepo(t *testing.T) {
 	}
 	if got := relativeStylePath(linkRoot, realStyle); got != "STYLE.md" {
 		t.Fatalf("relativeStylePath(%q, %q) = %q, want %q", linkRoot, realStyle, got, "STYLE.md")
+	}
+}
+
+func TestCLI_HandoffLifecycleAndSyncInjection(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "proj")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--dir", projDir, "--goal", "Migrate auth to JWT", "--done", "Added issuer", "--next", "Wire middleware", "--agent", "antigravity", "--sync"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save failed: code=%d err=%s", code, stderr.String())
+	}
+
+	agentsBytes, err := os.ReadFile(filepath.Join(projDir, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agentsBytes), "Migrate auth to JWT") {
+		t.Fatalf("expected synced AGENTS.md to include project memory:\n%s", string(agentsBytes))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "note", "--dir", projDir, "--section", "blockers", "--agent", "claude", "Rotate dev secret"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff note failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "show", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "Rotate dev secret") {
+		t.Fatalf("handoff show failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "clear", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff clear failed: code=%d err=%s", code, stderr.String())
+	}
+}
+
+func TestCLI_ProjectLifecycleAndExport(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "brain")
+	projDir := filepath.Join(t.TempDir(), "my-service")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, projDir, "init")
+
+	if code := run([]string{"project", "init", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project init failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "status", "--dir", projDir, "--goal", "Build API", "--done", "Scaffolded router", "--next", "Add auth", "--agent", "antigravity"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project status failed: code=%d err=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "committed locally") {
+		t.Fatalf("expected local commit confirmation, got: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "decide", "--dir", projDir, "--agent", "antigravity", "Use PostgreSQL for persistence"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project decide failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "plan", "--dir", projDir, "## Milestones\n\n- v1 launch"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project plan failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "add", "--dir", projDir, "--section", "Go", "Return explicit errors."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style add failed: code=%d err=%s", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "list", "--dir", projDir}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "* my-service") {
+		t.Fatalf("project list failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "export", "--dir", projDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project export failed: code=%d err=%s", code, stderr.String())
+	}
+	exported := stdout.String()
+	for _, want := range []string{"Personal Coding Style", "Build API", "Use PostgreSQL for persistence", "v1 launch", "Return explicit errors."} {
+		if !strings.Contains(exported, want) {
+			t.Fatalf("export missing %q:\n%s", want, exported)
+		}
+	}
+
+	outFile := filepath.Join(t.TempDir(), "handoff.md")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "export", "--dir", projDir, "--project-only", "--out", outFile}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project export --project-only --out failed: code=%d err=%s", code, stderr.String())
+	}
+	fileBytes, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fileBytes), "Personal Coding Style") || !strings.Contains(string(fileBytes), "Build API") {
+		t.Fatalf("unexpected --project-only export:\n%s", string(fileBytes))
 	}
 }

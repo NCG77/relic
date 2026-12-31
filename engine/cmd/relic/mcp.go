@@ -16,6 +16,8 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/memory"
+	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/style"
 )
@@ -53,6 +55,47 @@ type replaceStyleRuleInput struct {
 	OldMatch string `json:"old_match" jsonschema:"Exact rule text or unique substring identifying the STYLE.md rule to replace"`
 	NewRule  string `json:"new_rule" jsonschema:"Replacement single-line coding-style rule"`
 	Section  string `json:"section,omitempty" jsonschema:"Optional section heading to move the updated rule into"`
+}
+
+type getProjectMemoryInput struct {
+	ProjectDir string `json:"project_dir,omitempty" jsonschema:"Optional project directory path (defaults to current working directory)"`
+}
+
+type saveProjectMemoryInput struct {
+	ProjectDir string   `json:"project_dir,omitempty" jsonschema:"Optional project directory path (defaults to current working directory)"`
+	Goal       string   `json:"goal,omitempty" jsonschema:"Current task or goal for the next agent to resume"`
+	Decisions  []string `json:"decisions,omitempty" jsonschema:"Key architectural or implementation decisions made so far"`
+	Completed  []string `json:"completed,omitempty" jsonschema:"Completed steps so the next agent does not redo work"`
+	NextSteps  []string `json:"next_steps,omitempty" jsonschema:"Concrete next steps to execute next"`
+	Blockers   []string `json:"blockers,omitempty" jsonschema:"Open blockers, failing tests, or edge cases to watch"`
+	Agent      string   `json:"agent,omitempty" jsonschema:"Agent saving this handoff (e.g. antigravity, claude, cursor, codex)"`
+	Track      bool     `json:"track,omitempty" jsonschema:"If true, do not add .relic/memory.md to .git/info/exclude"`
+}
+
+type getProjectContextInput struct {
+	Project      string `json:"project,omitempty" jsonschema:"Optional project slug under projects/<project>/ in the Relic brain (auto-detected from git origin or folder name if omitted)"`
+	ProjectDir   string `json:"project_dir,omitempty" jsonschema:"Optional local project directory used to auto-detect the project slug"`
+	File         string `json:"file,omitempty" jsonschema:"Optional single file to load: status, plan, decisions, or style"`
+	IncludeBrain bool   `json:"include_brain,omitempty" jsonschema:"Set true to prepend global AGENTS.md and STYLE.md (defaults to false for MCP)"`
+	Source       string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
+	Branch       string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
+	Refresh      bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
+}
+
+type saveProjectContextInput struct {
+	Project         string   `json:"project,omitempty" jsonschema:"Optional project slug under projects/<project>/ (auto-detected if omitted)"`
+	ProjectDir      string   `json:"project_dir,omitempty" jsonschema:"Optional local project directory for slug and branch detection"`
+	Goal            string   `json:"goal,omitempty" jsonschema:"Current goal for STATUS.md"`
+	StatusDecisions []string `json:"status_decisions,omitempty" jsonschema:"Decisions & Context bullets for STATUS.md"`
+	Completed       []string `json:"completed,omitempty" jsonschema:"Completed So Far bullets for STATUS.md"`
+	NextSteps       []string `json:"next_steps,omitempty" jsonschema:"Next Steps bullets for STATUS.md"`
+	Blockers        []string `json:"blockers,omitempty" jsonschema:"Blockers & Notes bullets for STATUS.md"`
+	Decisions       []string `json:"decisions,omitempty" jsonschema:"Timestamped decisions to append to DECISIONS.md"`
+	Plan            string   `json:"plan,omitempty" jsonschema:"Markdown content for PLAN.md (replaces by default, or appends when plan_append is true)"`
+	PlanAppend      bool     `json:"plan_append,omitempty" jsonschema:"When true, append plan content to existing PLAN.md instead of replacing"`
+	StyleRules      []string `json:"style_rules,omitempty" jsonschema:"Single-line project-specific coding style rules to append to projects/<project>/STYLE.md"`
+	StyleSection    string   `json:"style_section,omitempty" jsonschema:"Optional section heading for style_rules (default General)"`
+	Agent           string   `json:"agent,omitempty" jsonschema:"Agent saving this update (e.g. antigravity, claude, cursor, codex)"`
 }
 
 func runMCP(args []string, stderr io.Writer) int {
@@ -202,6 +245,83 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		return textResult(b.String()), nil, nil
 	})
 
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_project_memory",
+		Description: "Load the current project's cross-agent handoff memory (.relic/memory.md) so you can seamlessly resume work from another coding agent.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+		dir, err := resolveProjectDir(in.ProjectDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		content, exists, err := memory.Read(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !exists {
+			return textResult(fmt.Sprintf("No project memory found at %s.", memory.Path(dir))), nil, nil
+		}
+		return textResult(content), nil, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_projects",
+		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		slugs, err := project.List(brain.Dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(slugs) == 0 {
+			return textResult(fmt.Sprintf("No projects found in brain %q.", entry.Name)), nil, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "# Projects in %s\n\n", entry.Name)
+		for _, slug := range slugs {
+			fmt.Fprintf(&b, "- `%s`\n", slug)
+		}
+		return textResult(b.String()), nil, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_project_context",
+		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		dir, err := resolveProjectDir(in.ProjectDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		slug, err := project.ResolveSlug(in.Project, dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx, exists, err := project.Read(brain.Dir, slug)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !exists || !ctx.HasContent() {
+			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
+		}
+		if strings.TrimSpace(in.File) != "" {
+			filename, content, fileErr := ctx.FileContent(in.File)
+			if fileErr != nil {
+				return nil, nil, fileErr
+			}
+			if strings.TrimSpace(content) == "" {
+				return textResult(fmt.Sprintf("%s is empty for project %q.", filename, slug)), nil, nil
+			}
+			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
+		}
+		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, in.IncludeBrain)), nil, nil
+	})
+
 	if !allowWrites {
 		return server
 	}
@@ -272,6 +392,134 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		return textResult(msg), nil, nil
 	})
 
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "save_project_memory",
+		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (hidden in .git/info/exclude by default) so another coding agent can resume seamlessly.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+		dir, err := resolveProjectDir(in.ProjectDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		savedPath, err := memory.Save(dir, memory.Entry{
+			Goal:      in.Goal,
+			Decisions: in.Decisions,
+			Completed: in.Completed,
+			NextSteps: in.NextSteps,
+			Blockers:  in.Blockers,
+			Agent:     in.Agent,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		note := "saved (tracked)"
+		if in.Track {
+			_, _ = memory.RemoveGitExclude(dir)
+		} else {
+			if _, exErr := memory.EnsureGitExclude(dir); exErr != nil {
+				note = fmt.Sprintf("saved (git exclude warning: %v)", exErr)
+			} else {
+				note = "saved (hidden via .git/info/exclude)"
+			}
+		}
+		return textResult(fmt.Sprintf("Project memory %s at %s.", note, savedPath)), nil, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "save_project_context",
+		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		dir, err := resolveProjectDir(in.ProjectDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		slug, err := project.ResolveSlug(in.Project, dir)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		var changedFiles []string
+		var styleWarnings []string
+
+		hasStatus := strings.TrimSpace(in.Goal) != "" ||
+			len(in.StatusDecisions) > 0 ||
+			len(in.Completed) > 0 ||
+			len(in.NextSteps) > 0 ||
+			len(in.Blockers) > 0
+		if hasStatus {
+			p, sErr := project.SaveStatus(brain.Dir, slug, memory.Entry{
+				Goal:      in.Goal,
+				Decisions: in.StatusDecisions,
+				Completed: in.Completed,
+				NextSteps: in.NextSteps,
+				Blockers:  in.Blockers,
+				Agent:     in.Agent,
+			}, dir)
+			if sErr != nil {
+				return nil, nil, sErr
+			}
+			changedFiles = append(changedFiles, p)
+		}
+
+		for _, dec := range in.Decisions {
+			p, added, dErr := project.AppendDecision(brain.Dir, slug, dec, in.Agent)
+			if dErr != nil {
+				return nil, nil, dErr
+			}
+			if added {
+				changedFiles = append(changedFiles, p)
+			}
+		}
+
+		if strings.TrimSpace(in.Plan) != "" {
+			p, pErr := project.SavePlan(brain.Dir, slug, in.Plan, in.PlanAppend)
+			if pErr != nil {
+				return nil, nil, pErr
+			}
+			changedFiles = append(changedFiles, p)
+		}
+
+		if len(in.StyleRules) > 0 {
+			section := strings.TrimSpace(in.StyleSection)
+			if section == "" {
+				section = "General"
+			}
+			var lastStylePath string
+			for _, rule := range in.StyleRules {
+				p, added, rErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
+				if rErr != nil {
+					return nil, nil, rErr
+				}
+				lastStylePath = p
+				if added {
+					changedFiles = append(changedFiles, p)
+				}
+			}
+			if lastStylePath != "" {
+				if updated, readErr := os.ReadFile(lastStylePath); readErr == nil {
+					styleWarnings = style.CheckBudget(string(updated))
+				}
+			}
+		}
+
+		if len(changedFiles) == 0 {
+			if !hasStatus && len(in.Decisions) == 0 && strings.TrimSpace(in.Plan) == "" && len(in.StyleRules) == 0 {
+				return nil, nil, errors.New("provide at least one status field, decisions, plan, or style_rules to save")
+			}
+			return textResult(fmt.Sprintf("No new changes needed for project %q (entries already present).", slug)), nil, nil
+		}
+
+		rels := relativePaths(entry.LocalPath, changedFiles)
+		msg := commitProjectForMCP(entry, rels, "project("+slug+"): update memory", fmt.Sprintf("Updated project %q (%s)", slug, strings.Join(rels, ", ")))
+		if len(styleWarnings) > 0 {
+			msg += " Budget warning: " + strings.Join(styleWarnings, " ")
+		}
+		return textResult(msg), nil, nil
+	})
+
 	return server
 }
 
@@ -323,7 +571,11 @@ func relativeStylePath(repoRoot, stylePath string) string {
 
 func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
 	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
-	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
+	return commitProjectForMCP(entry, []string{relStyle}, commitMsg, summary)
+}
+
+func commitProjectForMCP(entry *config.BrainEntry, relPaths []string, commitMsg, summary string) string {
+	committed, commitErr := gitops.CommitFiles(entry.LocalPath, relPaths, commitMsg)
 	if commitErr != nil {
 		return fmt.Sprintf("%s (git commit warning: %v).", summary, commitErr)
 	}

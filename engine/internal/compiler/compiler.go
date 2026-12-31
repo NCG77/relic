@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -17,9 +18,10 @@ type CompileResult struct {
 	BrainFull    string
 	LLMsTxt      string
 	ProfileFiles map[string]string
+	ProjectFiles map[string]string
 }
 
-// Compile validates brainDir and writes brain-full.md, llms.txt, and profiles/*.md into outDir.
+// Compile validates brainDir and writes brain-full.md, llms.txt (including ## Projects when non-empty projects exist), profiles/*.md, and projects/*.md into outDir.
 func Compile(brainDir, outDir string) (*CompileResult, error) {
 	if strings.TrimSpace(outDir) == "" {
 		outDir = "dist"
@@ -57,12 +59,6 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		return nil, fmt.Errorf("write %q: %w", brainFullPath, err)
 	}
 
-	llmsTxtContent := renderLLMsTxt(brain, profileNames)
-	llmsTxtPath := filepath.Join(outDir, "llms.txt")
-	if err := os.WriteFile(llmsTxtPath, []byte(llmsTxtContent), 0o644); err != nil {
-		return nil, fmt.Errorf("write %q: %w", llmsTxtPath, err)
-	}
-
 	profileFiles := make(map[string]string, len(profileNames))
 	if len(profileNames) > 0 {
 		profilesDir := filepath.Join(outDir, "profiles")
@@ -79,12 +75,49 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		}
 	}
 
+	projectSlugs, err := project.List(brain.Dir)
+	if err != nil {
+		return nil, err
+	}
+	projectFiles := make(map[string]string, len(projectSlugs))
+	var compiledProjects []string
+	if len(projectSlugs) > 0 {
+		projectsOutDir := filepath.Join(outDir, "projects")
+		for _, slug := range projectSlugs {
+			projCtx, exists, readErr := project.Read(brain.Dir, slug)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if !exists || !projCtx.HasContent() {
+				continue
+			}
+			if err := os.MkdirAll(projectsOutDir, 0o755); err != nil {
+				return nil, fmt.Errorf("create projects output directory %q: %w", projectsOutDir, err)
+			}
+			bundle := project.RenderBundle(combinedInstructions, projCtx, true)
+			outPath := filepath.Join(projectsOutDir, slug+".md")
+			if err := os.WriteFile(outPath, []byte(bundle), 0o644); err != nil {
+				return nil, fmt.Errorf("write %q: %w", outPath, err)
+			}
+			projectFiles[slug] = outPath
+			compiledProjects = append(compiledProjects, slug)
+		}
+	}
+	sort.Strings(compiledProjects)
+
+	llmsTxtContent := renderLLMsTxt(brain, profileNames, compiledProjects)
+	llmsTxtPath := filepath.Join(outDir, "llms.txt")
+	if err := os.WriteFile(llmsTxtPath, []byte(llmsTxtContent), 0o644); err != nil {
+		return nil, fmt.Errorf("write %q: %w", llmsTxtPath, err)
+	}
+
 	return &CompileResult{
 		Brain:        brain,
 		OutDir:       outDir,
 		BrainFull:    brainFullPath,
 		LLMsTxt:      llmsTxtPath,
 		ProfileFiles: profileFiles,
+		ProjectFiles: projectFiles,
 	}, nil
 }
 
@@ -133,7 +166,7 @@ func renderCompiledBundle(agentsMD string, skills []*skill.Skill) string {
 	return b.String()
 }
 
-func renderLLMsTxt(brain *skill.Brain, profileNames []string) string {
+func renderLLMsTxt(brain *skill.Brain, profileNames, projectNames []string) string {
 	title, summary := extractTitleAndSummary(brain.AgentsMD)
 
 	var b strings.Builder
@@ -168,6 +201,13 @@ func renderLLMsTxt(brain *skill.Brain, profileNames []string) string {
 		b.WriteString("\n## Profiles\n\n")
 		for _, profile := range profileNames {
 			fmt.Fprintf(&b, "- [%s](profiles/%s.md): Compiled instructions for the %s profile\n", profile, profile, profile)
+		}
+	}
+
+	if len(projectNames) > 0 {
+		b.WriteString("\n## Projects\n\n")
+		for _, proj := range projectNames {
+			fmt.Fprintf(&b, "- [%s](projects/%s.md): Full handoff bundle (brain + project memory) for %s\n", proj, proj, proj)
 		}
 	}
 

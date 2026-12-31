@@ -48,6 +48,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSync(args[1:], stdout, stderr)
 	case "unsync":
 		return runUnsync(args[1:], stdout, stderr)
+	case "handoff", "memory":
+		return runHandoff(args[1:], stdout, stderr)
+	case "project", "proj":
+		return runProject(args[1:], stdout, stderr)
 	case "learn":
 		return runLearn(args[1:], stdout, stderr)
 	case "forget":
@@ -253,7 +257,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -415,8 +419,17 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			opts.AllowScripts = true
 		case arg == "--dry-run":
 			opts.DryRun = true
+		case arg == "--no-project-memory":
+			opts.NoProjectMemory = true
 		case arg == "--refresh":
 			forceRefresh = true
+		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
+			val, nextIdx, err := readFlagValue(args, i, "--project-name")
+			if err != nil {
+				return opts, "", "", false, false, err
+			}
+			i = nextIdx
+			opts.ProjectName = val
 		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
 			val, nextIdx, err := readFlagValue(args, i, "--agents")
 			if err != nil {
@@ -773,6 +786,12 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  - %s\n", s.Name)
 		}
 	}
+	if len(brain.ProjectNames) > 0 {
+		fmt.Fprintf(stdout, "Projects (%d):\n", len(brain.ProjectNames))
+		for _, p := range brain.ProjectNames {
+			fmt.Fprintf(stdout, "  - %s\n", p)
+		}
+	}
 	return 0
 }
 
@@ -817,7 +836,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD))
+	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
 	printBudgetWarnings(stderr, brain.StyleMD)
 	return 0
 }
@@ -865,6 +884,14 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	sort.Strings(profiles)
 	for _, profile := range profiles {
 		fmt.Fprintf(stdout, "  - %s (%s)\n", res.ProfileFiles[profile], profile)
+	}
+	projects := make([]string, 0, len(res.ProjectFiles))
+	for slug := range res.ProjectFiles {
+		projects = append(projects, slug)
+	}
+	sort.Strings(projects)
+	for _, slug := range projects {
+		fmt.Fprintf(stdout, "  - %s (project: %s)\n", res.ProjectFiles[slug], slug)
 	}
 	return 0
 }
@@ -944,8 +971,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
+	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
+	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)

@@ -355,6 +355,85 @@ func loadTestBrain(t *testing.T, files map[string]string) *skill.Brain {
 	return brain
 }
 
+func TestSync_InjectsSharedProjectMemoryAndOptOut(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+	brainDir := t.TempDir()
+	writeTestFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Global Rules\n")
+	writeTestFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+	writeTestFile(t, filepath.Join(brainDir, "projects", "my-proj", "STATUS.md"), "# Project Status: my-proj\n\nResume OAuth flow.\n")
+	writeTestFile(t, filepath.Join(brainDir, "projects", "my-proj", "STYLE.md"), "# Project Code Style: my-proj\n\n- Use zod schemas.\n")
+
+	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	if err != nil || len(valErrs) > 0 {
+		t.Fatalf("ValidateBrainDir failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	projDir := filepath.Join(t.TempDir(), "my-proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(projDir, ".relic", "memory.md"), "# Project Memory & Handoff\n\n## Current Goal\n\nLocal note.\n")
+
+	if _, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: projDir,
+		Agents:    []Agent{AgentClaude, AgentCodex},
+	}); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+
+	claudeMD, err := os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(claudeMD)
+	globalIdx := strings.Index(text, "# Global Rules")
+	projIdx := strings.Index(text, "Resume OAuth flow.")
+	localIdx := strings.Index(text, "Local note.")
+	if globalIdx < 0 || projIdx < 0 || localIdx < 0 || !(globalIdx < projIdx && projIdx < localIdx) {
+		t.Fatalf("expected order global < shared project < local memory:\n%s", text)
+	}
+
+	if _, err := Sync(brain, Options{
+		Scope:           ScopeProject,
+		TargetDir:       projDir,
+		Agents:          []Agent{AgentClaude},
+		NoProjectMemory: true,
+	}); err != nil {
+		t.Fatalf("Sync with NoProjectMemory failed: %v", err)
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(claudeMD), "Resume OAuth flow.") {
+		t.Fatalf("expected NoProjectMemory to omit brain project memory:\n%s", string(claudeMD))
+	}
+	if !strings.Contains(string(claudeMD), "Local note.") {
+		t.Fatalf("expected local .relic/memory.md to remain synced:\n%s", string(claudeMD))
+	}
+
+	altDir := filepath.Join(t.TempDir(), "other-folder")
+	if err := os.MkdirAll(altDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(brain, Options{
+		Scope:       ScopeProject,
+		TargetDir:   altDir,
+		Agents:      []Agent{AgentClaude},
+		ProjectName: "my-proj",
+	}); err != nil {
+		t.Fatalf("Sync with ProjectName override failed: %v", err)
+	}
+	altMD, err := os.ReadFile(filepath.Join(altDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(altMD), "Use zod schemas.") {
+		t.Fatalf("expected ProjectName override to inject my-proj:\n%s", string(altMD))
+	}
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

@@ -155,6 +155,38 @@ func TestCompile_RejectsInvalidBrain(t *testing.T) {
 	}
 }
 
+func TestCompile_GeneratesProjectBundles(t *testing.T) {
+	brainDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "dist")
+	writeFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Acme Brain\n\nStandards.\n")
+	writeFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+	writeFile(t, filepath.Join(brainDir, "projects", "demo-app", "STATUS.md"), "# Project Status: demo-app\n\nFinish billing.\n")
+
+	res, err := Compile(brainDir, outDir)
+	if err != nil {
+		t.Fatalf("Compile() error: %v", err)
+	}
+	projPath, ok := res.ProjectFiles["demo-app"]
+	if !ok {
+		t.Fatalf("expected ProjectFiles[demo-app], got %+v", res.ProjectFiles)
+	}
+	projBytes, err := os.ReadFile(projPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projText := string(projBytes)
+	if !strings.Contains(projText, "# Acme Brain") || !strings.Contains(projText, "Finish billing.") {
+		t.Fatalf("compiled project bundle missing brain or project content:\n%s", projText)
+	}
+	llmsBytes, err := os.ReadFile(res.LLMsTxt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(llmsBytes), "[demo-app](projects/demo-app.md)") {
+		t.Fatalf("llms.txt missing project link:\n%s", string(llmsBytes))
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

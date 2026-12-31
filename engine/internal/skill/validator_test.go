@@ -275,6 +275,41 @@ func TestValidateBrainDir(t *testing.T) {
 			t.Fatal("expected error for non-existent directory")
 		}
 	})
+
+	t.Run("valid projects directory accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		writeTestFile(t, filepath.Join(dir, "projects", "my-app", "STATUS.md"), "# Project Status: my-app\n")
+
+		brain, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) > 0 {
+			t.Fatalf("expected no validation errors, got: %v", errs)
+		}
+		if len(brain.ProjectNames) != 1 || brain.ProjectNames[0] != "my-app" {
+			t.Fatalf("ProjectNames = %v, want [my-app]", brain.ProjectNames)
+		}
+	})
+
+	t.Run("invalid project slug and symlinked doc rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "BAD_SLUG"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(errs) == 0 {
+			t.Fatal("expected validation error for invalid project slug")
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

@@ -22,6 +22,8 @@ const (
 var (
 	skillNamePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	profileSlugPattern = regexp.MustCompile(`^[a-z0-9]+([_-][a-z0-9]+)*$`)
+	projectSlugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$`)
+	projectDocFiles    = []string{"STATUS.md", "PLAN.md", "DECISIONS.md", "STYLE.md"}
 )
 
 // ValidationError describes a single Agent Skills Spec violation for a skill or brain.
@@ -50,14 +52,16 @@ func (e ValidationError) Error() string {
 	return e.Message
 }
 
-// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, and its skills.
+// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, and optional projects/.
 type Brain struct {
-	Dir        string
-	AgentsPath string
-	AgentsMD   string
-	StylePath  string
-	StyleMD    string
-	Skills     []*Skill
+	Dir          string
+	AgentsPath   string
+	AgentsMD     string
+	StylePath    string
+	StyleMD      string
+	ProjectsDir  string
+	ProjectNames []string
+	Skills       []*Skill
 }
 
 // CombinedInstructions returns AGENTS.md merged with STYLE.md (when present).
@@ -402,5 +406,116 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		return brain.Skills[i].Name < brain.Skills[j].Name
 	})
 
+	brain.ProjectsDir = filepath.Join(dir, "projects")
+	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
+	brain.ProjectNames = projNames
+	errs = append(errs, projErrs...)
+
 	return brain, errs, nil
+}
+
+func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
+	info, err := os.Lstat(projectsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, []ValidationError{{
+			File:    projectsDir,
+			Field:   "projects",
+			Message: fmt.Sprintf("cannot stat projects directory: %v", err),
+		}}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, []ValidationError{{
+			File:    projectsDir,
+			Field:   "projects",
+			Message: "projects directory must not be a symlink",
+		}}
+	}
+	if !info.IsDir() {
+		return nil, []ValidationError{{
+			File:    projectsDir,
+			Field:   "projects",
+			Message: "projects path must be a directory",
+		}}
+	}
+
+	entries, err := os.ReadDir(projectsDir)
+	if err != nil {
+		return nil, []ValidationError{{
+			File:    projectsDir,
+			Field:   "projects",
+			Message: fmt.Sprintf("cannot read projects directory: %v", err),
+		}}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	var names []string
+	var errs []ValidationError
+	for _, entry := range entries {
+		entryPath := filepath.Join(projectsDir, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "projects",
+				Message: "project entry must not be a symlink",
+			})
+			continue
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.Contains(name, "..") || !projectSlugPattern.MatchString(name) {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "projects",
+				Message: fmt.Sprintf("invalid project directory name %q", name),
+			})
+			continue
+		}
+		for _, doc := range projectDocFiles {
+			docPath := filepath.Join(entryPath, doc)
+			docInfo, statErr := os.Lstat(docPath)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					continue
+				}
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("cannot stat %s: %v", doc, statErr),
+				})
+				continue
+			}
+			if docInfo.Mode()&os.ModeSymlink != 0 {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("%s must not be a symlink", doc),
+				})
+				continue
+			}
+			if docInfo.IsDir() {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("%s must be a file, not a directory", doc),
+				})
+				continue
+			}
+			if docInfo.Size() > MaxMarkdownBytes {
+				errs = append(errs, ValidationError{
+					File:    docPath,
+					Field:   "projects",
+					Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", doc, MaxMarkdownBytes),
+				})
+			}
+		}
+		names = append(names, name)
+	}
+	return names, errs
 }
