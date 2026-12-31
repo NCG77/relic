@@ -14,7 +14,6 @@ import (
 	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
-	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/style"
 )
 
@@ -89,18 +88,19 @@ func runProjectList(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	entry, err := resolveBrainDir("", "", false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	slugs, err := project.List(brain.Dir)
+	brainDir := entry.EffectiveBrainDir()
+	slugs, err := project.List(brainDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	if len(slugs) == 0 {
-		fmt.Fprintf(stdout, "No projects found in %s.\nRun `relic project init` to create one.\n", project.Root(brain.Dir))
+		fmt.Fprintf(stdout, "No projects found in %s.\nRun `relic project init` to create one.\n", project.Root(brainDir))
 		return 0
 	}
 
@@ -111,7 +111,7 @@ func runProjectList(args []string, stdout, stderr io.Writer) int {
 		if slug == currentSlug {
 			marker = "*"
 		}
-		projDir, _ := project.Dir(brain.Dir, slug)
+		projDir, _ := project.Dir(brainDir, slug)
 		fmt.Fprintf(stdout, "%s %s (%s) -> %s\n", marker, slug, entry.Name, projDir)
 	}
 	return 0
@@ -150,19 +150,19 @@ func runProjectInit(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	entry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	entry, brainDir, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	_ = dir
 
-	created, err := project.Init(brain.Dir, slug)
+	created, err := project.Init(brainDir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	projDir, _ := project.Dir(brain.Dir, slug)
+	projDir, _ := project.Dir(brainDir, slug)
 	if len(created) == 0 {
 		fmt.Fprintf(stdout, "Project memory %q already initialized at %s\n", slug, projDir)
 		return 0
@@ -214,18 +214,18 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	_, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	ctx, exists, err := project.Read(brain.Dir, slug)
+	ctx, exists, err := project.Read(brainDir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	if !exists {
-		projDir, _ := project.Dir(brain.Dir, slug)
+		projDir, _ := project.Dir(brainDir, slug)
 		fmt.Fprintf(stdout, "No project memory found for %q (%s).\nRun `relic project init --project %s` to create it.\n", slug, projDir, slug)
 		return 0
 	}
@@ -282,12 +282,12 @@ func runProjectPath(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	_, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	projDir, err := project.Dir(brain.Dir, slug)
+	projDir, err := project.Dir(brainDir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -385,14 +385,14 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brainDir, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
 	if !hasWrite {
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		ctx, exists, readErr := project.Read(brainDir, slug)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
@@ -405,7 +405,7 @@ func runProjectStatus(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SaveStatus(brain.Dir, slug, entry, dir)
+	savedPath, err := project.SaveStatus(brainDir, slug, entry, dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -475,13 +475,13 @@ func runProjectNote(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	brainEntry, brain, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brainDir, dir, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	savedPath, err := project.AppendStatusNote(brain.Dir, slug, section, text, agent, dir)
+	savedPath, err := project.AppendStatusNote(brainDir, slug, section, text, agent, dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -541,13 +541,13 @@ func runProjectDecide(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	savedPath, added, err := project.AppendDecision(brain.Dir, slug, text, agent)
+	savedPath, added, err := project.AppendDecision(brainDir, slug, text, agent)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -608,7 +608,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -626,7 +626,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 	case len(positional) > 0:
 		content = strings.Join(positional, " ")
 	default:
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		ctx, exists, readErr := project.Read(brainDir, slug)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
@@ -639,7 +639,7 @@ func runProjectPlan(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	savedPath, err := project.SavePlan(brain.Dir, slug, content, appendMode)
+	savedPath, err := project.SavePlan(brainDir, slug, content, appendMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -708,12 +708,12 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	brainEntry, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	brainEntry, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	stylePath, err := project.StylePath(brain.Dir, slug)
+	stylePath, err := project.StylePath(brainDir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -721,7 +721,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 
 	switch sub {
 	case "list", "show":
-		ctx, exists, readErr := project.Read(brain.Dir, slug)
+		ctx, exists, readErr := project.Read(brainDir, slug)
 		if readErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", readErr)
 			return 1
@@ -739,7 +739,7 @@ func runProjectStyle(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, `Usage: relic project style add [--project <name>] [--section <name>] "<rule>"`)
 			return 2
 		}
-		_, added, addErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
+		_, added, addErr := project.AppendStyleRule(brainDir, slug, section, rule)
 		if addErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", addErr)
 			return 1
@@ -836,22 +836,31 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	_, brain, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
+	_, brainDir, _, slug, err := resolveBrainAndProject(projectArg, dirArg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	ctx, exists, err := project.Read(brain.Dir, slug)
+	ctx, exists, err := project.Read(brainDir, slug)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	if !exists || !ctx.HasContent() {
-		fmt.Fprintf(stderr, "error: no project memory found for %q in %s\n", slug, project.Root(brain.Dir))
+		fmt.Fprintf(stderr, "error: no project memory found for %q in %s\n", slug, project.Root(brainDir))
 		return 1
 	}
 
-	bundle := project.RenderBundle(brain.CombinedInstructions(), ctx, !projectOnly)
+	var brainInstructions string
+	if !projectOnly {
+		brain, loadErr := loadBrainInstructions(brainDir)
+		if loadErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", loadErr)
+			return 1
+		}
+		brainInstructions = brain.CombinedInstructions()
+	}
+	bundle := project.RenderBundle(brainInstructions, ctx, !projectOnly)
 
 	if outPath != "" {
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
@@ -877,20 +886,20 @@ func runProjectExport(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func resolveBrainAndProject(projectArg, dirArg string) (*config.BrainEntry, *skill.Brain, string, string, error) {
-	entry, brain, err := resolveBrain("", "", false)
+func resolveBrainAndProject(projectArg, dirArg string) (*config.BrainEntry, string, string, string, error) {
+	entry, err := resolveBrainDir("", "", false)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, "", "", "", err
 	}
 	dir, err := resolveProjectDir(dirArg)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, "", "", "", err
 	}
 	slug, err := project.ResolveSlug(projectArg, dir)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, "", "", "", err
 	}
-	return entry, brain, dir, slug, nil
+	return entry, entry.EffectiveBrainDir(), dir, slug, nil
 }
 
 func relativePaths(repoRoot string, absPaths []string) []string {

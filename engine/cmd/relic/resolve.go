@@ -75,17 +75,17 @@ func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntr
 	return &entry, brain, cloned, pulled, nil
 }
 
-func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
+func resolveBrainDir(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, error) {
 	trimmed := strings.TrimSpace(sourceOverride)
 	cfg, err := config.Load()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if trimmed != "" {
 		parsed, err := config.ParseSource(trimmed, branchOverride)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
 		var lastPulled time.Time
@@ -96,7 +96,7 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 		if parsed.IsRemote {
 			cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
 			if cloneErr != nil {
-				return nil, nil, cloneErr
+				return nil, cloneErr
 			}
 			if cloned || pulled {
 				lastPulled = time.Now().UTC()
@@ -115,22 +115,18 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 				}
 				cfg.Brains[entry.Name] = entry
 				if saveErr := config.Save(cfg); saveErr != nil {
-					return nil, nil, fmt.Errorf("save config: %w", saveErr)
+					return nil, fmt.Errorf("save config: %w", saveErr)
 				}
 			}
 		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
 			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 
 		brainDir, err := config.ResolveBrainSubdir(parsed.LocalPath, parsed.Subpath)
 		if err != nil {
-			return nil, nil, err
-		}
-		brain, err := loadAndValidateBrain(brainDir)
-		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		return &config.BrainEntry{
 			Name:         parsed.Name,
@@ -142,38 +138,53 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 			Subpath:      parsed.Subpath,
 			IsRemote:     parsed.IsRemote,
 			LastPulledAt: lastPulled,
-		}, brain, nil
+		}, nil
 	}
 
 	entry, err := config.ActiveEntry(cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if entry.IsRemote && forceRefresh {
 		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, true)
 		if cloneErr != nil {
-			return nil, nil, cloneErr
+			return nil, cloneErr
 		}
 		if cloned || pulled {
 			entry.LastPulledAt = time.Now().UTC()
 			cfg.Brains[entry.Name] = *entry
 			if saveErr := config.Save(cfg); saveErr != nil {
-				return nil, nil, fmt.Errorf("save config: %w", saveErr)
+				return nil, fmt.Errorf("save config: %w", saveErr)
 			}
 		}
 	}
 
 	brainDir, err := config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	entry.BrainDir = brainDir
+	return entry, nil
+}
 
-	brain, err := loadAndValidateBrain(brainDir)
+func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	entry, err := resolveBrainDir(sourceOverride, branchOverride, forceRefresh)
+	if err != nil {
+		return nil, nil, err
+	}
+	brain, err := loadAndValidateBrain(entry.EffectiveBrainDir())
 	if err != nil {
 		return nil, nil, err
 	}
 	return entry, brain, nil
+}
+
+func formatValidationErrors(dir string, valErrs []skill.ValidationError) error {
+	msgs := make([]string, len(valErrs))
+	for i, ve := range valErrs {
+		msgs[i] = ve.Error()
+	}
+	return fmt.Errorf("validation failed for %s:\n  - %s", dir, strings.Join(msgs, "\n  - "))
 }
 
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {
@@ -182,11 +193,29 @@ func loadAndValidateBrain(dir string) (*skill.Brain, error) {
 		return nil, err
 	}
 	if len(valErrs) > 0 {
-		msgs := make([]string, len(valErrs))
-		for i, ve := range valErrs {
-			msgs[i] = ve.Error()
-		}
-		return nil, fmt.Errorf("validation failed for %s:\n  - %s", dir, strings.Join(msgs, "\n  - "))
+		return nil, formatValidationErrors(dir, valErrs)
+	}
+	return brain, nil
+}
+
+func loadBrainInstructions(dir string) (*skill.Brain, error) {
+	brain, valErrs, err := skill.LoadInstructions(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(valErrs) > 0 {
+		return nil, formatValidationErrors(dir, valErrs)
+	}
+	return brain, nil
+}
+
+func loadBrainSkills(dir string) (*skill.Brain, error) {
+	brain, valErrs, err := skill.LoadSkills(dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(valErrs) > 0 {
+		return nil, formatValidationErrors(dir, valErrs)
 	}
 	return brain, nil
 }

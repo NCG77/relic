@@ -149,7 +149,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Version: "0.2.1",
 	}, nil)
 
-	resolveForTool := func(source, branch string, refresh bool) (*config.BrainEntry, *skill.Brain, error) {
+	resolveDirForTool := func(source, branch string, refresh bool) (*config.BrainEntry, error) {
 		effectiveSource := strings.TrimSpace(source)
 		if effectiveSource == "" {
 			effectiveSource = defaultSource
@@ -158,14 +158,18 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if effectiveBranch == "" {
 			effectiveBranch = defaultBranch
 		}
-		return resolveBrain(effectiveSource, effectiveBranch, refresh)
+		return resolveBrainDir(effectiveSource, effectiveBranch, refresh)
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_style",
 		Description: "Load the user's personal coding style (STYLE.md) and engineering rules (AGENTS.md) from the active Relic brain or a provided GitHub/local repo.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		brain, err := loadBrainInstructions(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -183,7 +187,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "list_skills",
 		Description: "List all available skills and profiles in the active Relic brain or a provided GitHub/local repo.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		brain, err := loadBrainSkills(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -198,20 +206,18 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if skillName == "" {
 			return nil, nil, errors.New("skill_name must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, s := range brain.Skills {
-			if s.Name == skillName {
-				content, readErr := readSafeSkillFile(brain.Dir, s.FilePath)
-				if readErr != nil {
-					return nil, nil, fmt.Errorf("read skill %q: %w", skillName, readErr)
-				}
-				return textResult(content), nil, nil
+		_, content, err := skill.LoadSingleSkill(entry.EffectiveBrainDir(), skillName)
+		if err != nil {
+			if errors.Is(err, skill.ErrSkillNotFound) {
+				return nil, nil, fmt.Errorf("skill %q not found in brain %q", skillName, entry.Name)
 			}
+			return nil, nil, fmt.Errorf("read skill %q: %w", skillName, err)
 		}
-		return nil, nil, fmt.Errorf("skill %q not found in brain %q", skillName, entry.Name)
+		return textResult(content), nil, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -222,7 +228,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if profile == "" {
 			return nil, nil, errors.New("profile must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		brain, err := loadBrainSkills(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -267,11 +277,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "list_projects",
 		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
-		slugs, err := project.List(brain.Dir)
+		slugs, err := project.List(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -290,10 +300,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "get_project_context",
 		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, err := resolveDirForTool(in.Source, in.Branch, in.Refresh)
 		if err != nil {
 			return nil, nil, err
 		}
+		brainDir := entry.EffectiveBrainDir()
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -302,7 +313,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
-		ctx, exists, err := project.Read(brain.Dir, slug)
+		ctx, exists, err := project.Read(brainDir, slug)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -319,7 +330,15 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			}
 			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
 		}
-		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, in.IncludeBrain)), nil, nil
+		var brainInstructions string
+		if in.IncludeBrain {
+			brain, loadErr := loadBrainInstructions(brainDir)
+			if loadErr != nil {
+				return nil, nil, loadErr
+			}
+			brainInstructions = brain.CombinedInstructions()
+		}
+		return textResult(project.RenderBundle(brainInstructions, ctx, in.IncludeBrain)), nil, nil
 	})
 
 	if !allowWrites {
@@ -339,20 +358,24 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			section = "General"
 		}
 
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		entry, err := resolveBrainDir(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
-		added, err := style.AppendRule(brain.StylePath, section, rule)
+		stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
+		if err != nil {
+			return nil, nil, err
+		}
+		added, err := style.AppendRule(stylePath, section, rule)
 		if err != nil {
 			return nil, nil, err
 		}
 		if !added {
-			return textResult(fmt.Sprintf("Rule already exists in %s.", brain.StylePath)), nil, nil
+			return textResult(fmt.Sprintf("Rule already exists in %s.", stylePath)), nil, nil
 		}
 
-		msg := commitStyleForMCP(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section))
-		if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
+		msg := commitStyleForMCP(entry, stylePath, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", stylePath, section))
+		if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 			if warnings := style.CheckBudget(string(updated)); len(warnings) > 0 {
 				msg += " Budget warning: " + strings.Join(warnings, " ")
 			}
@@ -364,15 +387,19 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "forget_style_rule",
 		Description: "Remove a single matching coding-style rule from the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in forgetStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		entry, err := resolveBrainDir(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
-		removed, err := style.ForgetRule(brain.StylePath, in.Match)
+		stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
-		msg := commitStyleForMCP(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath))
+		removed, err := style.ForgetRule(stylePath, in.Match)
+		if err != nil {
+			return nil, nil, err
+		}
+		msg := commitStyleForMCP(entry, stylePath, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, stylePath))
 		return textResult(msg), nil, nil
 	})
 
@@ -380,15 +407,19 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "replace_style_rule",
 		Description: "Replace a single matching coding-style rule in the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in replaceStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		entry, err := resolveBrainDir(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
-		oldText, err := style.ReplaceRule(brain.StylePath, in.OldMatch, in.NewRule, in.Section)
+		stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
 		if err != nil {
 			return nil, nil, err
 		}
-		msg := commitStyleForMCP(entry, brain, "style: update "+in.NewRule, fmt.Sprintf("Replaced %q with %q in %s", oldText, in.NewRule, brain.StylePath))
+		oldText, err := style.ReplaceRule(stylePath, in.OldMatch, in.NewRule, in.Section)
+		if err != nil {
+			return nil, nil, err
+		}
+		msg := commitStyleForMCP(entry, stylePath, "style: update "+in.NewRule, fmt.Sprintf("Replaced %q with %q in %s", oldText, in.NewRule, stylePath))
 		return textResult(msg), nil, nil
 	})
 
@@ -428,10 +459,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "save_project_context",
 		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
+		entry, err := resolveBrainDir(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
+		brainDir := entry.EffectiveBrainDir()
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -450,7 +482,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			len(in.NextSteps) > 0 ||
 			len(in.Blockers) > 0
 		if hasStatus {
-			p, sErr := project.SaveStatus(brain.Dir, slug, memory.Entry{
+			p, sErr := project.SaveStatus(brainDir, slug, memory.Entry{
 				Goal:      in.Goal,
 				Decisions: in.StatusDecisions,
 				Completed: in.Completed,
@@ -465,7 +497,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		for _, dec := range in.Decisions {
-			p, added, dErr := project.AppendDecision(brain.Dir, slug, dec, in.Agent)
+			p, added, dErr := project.AppendDecision(brainDir, slug, dec, in.Agent)
 			if dErr != nil {
 				return nil, nil, dErr
 			}
@@ -475,7 +507,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		if strings.TrimSpace(in.Plan) != "" {
-			p, pErr := project.SavePlan(brain.Dir, slug, in.Plan, in.PlanAppend)
+			p, pErr := project.SavePlan(brainDir, slug, in.Plan, in.PlanAppend)
 			if pErr != nil {
 				return nil, nil, pErr
 			}
@@ -489,7 +521,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			}
 			var lastStylePath string
 			for _, rule := range in.StyleRules {
-				p, added, rErr := project.AppendStyleRule(brain.Dir, slug, section, rule)
+				p, added, rErr := project.AppendStyleRule(brainDir, slug, section, rule)
 				if rErr != nil {
 					return nil, nil, rErr
 				}
@@ -523,35 +555,6 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 	return server
 }
 
-func readSafeSkillFile(brainDir, skillPath string) (string, error) {
-	realBrain, err := filepath.EvalSymlinks(brainDir)
-	if err != nil {
-		return "", err
-	}
-	info, err := os.Lstat(skillPath)
-	if err != nil {
-		return "", err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("refusing to read symlinked SKILL.md")
-	}
-	if info.Size() > skill.MaxMarkdownBytes {
-		return "", fmt.Errorf("SKILL.md exceeds maximum size of %d bytes", skill.MaxMarkdownBytes)
-	}
-	realSkill, err := filepath.EvalSymlinks(skillPath)
-	if err != nil {
-		return "", err
-	}
-	if !config.IsWithinDir(realBrain, realSkill) {
-		return "", errors.New("SKILL.md path escapes brain directory")
-	}
-	data, err := os.ReadFile(realSkill)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
 func relativeStylePath(repoRoot, stylePath string) string {
 	base := repoRoot
 	if realBase, err := filepath.EvalSymlinks(repoRoot); err == nil {
@@ -569,8 +572,8 @@ func relativeStylePath(repoRoot, stylePath string) string {
 	return "STYLE.md"
 }
 
-func commitStyleForMCP(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string) string {
-	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
+func commitStyleForMCP(entry *config.BrainEntry, stylePath, commitMsg, summary string) string {
+	relStyle := relativeStylePath(entry.LocalPath, stylePath)
 	return commitProjectForMCP(entry, []string{relStyle}, commitMsg, summary)
 }
 

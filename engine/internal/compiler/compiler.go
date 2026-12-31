@@ -23,10 +23,6 @@ type CompileResult struct {
 
 // Compile validates brainDir and writes brain-full.md, llms.txt (including ## Projects when non-empty projects exist), profiles/*.md, and projects/*.md into outDir.
 func Compile(brainDir, outDir string) (*CompileResult, error) {
-	if strings.TrimSpace(outDir) == "" {
-		outDir = "dist"
-	}
-
 	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
 	if err != nil {
 		return nil, err
@@ -37,6 +33,18 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			msgs[i] = ve.Error()
 		}
 		return nil, fmt.Errorf("brain validation failed with %d error(s):\n  - %s", len(valErrs), strings.Join(msgs, "\n  - "))
+	}
+
+	return CompileBrain(brain, outDir)
+}
+
+// CompileBrain compiles an already-validated Brain into outDir without re-running ValidateBrainDir or re-listing projects/.
+func CompileBrain(brain *skill.Brain, outDir string) (*CompileResult, error) {
+	if brain == nil {
+		return nil, fmt.Errorf("brain cannot be nil")
+	}
+	if strings.TrimSpace(outDir) == "" {
+		outDir = "dist"
 	}
 
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -75,10 +83,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		}
 	}
 
-	projectSlugs, err := project.List(brain.Dir)
-	if err != nil {
-		return nil, err
-	}
+	projectSlugs := brain.ProjectNames
 	projectFiles := make(map[string]string, len(projectSlugs))
 	var compiledProjects []string
 	if len(projectSlugs) > 0 {

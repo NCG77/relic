@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestCompile_GeneratesOutputsAndProfiles(t *testing.T) {
@@ -184,6 +186,35 @@ func TestCompile_GeneratesProjectBundles(t *testing.T) {
 	}
 	if !strings.Contains(string(llmsBytes), "[demo-app](projects/demo-app.md)") {
 		t.Fatalf("llms.txt missing project link:\n%s", string(llmsBytes))
+	}
+}
+
+func TestCompileBrain_ReusesValidatedBrainAndProjectNames(t *testing.T) {
+	brainDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "dist")
+	writeFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Acme Brain\n\nStandards.\n")
+	writeFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+	writeFile(t, filepath.Join(brainDir, "projects", "demo-app", "STATUS.md"), "# Project Status: demo-app\n\nShip v1.\n")
+
+	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	if err != nil || len(valErrs) > 0 {
+		t.Fatalf("ValidateBrainDir() failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	validateCalls := 0
+	prev := skill.OnValidateBrainDir
+	skill.OnValidateBrainDir = func(string) { validateCalls++ }
+	t.Cleanup(func() { skill.OnValidateBrainDir = prev })
+
+	res, err := CompileBrain(brain, outDir)
+	if err != nil {
+		t.Fatalf("CompileBrain() error: %v", err)
+	}
+	if validateCalls != 0 {
+		t.Fatalf("expected CompileBrain to perform 0 ValidateBrainDir calls, got %d", validateCalls)
+	}
+	if _, ok := res.ProjectFiles["demo-app"]; !ok {
+		t.Fatalf("expected demo-app in ProjectFiles, got %+v", res.ProjectFiles)
 	}
 }
 

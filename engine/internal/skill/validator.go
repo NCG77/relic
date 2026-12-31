@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,18 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/NCG77/relic/engine/internal/config"
 )
+
+// ErrSkillNotFound is returned by LoadSingleSkill when no skill with the requested name exists.
+var ErrSkillNotFound = errors.New("skill not found")
+
+// OnValidateBrainDir, if non-nil, is called once at the start of each ValidateBrainDir invocation.
+var OnValidateBrainDir func(dir string)
+
+// OnSkillFileRead, if non-nil, is called once each time LoadSingleSkill reads a SKILL.md file from disk.
+var OnSkillFileRead func(path string)
 
 const (
 	// MaxNameLength is the maximum length allowed for skill names and profile slugs.
@@ -199,8 +211,223 @@ func validateProfiles(s *Skill) []ValidationError {
 	return errs
 }
 
-// ValidateBrainDir validates AGENTS.md, optional STYLE.md, and all skills/*/SKILL.md files under dir.
+// LoadInstructions validates and reads only AGENTS.md and optional STYLE.md under dir.
+// It skips skills/ and projects/ while preserving all symlink, directory, and MaxMarkdownBytes checks.
+func LoadInstructions(dir string) (*Brain, []ValidationError, error) {
+	return loadInstructionsInto(dir)
+}
+
+// LoadSkills validates and reads AGENTS.md, optional STYLE.md, and all skills/*/SKILL.md files under dir
+// without scanning projects/.
+func LoadSkills(dir string) (*Brain, []ValidationError, error) {
+	brain, errs, err := loadInstructionsInto(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	skillErrs, _, err := loadSkillsInto(brain)
+	if err != nil {
+		return nil, nil, err
+	}
+	errs = append(errs, skillErrs...)
+	return brain, errs, nil
+}
+
+// LoadSingleSkill locates and safely reads one SKILL.md by name, returning the parsed Skill and raw file content.
+// It tries a direct directory match at skills/<name>/SKILL.md first and only falls back to scanning skills/
+// if the directory name does not match the frontmatter name.
+func LoadSingleSkill(dir, name string) (*Skill, string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("stat brain directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return nil, "", fmt.Errorf("brain path %q is not a directory", dir)
+	}
+
+	realBrain, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve brain directory %q: %w", dir, err)
+	}
+
+	skillName := strings.TrimSpace(name)
+	if skillName == "" {
+		return nil, "", errors.New("skill name must not be empty")
+	}
+	if strings.Contains(skillName, "..") || strings.ContainsAny(skillName, `/\`) {
+		return nil, "", fmt.Errorf("invalid skill name %q: path traversal is not allowed", skillName)
+	}
+
+	skillsDir := filepath.Join(dir, "skills")
+	skillsInfo, err := os.Lstat(skillsDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("missing or unreadable skills directory: %w", err)
+	}
+	if skillsInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, "", errors.New("skills directory must not be a symlink")
+	}
+	if !skillsInfo.IsDir() {
+		return nil, "", errors.New("skills path must be a directory")
+	}
+
+	// Fast path: direct directory match skills/<name>/SKILL.md.
+	directDir := filepath.Join(skillsDir, skillName)
+	if !config.IsWithinDir(skillsDir, directDir) || filepath.Clean(directDir) == filepath.Clean(skillsDir) {
+		return nil, "", fmt.Errorf("skill path for %q escapes skills directory", skillName)
+	}
+	if directInfo, statErr := os.Lstat(directDir); statErr == nil {
+		if directInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("skill directory %q must not be a symlink", directDir)
+		}
+		if directInfo.IsDir() {
+			skillPath := filepath.Join(directDir, "SKILL.md")
+			parsed, raw, readErr := readAndParseSafeSkill(realBrain, skillPath, skillName)
+			if readErr != nil {
+				return nil, "", readErr
+			}
+			if parsed.Name == skillName {
+				return parsed, raw, nil
+			}
+		}
+	} else if !os.IsNotExist(statErr) {
+		return nil, "", fmt.Errorf("stat skill directory %q: %w", directDir, statErr)
+	}
+
+	// Fallback: scan skills/ in case the directory name does not match frontmatter name.
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("read skills directory %q: %w", skillsDir, err)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == skillName {
+			continue
+		}
+		skillPath := filepath.Join(skillsDir, entry.Name(), "SKILL.md")
+		parsed, raw, readErr := readAndParseSafeSkill(realBrain, skillPath, entry.Name())
+		if readErr != nil {
+			continue
+		}
+		if parsed.Name == skillName {
+			return parsed, raw, nil
+		}
+	}
+
+	return nil, "", fmt.Errorf("%w: %q", ErrSkillNotFound, skillName)
+}
+
+func readAndParseSafeSkill(realBrain, skillPath, dirName string) (*Skill, string, error) {
+	skillInfo, err := os.Lstat(skillPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("missing or unreadable SKILL.md: %w", err)
+	}
+	if skillInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, "", errors.New("refusing to read symlinked SKILL.md")
+	}
+	if skillInfo.IsDir() {
+		return nil, "", errors.New("SKILL.md must be a file, not a directory")
+	}
+	if skillInfo.Size() > MaxMarkdownBytes {
+		return nil, "", fmt.Errorf("SKILL.md exceeds maximum size of %d bytes", MaxMarkdownBytes)
+	}
+
+	realSkill, err := filepath.EvalSymlinks(skillPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if !config.IsWithinDir(realBrain, realSkill) {
+		return nil, "", errors.New("SKILL.md path escapes brain directory")
+	}
+
+	if OnSkillFileRead != nil {
+		OnSkillFileRead(skillPath)
+	}
+	data, err := os.ReadFile(realSkill)
+	if err != nil {
+		return nil, "", err
+	}
+	raw := string(data)
+	parsed, err := Parse(raw, dirName, skillPath)
+	if err != nil {
+		return nil, "", err
+	}
+	return parsed, raw, nil
+}
+
+// ValidateStylePath verifies that dir is a directory and that STYLE.md (if present)
+// is a regular non-symlink file within dir and within MaxMarkdownBytes.
+func ValidateStylePath(dir string) (string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("stat brain directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("brain path %q is not a directory", dir)
+	}
+
+	realBrain, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve brain directory %q: %w", dir, err)
+	}
+
+	stylePath := filepath.Join(filepath.Clean(dir), "STYLE.md")
+	styleInfo, statErr := os.Lstat(stylePath)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return stylePath, nil
+		}
+		return "", fmt.Errorf("cannot stat STYLE.md: %w", statErr)
+	}
+	if styleInfo.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("STYLE.md must not be a symlink")
+	}
+	if styleInfo.IsDir() {
+		return "", errors.New("STYLE.md must be a file, not a directory")
+	}
+	if styleInfo.Size() > MaxMarkdownBytes {
+		return "", fmt.Errorf("STYLE.md exceeds maximum size of %d bytes", MaxMarkdownBytes)
+	}
+	realStyle, err := filepath.EvalSymlinks(stylePath)
+	if err != nil {
+		return "", err
+	}
+	if !config.IsWithinDir(realBrain, realStyle) {
+		return "", errors.New("STYLE.md path escapes brain directory")
+	}
+	return stylePath, nil
+}
+
+// ValidateBrainDir validates AGENTS.md, optional STYLE.md, all skills/*/SKILL.md files, and optional projects/ under dir.
 func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
+	if OnValidateBrainDir != nil {
+		OnValidateBrainDir(dir)
+	}
+
+	brain, errs, err := loadInstructionsInto(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	skillErrs, skillsOK, err := loadSkillsInto(brain)
+	if err != nil {
+		return nil, nil, err
+	}
+	errs = append(errs, skillErrs...)
+	if !skillsOK {
+		return brain, errs, nil
+	}
+
+	brain.ProjectsDir = filepath.Join(dir, "projects")
+	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
+	brain.ProjectNames = projNames
+	errs = append(errs, projErrs...)
+
+	return brain, errs, nil
+}
+
+func loadInstructionsInto(dir string) (*Brain, []ValidationError, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat brain directory %q: %w", dir, err)
@@ -300,7 +527,13 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		})
 	}
 
-	skillsDir := filepath.Join(dir, "skills")
+	return brain, errs, nil
+}
+
+func loadSkillsInto(brain *Brain) ([]ValidationError, bool, error) {
+	var errs []ValidationError
+
+	skillsDir := filepath.Join(brain.Dir, "skills")
 	skillsInfo, err := os.Lstat(skillsDir)
 	if err != nil {
 		errs = append(errs, ValidationError{
@@ -308,7 +541,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 			Field:   "skills",
 			Message: fmt.Sprintf("missing or unreadable skills directory: %v", err),
 		})
-		return brain, errs, nil
+		return errs, false, nil
 	}
 	if skillsInfo.Mode()&os.ModeSymlink != 0 {
 		errs = append(errs, ValidationError{
@@ -316,7 +549,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 			Field:   "skills",
 			Message: "skills directory must not be a symlink",
 		})
-		return brain, errs, nil
+		return errs, false, nil
 	}
 	if !skillsInfo.IsDir() {
 		errs = append(errs, ValidationError{
@@ -324,12 +557,12 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 			Field:   "skills",
 			Message: "skills path must be a directory",
 		})
-		return brain, errs, nil
+		return errs, false, nil
 	}
 
 	entries, err := os.ReadDir(skillsDir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
+		return nil, false, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -406,12 +639,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		return brain.Skills[i].Name < brain.Skills[j].Name
 	})
 
-	brain.ProjectsDir = filepath.Join(dir, "projects")
-	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
-	brain.ProjectNames = projNames
-	errs = append(errs, projErrs...)
-
-	return brain, errs, nil
+	return errs, true, nil
 }
 
 func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {

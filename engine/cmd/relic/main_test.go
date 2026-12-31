@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
@@ -502,14 +504,14 @@ func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "secret.md")
 	writeCLIFile(t, outside, "SECRET")
 
-	if _, err := readSafeSkillFile(brainDir, outside); err == nil {
-		t.Fatal("expected readSafeSkillFile to reject path outside brainDir")
+	if _, _, err := skill.LoadSingleSkill(brainDir, "../secret.md"); err == nil {
+		t.Fatal("expected LoadSingleSkill to reject path outside brainDir")
 	}
 
 	big := filepath.Join(brainDir, "skills", "big", "SKILL.md")
 	writeCLIFile(t, big, strings.Repeat("x", (5<<20)+1))
-	if _, err := readSafeSkillFile(brainDir, big); err == nil {
-		t.Fatal("expected readSafeSkillFile to reject oversized SKILL.md")
+	if _, _, err := skill.LoadSingleSkill(brainDir, "big"); err == nil {
+		t.Fatal("expected LoadSingleSkill to reject oversized SKILL.md")
 	}
 
 	var stderr bytes.Buffer
@@ -520,6 +522,134 @@ func TestReadSafeSkillFile_GuardsAndMCPHelp(t *testing.T) {
 	if code := runMCP([]string{"--unknown"}, &stderr); code != 2 {
 		t.Fatalf("mcp unknown flag want exit 2, got %d", code)
 	}
+}
+
+func TestSinglePassValidationAndTargetedLoaders(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "bench-brain")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n\nStandards.\n")
+	writeCLIFile(t, filepath.Join(brainDir, "STYLE.md"), "# Personal Coding Style\n\n## General\n\n- Keep it simple.\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha skill.\nprofiles: [core]\n---\n\n# Alpha\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "beta", "SKILL.md"), "---\nname: beta\ndescription: Beta skill.\nprofiles: [docs]\n---\n\n# Beta\n")
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "demo-app", "STATUS.md"), "# Project Status: demo-app\n\nActive.\n")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	// 1. Default `relic validate` and `relic compile` must call ValidateBrainDir exactly once.
+	validateCalls := 0
+	prevValidate := skill.OnValidateBrainDir
+	skill.OnValidateBrainDir = func(string) { validateCalls++ }
+	t.Cleanup(func() { skill.OnValidateBrainDir = prevValidate })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"validate"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate failed: code=%d err=%s", code, stderr.String())
+	}
+	if validateCalls != 1 {
+		t.Fatalf("default `relic validate` called ValidateBrainDir %d times, want 1", validateCalls)
+	}
+
+	validateCalls = 0
+	outDir := filepath.Join(t.TempDir(), "dist")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"compile", "--out", outDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("compile failed: code=%d err=%s", code, stderr.String())
+	}
+	if validateCalls != 1 {
+		t.Fatalf("default `relic compile` called ValidateBrainDir %d times, want 1", validateCalls)
+	}
+
+	// 2. Introduce an invalid unrelated skill; targeted CLI & MCP operations must still succeed
+	//    without calling ValidateBrainDir, and load_skill must read only the target SKILL.md once.
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "broken-skill", "SKILL.md"), "invalid frontmatter")
+
+	validateCalls = 0
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Prefer targeted loaders."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn failed with unrelated broken skill: code=%d err=%s", code, stderr.String())
+	}
+	if validateCalls != 0 {
+		t.Fatalf("relic learn called ValidateBrainDir %d times, want 0", validateCalls)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "list"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project list failed with unrelated broken skill: code=%d err=%s", code, stderr.String())
+	}
+	if validateCalls != 0 {
+		t.Fatalf("relic project list called ValidateBrainDir %d times, want 0", validateCalls)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	// get_style must not call ValidateBrainDir and must ignore unrelated broken skills.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("get_style failed: err=%v res=%+v", err, res)
+	}
+	if validateCalls != 0 {
+		t.Fatalf("MCP get_style called ValidateBrainDir %d times, want 0", validateCalls)
+	}
+
+	// load_skill must read target SKILL.md exactly once without reading unrelated skills.
+	var skillReads []string
+	prevRead := skill.OnSkillFileRead
+	skill.OnSkillFileRead = func(path string) { skillReads = append(skillReads, path) }
+	t.Cleanup(func() { skill.OnSkillFileRead = prevRead })
+
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "load_skill",
+		Arguments: map[string]any{"skill_name": "alpha"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("load_skill failed: err=%v res=%+v", err, res)
+	}
+	if validateCalls != 0 {
+		t.Fatalf("MCP load_skill called ValidateBrainDir %d times, want 0", validateCalls)
+	}
+	if len(skillReads) != 1 || !strings.HasSuffix(skillReads[0], filepath.Join("skills", "alpha", "SKILL.md")) {
+		t.Fatalf("expected load_skill to read only alpha SKILL.md once, got %v", skillReads)
+	}
+
+	// list_projects and get_project_context must not call ValidateBrainDir.
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "list_projects", Arguments: map[string]any{}})
+	if err != nil || res.IsError {
+		t.Fatalf("list_projects failed: err=%v res=%+v", err, res)
+	}
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "demo-app"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("get_project_context failed: err=%v res=%+v", err, res)
+	}
+	if validateCalls != 0 {
+		t.Fatalf("MCP project tools called ValidateBrainDir %d times, want 0", validateCalls)
+	}
+
+	cancel()
+	<-serverErr
 }
 
 func writeCLIFile(t *testing.T, path, content string) {

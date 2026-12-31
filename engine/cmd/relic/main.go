@@ -504,24 +504,29 @@ func runLearn(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	entry, err := resolveBrainDir("", "", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	added, err := style.AppendRule(brain.StylePath, section, rule)
+	added, err := style.AppendRule(stylePath, section, rule)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	if !added {
-		fmt.Fprintf(stdout, "Rule already present in %s\n", brain.StylePath)
+		fmt.Fprintf(stdout, "Rule already present in %s\n", stylePath)
 		return 0
 	}
 
-	commitStyleChange(entry, brain, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", brain.StylePath, section), stdout, stderr)
-	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
+	commitStyleChange(entry, stylePath, "style: "+rule, fmt.Sprintf("Saved rule to %s under %q", stylePath, section), stdout, stderr)
+	if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
 	return 0
@@ -538,19 +543,24 @@ func runForget(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	entry, err := resolveBrainDir("", "", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	removed, err := style.ForgetRule(brain.StylePath, query)
+	removed, err := style.ForgetRule(stylePath, query)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, brain.StylePath), stdout, stderr)
+	commitStyleChange(entry, stylePath, "style: remove "+removed, fmt.Sprintf("Removed rule %q from %s", removed, stylePath), stdout, stderr)
 	return 0
 }
 
@@ -586,27 +596,32 @@ func runReplace(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	entry, err := resolveBrainDir("", "", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	stylePath, err := skill.ValidateStylePath(entry.EffectiveBrainDir())
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	oldText, err := style.ReplaceRule(brain.StylePath, positional[0], positional[1], section)
+	oldText, err := style.ReplaceRule(stylePath, positional[0], positional[1], section)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	commitStyleChange(entry, brain, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], brain.StylePath), stdout, stderr)
-	if updated, readErr := os.ReadFile(brain.StylePath); readErr == nil {
+	commitStyleChange(entry, stylePath, "style: update "+positional[1], fmt.Sprintf("Replaced %q with %q in %s", oldText, positional[1], stylePath), stdout, stderr)
+	if updated, readErr := os.ReadFile(stylePath); readErr == nil {
 		printBudgetWarnings(stderr, string(updated))
 	}
 	return 0
 }
 
-func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, summary string, stdout, stderr io.Writer) {
-	relStyle := relativeStylePath(entry.LocalPath, brain.StylePath)
+func commitStyleChange(entry *config.BrainEntry, stylePath, commitMsg, summary string, stdout, stderr io.Writer) {
+	relStyle := relativeStylePath(entry.LocalPath, stylePath)
 
 	committed, commitErr := gitops.CommitFile(entry.LocalPath, relStyle, commitMsg)
 	if commitErr != nil {
@@ -814,7 +829,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		}
 		dir = resolved
 	} else {
-		entry, _, err := resolveBrain("", "", false)
+		entry, err := resolveBrainDir("", "", false)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -853,7 +868,7 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if dir == "" {
-		entry, _, err := resolveBrain("", "", false)
+		entry, err := resolveBrainDir("", "", false)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
