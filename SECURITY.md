@@ -33,4 +33,4 @@ Relic is designed to be safe by default when consuming external GitHub skill rep
 - Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`.
 - `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force`), skips `scripts/` and executables (unless `--allow-scripts`), stages copies atomically, and rejects symlinks.
 - Remote brains stay pinned until you explicitly run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`.
-- `relic mcp` is read-only by default; `STYLE.md` write tools require `--allow-writes`.
+- `relic mcp` is read-only by default; write tools (`STYLE.md`, `.relic/memory.md`, and `projects/<project>/`) require `--allow-writes`.

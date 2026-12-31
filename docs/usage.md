@@ -10,7 +10,7 @@ No web app, no database, and no background HTTP server required.
 
 ![Relic Workflow Architecture](./images/workflow-architecture.svg)
 
-1. **Brain Repo (GitHub or Local Clone):** Holds `AGENTS.md`, `STYLE.md`, and `skills/*/SKILL.md` (with optional branches like `main`, `work`, or `frontend`).
+1. **Brain Repo (GitHub or Local Clone):** Holds `AGENTS.md`, `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/<slug>/` shared project memory (with optional branches like `main`, `work`, or `frontend`).
 2. **`relic` CLI (Single Go Binary):** Clones and pins remote repos (manual `relic pull --dry-run` / `relic pull` with diff), validates specs, manages `STYLE.md`, safely syncs skills (`.relic-managed`, skips `scripts/` by default), and runs a read-only local `stdio` MCP server (`--allow-writes` opt-in).
 3. **Coding Agents:** Read synced rules/skills directly from disk **or** call `relic mcp` over `stdin`/`stdout`.
 4. **Memory Feedback Loop:** Whenever you correct the AI or run `relic learn`, `STYLE.md` updates atomically and commits locally — run `relic push` whenever you want to publish changes to GitHub.
@@ -234,7 +234,7 @@ Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent 
 
 *(On Windows, if `relic.exe` is not on your `PATH`, pass the full path as `"command"`, e.g. `"C:\\Users\\you\\.local\\bin\\relic.exe"`.)*
 
-Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want the AI to edit `STYLE.md`:
+Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want the AI to edit `STYLE.md`, `.relic/memory.md`, or `projects/<project>/`:
 ```json
 {
   "mcpServers": {
@@ -246,15 +246,83 @@ Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want
 }
 ```
 
+Read-only mode exposes **7** tools; `--allow-writes` exposes **12** tools.
+
 | MCP Tool | Mode | Arguments | What It Does |
 | :--- | :--- | :--- | :--- |
 | `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
 | `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Loads merged instructions + all active skills tagged with `<profile>`. |
+| `get_project_memory` | Read (default) | `project_dir?` | Loads `.relic/memory.md` so the agent can resume work from another agent. |
+| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
+| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a rule to `STYLE.md` and creates a local `git commit`. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
+| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Saves a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
+| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` inside the active brain and commits locally. |
+
+---
+
+## Cross-Agent Handoff (e.g., Antigravity → Claude Code)
+
+When one agent hits a token or rate limit mid-task, save a structured snapshot to `.relic/memory.md` so the next agent picks up without re-explaining context:
+
+```bash
+# 1. Save handoff state from Antigravity (or via MCP save_project_memory with --allow-writes)
+relic handoff save \
+  --agent antigravity \
+  --goal "Migrate auth middleware to JWT v2" \
+  --decision "Keep legacy cookie fallback behind LEGACY_AUTH=1" \
+  --done "Updated token parser and unit tests" \
+  --next "Wire new middleware into router.go" \
+  --blocker "Integration test TestRefreshExpired needs updated fixture" \
+  --sync
+```
+
+`--sync` embeds `.relic/memory.md` inside `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/relic.mdc`. The file is automatically hidden in `.git/info/exclude` (pass `--track` to commit it with the repo).
+
+```bash
+# 2. Resume in Claude Code (reads CLAUDE.md automatically, or calls MCP get_project_memory)
+relic handoff show
+
+# 3. Record quick progress notes before switching again
+relic handoff note --agent claude --section done "Wired middleware into router.go" --sync
+
+# 4. Clear handoff state once the task is complete
+relic handoff clear
+```
+
+---
+
+## Shared Project Memory (`relic project`)
+
+For long-lived, Git-versioned project context across machines and agents, store project docs inside your Relic brain repo under `projects/<slug>/`:
+
+- `STATUS.md`: Live handoff snapshot (goal, decisions, completed, next steps, blockers).
+- `PLAN.md`: Architecture and roadmap.
+- `DECISIONS.md`: Dated, deduplicated decision log.
+- `STYLE.md`: Project-specific coding style overrides.
+
+The `<slug>` is auto-detected from your Git `origin` repo name (or folder basename). Override it with `--project <name>`. Mutations commit locally in your brain repo (add `--push` to push immediately):
+
+```bash
+# Create starter files under <brain>/projects/<slug>/
+relic project init
+
+# Record live status, decisions, plan, and project-scoped style rules
+relic project status --goal "Finish OAuth callback" --done "Added PKCE helper" --next "Fix retry test" --agent antigravity
+relic project decide --agent antigravity "Use PKCE without client secret for CLI login"
+relic project plan --file roadmap.md
+relic project style add --section "Auth" "Always verify state parameter before exchanging code."
+
+# Export a paste-ready Markdown bundle (brain + project) for web chats
+relic project export --copy
+relic project export --project-only --out handoff.md
+```
+
+When `projects/<slug>/` exists in the active brain, `relic sync --project` injects it after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md`. Pass `--project-name <name>` to override the slug or `--no-project-memory` to opt out. `relic compile` writes `dist/projects/<slug>.md` and indexes them under `## Projects` in `dist/llms.txt`.
 
 ---
 
@@ -316,10 +384,10 @@ relic sync --project --profile coding
 ## Validate & Compile Static Bundles
 
 ```bash
-# Validate AGENTS.md, optional STYLE.md, and all skills/*/SKILL.md
+# Validate AGENTS.md, optional STYLE.md, skills/*/SKILL.md, and optional projects/*/
 relic validate ./my-brain
 
-# Compile portable Markdown bundles (brain-full.md, llms.txt, profiles/*.md)
+# Compile portable Markdown bundles (brain-full.md, llms.txt with ## Projects, profiles/*.md, projects/*.md)
 relic compile ./my-brain --out dist
 ```
 
@@ -342,7 +410,7 @@ git push origin v0.1.1
 
 - Accepts only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
 - Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `submodule.recurse=false`, `--no-recurse-submodules` on `clone`/`fetch`, strict branch/subpath checks, and disabled `ext`/`fd` protocols in `runGit`.
-- Symlinks are rejected across brain validation, skill syncing, blueprint copying, and `load_skill`, with a `5 MiB` file-size cap on brain Markdown files.
+- Symlinks are rejected across brain validation, skill syncing, blueprint copying, project memory, and `load_skill`, with a `5 MiB` file-size cap on brain and project Markdown files.
 - `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force` is passed) and skips `scripts/` plus executable/script files (unless `--allow-scripts` is passed).
 - `relic unsync` removes only Relic-tracked, `.relic-managed` skill folders recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions).
 - Remote brains stay pinned until you run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`; `relic mcp` is read-only unless `--allow-writes` is passed.

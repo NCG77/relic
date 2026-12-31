@@ -11,16 +11,18 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
+| `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
+| `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
 | `replace` | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place |
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
-| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, and skills |
+| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
-| `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`) |
+| `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
 | `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
 | `version` | `relic version` | Aliases: `-v`, `--version` |
 | `help` | `relic help` / `relic --help` / `relic <cmd> --help` | `-h` / `--help` |
@@ -93,7 +95,7 @@ relic use NCG77/relic@personal --refresh
 ### `relic status` / `relic pull` / `relic push`
 
 ```bash
-relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills
+relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills, projects
 relic list             # List all registered brains (* marks active; alias: ls)
 relic version          # Print Relic CLI version (-v, --version)
 relic pull --dry-run   # Fetch & print incoming commits + diff stat without applying
@@ -138,6 +140,10 @@ relic sync --project --force
 # Explicitly copy scripts/ and executable/script files from skills (skipped by default)
 relic sync --project --allow-scripts
 
+# Override shared project memory slug or disable injection for this sync
+relic sync --project --project-name my-app
+relic sync --project --no-project-memory
+
 # One-off sync from another repo/branch without switching active brain
 relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 ```
@@ -158,6 +164,70 @@ relic unsync --project
 relic unsync --global
 relic unsync --project --agents claude,cursor
 ```
+
+---
+
+## Cross-Agent Project Memory (`relic handoff` / `relic memory`)
+
+Stores structured handoff state in `<project>/.relic/memory.md` (`0600` atomic write, `5 MiB` cap, symlinks rejected). Hidden in `.git/info/exclude` via `# relic:memory:start` / `# relic:memory:end` unless `--track` is passed.
+
+```bash
+# Show current project memory (default subcommand)
+relic handoff
+relic handoff show [--dir <path>]
+
+# Save a structured handoff snapshot (flags are repeatable for lists)
+relic handoff save \
+  [--goal "..."] \
+  [--decision "..."] \
+  [--done "..."] \
+  [--next "..."] \
+  [--blocker "..."] \
+  [--agent <name>] \
+  [--dir <path>] \
+  [--track] \
+  [--sync]
+
+# Quick goal shorthand (positional text used as goal when --goal is omitted)
+relic handoff save "Finish OAuth callback refactor"
+
+# Append a single-line bullet to a section (-s defaults to "Next Steps")
+relic handoff note [--section <name>] [--agent <name>] [--dir <path>] [--track] [--sync] "<text>"
+
+# Print absolute path to <project>/.relic/memory.md
+relic handoff path [--dir <path>]
+
+# Delete .relic/memory.md (and .relic/ if empty) and remove its .git/info/exclude block
+relic handoff clear [--dir <path>]
+```
+
+- **Sections & aliases** (`--section` / `-s`, case-insensitive): `goal` (`current goal`, `current_goal`), `decision` (`decisions`, `context`), `done` (`completed`), `next` (`next steps`, `next_steps`, `todo`, default), `blocker` (`blockers`, `notes`). Custom heading names are kept as-is.
+- **Line sanitization**: Bullet items must be single-line without `\r`, `\n`, or NUL bytes (leading `- ` / `* ` markers are stripped). Goal text rejects NUL bytes.
+- **`--track`**: Opts out of `.git/info/exclude` (and removes any existing Relic memory exclude block).
+- **`--sync`**: Immediately runs `relic sync --project` on `--dir` for all default agents, embedding `.relic/memory.md` inside the synced instruction block.
+- **Automatic sync injection**: When `<project>/.relic/memory.md` exists, `relic sync --project` appends it inside `<!-- relic:start --> ... <!-- relic:end -->` in `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/relic.mdc`. Projects without it are unchanged.
+
+---
+
+## Shared Project Memory (`relic project` / `relic proj`)
+
+Stores Git-versioned project context inside the active Relic brain repo at `projects/<project>/` across four modular files: `STATUS.md`, `PLAN.md`, `DECISIONS.md`, and `STYLE.md`. The `<project>` slug is auto-detected from Git `origin` repo name (or folder basename) and can be overridden with `--project <name>`. All mutations auto-commit locally (pass `--push` to push immediately).
+
+```bash
+relic project list [--dir <path>]
+relic project init [--project <name>] [--dir <path>] [--push]
+relic project show [--project <name>] [--dir <path>] [--file status|plan|decisions|style]
+relic project path [--project <name>] [--dir <path>]
+relic project status [--project <name>] [--dir <path>] [--goal "..."] [--decision "..."] [--done "..."] [--next "..."] [--blocker "..."] [--agent <name>] [--push]
+relic project note [--project <name>] [--dir <path>] [--section <name>] [--agent <name>] [--push] "<text>"
+relic project decide [--project <name>] [--dir <path>] [--agent <name>] [--push] "<text>"
+relic project plan [--project <name>] [--dir <path>] [--file <path>] [--append] [--push] ["<text>"]
+relic project style [list|add|replace|forget] [--project <name>] [--dir <path>] [--section <name>] [--push] ...
+relic project export [--project <name>] [--dir <path>] [--project-only] [--out <file>] [--copy]
+```
+
+- **`relic sync --project`**: Automatically injects `<brain>/projects/<project>/` after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md` (opt out with `--no-project-memory`, override slug with `--project-name <name>`).
+- **`relic compile`**: Emits `dist/projects/<project>.md` (full brain + project handoff bundle) and indexes them under `## Projects` in `dist/llms.txt`.
 
 ---
 
@@ -195,7 +265,7 @@ relic validate
 relic validate ./my-brain
 relic validate .
 
-# Compile static bundles: brain-full.md, llms.txt, profiles/*.md
+# Compile static bundles: brain-full.md, llms.txt (with ## Projects), profiles/*.md, projects/*.md
 relic compile
 relic compile ./my-brain --out dist
 relic compile ./my-brain -o build/brain
@@ -206,10 +276,10 @@ relic compile ./my-brain -o build/brain
 ## Local Stdio MCP Server (`relic mcp`)
 
 ```bash
-# Serve active brain over stdin/stdout (read-only by default: 4 tools)
+# Serve active brain over stdin/stdout (read-only by default: 7 tools)
 relic mcp
 
-# Opt into STYLE.md write tools (save_style_rule, replace_style_rule, forget_style_rule)
+# Opt into write tools (12 tools: STYLE.md rules + save_project_memory + save_project_context)
 relic mcp --allow-writes
 
 # Pin default source and branch
@@ -240,11 +310,16 @@ relic mcp --source ./my-brain -b work
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists skill names, descriptions, profiles, and manual-only flags. |
 | `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills matching `<profile>`. |
+| `get_project_memory` | Read (default) | `project_dir?` | Loads `<project_dir>/.relic/memory.md` (defaults to current working directory). |
+| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
+| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a single-line rule to `STYLE.md` and commits locally. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
+| `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Saves a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
+| `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` in the active brain and commits locally. |
 
-*(Write tools always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
+*(Brain write tools — `save_style_rule`, `replace_style_rule`, `forget_style_rule`, and `save_project_context` — always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
 
 ---
 
@@ -256,6 +331,8 @@ relic mcp --source ./my-brain -b work
 | `$RELIC_HOME/config.json` | Active brain pointer, registered brains, and last pull timestamps (`0600` perms). |
 | `$RELIC_HOME/sync-state.json` | Tracks Relic-synced files and skill dirs for surgical `unsync` (`0600` perms). |
 | `$RELIC_HOME/brains/<owner>/<repo>[@<key>]` | Pinned shallow clones of remote GitHub brain repos (updated only via `relic pull` / `--refresh`). |
+| `<project>/.relic/memory.md` | Cross-agent project handoff state (`0600` perms; excluded via `.git/info/exclude` unless `--track`). |
+| `<brain>/projects/<slug>/` | Shared, Git-versioned project memory (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`). |
 
 ---
 
