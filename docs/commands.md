@@ -32,6 +32,12 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 ## Install & Build
 
 ```bash
+# One-line installer (macOS / Linux — verifies SHA-256, installs to ~/.local/bin)
+curl -fsSL https://github.com/NCG77/relic/releases/latest/download/install.sh | sh
+
+# Homebrew (macOS / Linux)
+brew install NCG77/relic/relic
+
 # Install via Go (Go 1.25+ & Git)
 go install github.com/NCG77/relic/engine/cmd/relic@latest
 
@@ -40,6 +46,9 @@ cd engine && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o relic ./cmd/re
 ```
 
 ```powershell
+# One-line installer (Windows PowerShell — verifies SHA-256, updates user PATH)
+irm https://github.com/NCG77/relic/releases/latest/download/install.ps1 | iex
+
 # Build locally (Windows PowerShell)
 cd engine
 $env:CGO_ENABLED = "0"

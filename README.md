@@ -29,30 +29,43 @@ Your Brain Repo (or NCG77/relic starter-brain blueprint)
 
 ### 1. Install `relic`
 
-**Option A — Prebuilt Binary (no Go required):**
-Download the binary for your OS/architecture from [Releases](https://github.com/NCG77/relic/releases), verify its SHA-256 against `checksums.txt`, rename it to `relic` (or `relic.exe`), and place it on your `PATH`.
-
-**Option B — Direct `go install` (Go 1.25+ and Git):**
+**One-line installer (macOS / Linux — verifies SHA-256, no Go or `sudo` required):**
 
 ```bash
-go install github.com/NCG77/relic/engine/cmd/relic@latest
+curl -fsSL https://github.com/NCG77/relic/releases/latest/download/install.sh | sh
 ```
 
-**Option C — Build from source (Go 1.25+ and Git):**
-
-```bash
-cd engine
-go build -trimpath -ldflags="-s -w" -o relic ./cmd/relic
-```
-
-On Windows PowerShell:
+**One-line installer (Windows PowerShell — verifies SHA-256 and updates user `PATH`):**
 
 ```powershell
-cd engine
-go build -trimpath -ldflags="-s -w" -o relic.exe ./cmd/relic
+irm https://github.com/NCG77/relic/releases/latest/download/install.ps1 | iex
 ```
 
-See [docs/usage.md](./docs/usage.md) for checksum verification, `PATH` setup, and publishing GitHub Releases.
+**Homebrew (macOS / Linux):**
+
+```bash
+brew install NCG77/relic/relic
+```
+
+**Fallback options:**
+
+- **Manual prebuilt binary:** Download the binary for your OS/architecture and `checksums.txt` from [Releases](https://github.com/NCG77/relic/releases), verify the SHA-256 hash, rename it to `relic` (or `relic.exe`), and place it on your `PATH`.
+- **Direct `go install` (Go 1.25+ and Git):**
+  ```bash
+  go install github.com/NCG77/relic/engine/cmd/relic@latest
+  ```
+- **Build from source (Go 1.25+ and Git):**
+  ```bash
+  cd engine
+  go build -trimpath -ldflags="-s -w" -o relic ./cmd/relic
+  ```
+  On Windows PowerShell:
+  ```powershell
+  cd engine
+  go build -trimpath -ldflags="-s -w" -o relic.exe ./cmd/relic
+  ```
+
+See [docs/usage.md](./docs/usage.md) for version pinning (`RELIC_VERSION`), custom install paths (`RELIC_INSTALL_DIR`), manual checksum verification, and publishing GitHub Releases.
 
 ### 2. Create or Select Your Personal Brain Repo
 

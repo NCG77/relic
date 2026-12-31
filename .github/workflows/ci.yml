@@ -54,3 +54,126 @@ jobs:
         run: |
           go build -o "$env:RUNNER_TEMP\relic.exe" ./cmd/relic
           & "$env:RUNNER_TEMP\relic.exe" validate ..\starter-brain
+
+      - name: Lint install script and Homebrew formula
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          sh -n install.sh
+          shellcheck install.sh
+          ruby -c Formula/relic.rb
+
+      - name: Dry-run test install.sh (Unix)
+        if: runner.os != 'Windows'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          case "$(uname -m)" in
+            x86_64|amd64) arch="amd64" ;;
+            arm64|aarch64) arch="arm64" ;;
+            *) echo "unexpected arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+
+          fixture_dir="$RUNNER_TEMP/relic-installer-fixture"
+          install_dir="$RUNNER_TEMP/relic-installer-bin"
+          rm -rf "$fixture_dir" "$install_dir"
+          mkdir -p "$fixture_dir"
+
+          asset="relic_v0.0.0-test_${os}_${arch}"
+          cat > "$fixture_dir/$asset" <<'EOF'
+          #!/bin/sh
+          echo "relic v0.0.0-test"
+          EOF
+          chmod +x "$fixture_dir/$asset"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha="$(sha256sum "$fixture_dir/$asset" | awk '{print $1}')"
+          else
+            sha="$(shasum -a 256 "$fixture_dir/$asset" | awk '{print $1}')"
+          fi
+          printf '%s  %s\n' "$sha" "$asset" > "$fixture_dir/checksums.txt"
+
+          RELIC_VERSION="v0.0.0-test" \
+          RELIC_INSTALL_DIR="$install_dir" \
+          RELIC_DOWNLOAD_BASE_URL="file://${fixture_dir}" \
+          sh ./install.sh
+
+          test -x "$install_dir/relic"
+          test "$("$install_dir/relic")" = "relic v0.0.0-test"
+
+          tampered_dir="$RUNNER_TEMP/relic-installer-bad-bin"
+          rm -rf "$tampered_dir"
+          printf 'tampered\n' >> "$fixture_dir/$asset"
+          if RELIC_VERSION="v0.0.0-test" \
+             RELIC_INSTALL_DIR="$tampered_dir" \
+             RELIC_DOWNLOAD_BASE_URL="file://${fixture_dir}" \
+             sh ./install.sh; then
+            echo "error: install.sh unexpectedly succeeded with mismatched checksum" >&2
+            exit 1
+          fi
+          test ! -e "$tampered_dir/relic"
+
+      - name: Dry-run test install.ps1 (Windows)
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToUpperInvariant()
+          $arch = if ($rawArch -eq "ARM64") { "arm64" } else { "amd64" }
+
+          $fixtureDir = Join-Path $env:RUNNER_TEMP "relic-installer-fixture"
+          $installDir = Join-Path $env:RUNNER_TEMP "relic-installer-bin"
+          $badInstallDir = Join-Path $env:RUNNER_TEMP "relic-installer-bad-bin"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fixtureDir, $installDir, $badInstallDir
+          New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+
+          $asset = "relic_v0.0.0-test_windows_${arch}.exe"
+          $fixtureBin = Join-Path $fixtureDir $asset
+          Copy-Item -Path "$env:RUNNER_TEMP\relic.exe" -Destination $fixtureBin -Force
+
+          $hash = (Get-FileHash -Path $fixtureBin -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $fixtureDir "checksums.txt") -Value "$hash  $asset" -NoNewline
+
+          $port = 18765
+          $server = Start-Process -FilePath "python" -ArgumentList @("-m", "http.server", "$port", "--bind", "127.0.0.1", "--directory", $fixtureDir) -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                Invoke-WebRequest -Uri "http://127.0.0.1:$port/checksums.txt" -UseBasicParsing | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            if (-not $ready) { throw "Local fixture HTTP server did not become ready." }
+
+            $env:RELIC_VERSION = "v0.0.0-test"
+            $env:RELIC_INSTALL_DIR = $installDir
+            $env:RELIC_DOWNLOAD_BASE_URL = "http://127.0.0.1:$port"
+            $env:RELIC_NO_MODIFY_PATH = "1"
+            & .\install.ps1
+
+            $installedExe = Join-Path $installDir "relic.exe"
+            if (-not (Test-Path $installedExe)) { throw "Expected installed binary at $installedExe" }
+            & $installedExe version
+
+            Add-Content -Path $fixtureBin -Value "tampered"
+            $env:RELIC_INSTALL_DIR = $badInstallDir
+            $failed = $false
+            try {
+              & .\install.ps1
+            } catch {
+              $failed = $true
+            }
+            if (-not $failed) { throw "install.ps1 unexpectedly succeeded with mismatched checksum" }
+            if (Test-Path (Join-Path $badInstallDir "relic.exe")) { throw "Tampered binary should not have been installed" }
+          } finally {
+            if ($server -and -not $server.HasExited) {
+              Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item Env:RELIC_VERSION, Env:RELIC_INSTALL_DIR, Env:RELIC_DOWNLOAD_BASE_URL, Env:RELIC_NO_MODIFY_PATH -ErrorAction SilentlyContinue
+          }

@@ -27,7 +27,40 @@ No web app, no database, and no background HTTP server required.
 
 ## Step 1: Install `relic`
 
-### Option A — Prebuilt Binary from GitHub Releases (No Go Required)
+### Option A — One-Line Installer (Recommended, No Go Required)
+
+Both installers download the matching release binary and `checksums.txt`, verify the SHA-256 checksum before installing, and install into `~/.local/bin` without requiring `sudo`.
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://github.com/NCG77/relic/releases/latest/download/install.sh | sh
+```
+
+Pin a specific version or customize the install directory with `RELIC_VERSION` and `RELIC_INSTALL_DIR`:
+```bash
+curl -fsSL https://github.com/NCG77/relic/releases/latest/download/install.sh | \
+  RELIC_VERSION=v0.1.1 RELIC_INSTALL_DIR="$HOME/.local/bin" sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://github.com/NCG77/relic/releases/latest/download/install.ps1 | iex
+```
+
+To pin a version or customize the install directory on Windows:
+```powershell
+$env:RELIC_VERSION = "v0.1.1"
+$env:RELIC_INSTALL_DIR = "$HOME\.local\bin"
+irm https://github.com/NCG77/relic/releases/latest/download/install.ps1 | iex
+```
+
+### Option B — Homebrew (macOS / Linux)
+
+```bash
+brew install NCG77/relic/relic
+```
+
+### Fallback 1 — Manual Prebuilt Binary from GitHub Releases (No Go Required)
 
 1. Go to [GitHub Releases](https://github.com/NCG77/relic/releases) and download the binary matching your OS and architecture plus `checksums.txt`:
    - Windows: `relic_<version>_windows_amd64.exe` or `relic_<version>_windows_arm64.exe`
@@ -37,7 +70,7 @@ No web app, no database, and no background HTTP server required.
 
    **Windows (PowerShell):**
    ```powershell
-   Get-FileHash .\relic_v0.1.0_windows_amd64.exe -Algorithm SHA256
+   Get-FileHash .\relic_v0.1.1_windows_amd64.exe -Algorithm SHA256
    Get-Content .\checksums.txt | Select-String "windows_amd64"
    ```
 
@@ -46,7 +79,7 @@ No web app, no database, and no background HTTP server required.
    # Linux
    sha256sum -c --ignore-missing checksums.txt
    # macOS
-   shasum -a 256 relic_v0.1.0_darwin_arm64
+   shasum -a 256 relic_v0.1.1_darwin_arm64
    grep darwin_arm64 checksums.txt
    ```
 
@@ -55,17 +88,18 @@ No web app, no database, and no background HTTP server required.
    **Windows (PowerShell):**
    ```powershell
    New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-   Move-Item .\relic_v0.1.0_windows_amd64.exe "$HOME\.local\bin\relic.exe"
+   Move-Item .\relic_v0.1.1_windows_amd64.exe "$HOME\.local\bin\relic.exe"
    # Add $HOME\.local\bin to your user PATH if not already present, then reopen terminal
    ```
 
    **Linux / macOS:**
    ```bash
-   chmod +x ./relic_v0.1.0_darwin_arm64
-   sudo mv ./relic_v0.1.0_darwin_arm64 /usr/local/bin/relic
+   chmod +x ./relic_v0.1.1_darwin_arm64
+   mkdir -p "$HOME/.local/bin"
+   mv ./relic_v0.1.1_darwin_arm64 "$HOME/.local/bin/relic"
    ```
 
-### Option B — Direct `go install` (Go 1.25+ & Git)
+### Fallback 2 — Direct `go install` (Go 1.25+ & Git)
 
 ```bash
 go install github.com/NCG77/relic/engine/cmd/relic@latest
@@ -73,7 +107,7 @@ go install github.com/NCG77/relic/engine/cmd/relic@latest
 
 Make sure your Go bin directory (`go env GOBIN` if set, otherwise `go env GOPATH`/bin) is on your `PATH`. Because `engine` is a subdirectory module and release tags use `v*` (not `engine/v*`), `@latest` installs the latest commit on the default branch.
 
-### Option C — Build from Source (Go 1.25+ & Git)
+### Fallback 3 — Build from Source (Go 1.25+ & Git)
 
 **macOS / Linux:**
 ```bash
@@ -395,14 +429,14 @@ relic compile ./my-brain --out dist
 
 ## Publishing a GitHub Release (Maintainers)
 
-`.github/workflows/release.yml` automatically builds all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generates `checksums.txt`, and publishes a GitHub Release whenever a `v*` tag is pushed:
+`.github/workflows/release.yml` automatically builds all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generates `checksums.txt`, publishes a GitHub Release (including `install.sh` and `install.ps1` as release assets), and updates `Formula/relic.rb` on `main` (opening a pull request if branch protection blocks direct pushes) whenever a `v*` tag is pushed:
 
 ```bash
 git tag v0.1.1
 git push origin v0.1.1
 ```
 
-*(Ensure **Settings → Actions → General → Workflow permissions** allows read and write permissions for workflows on GitHub.)*
+*(Ensure **Settings → Actions → General → Workflow permissions** allows read and write permissions for workflows and creating pull requests on GitHub.)*
 
 ---
 

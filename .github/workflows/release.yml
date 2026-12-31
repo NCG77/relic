@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   build-and-release:
@@ -56,4 +57,101 @@ jobs:
           files: |
             dist/relic_*
             dist/checksums.txt
+            install.sh
+            install.ps1
           generate_release_notes: true
+
+      - name: Update Homebrew formula
+        env:
+          VERSION: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          formula_version="${VERSION#v}"
+
+          extract_sha() {
+            local asset="$1"
+            local sha
+            sha="$(awk -v target="$asset" '{ f=$2; sub(/^\*/, "", f); sub(/\r$/, "", f); if (f == target) { print tolower($1); exit } }' dist/checksums.txt)"
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "error: missing or invalid SHA-256 for ${asset} in dist/checksums.txt" >&2
+              exit 1
+            fi
+            printf '%s' "$sha"
+          }
+
+          darwin_arm64_sha="$(extract_sha "relic_${VERSION}_darwin_arm64")"
+          darwin_amd64_sha="$(extract_sha "relic_${VERSION}_darwin_amd64")"
+          linux_arm64_sha="$(extract_sha "relic_${VERSION}_linux_arm64")"
+          linux_amd64_sha="$(extract_sha "relic_${VERSION}_linux_amd64")"
+
+          git fetch origin main
+          git checkout -B main origin/main
+
+          mkdir -p Formula
+          cat > Formula/relic.rb <<EOF
+          class Relic < Formula
+            desc "Git-first personal AI engineering brain for coding agents"
+            homepage "https://github.com/NCG77/relic"
+            version "${formula_version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/NCG77/relic/releases/download/v#{version}/relic_v#{version}_darwin_arm64"
+                sha256 "${darwin_arm64_sha}"
+              end
+
+              on_intel do
+                url "https://github.com/NCG77/relic/releases/download/v#{version}/relic_v#{version}_darwin_amd64"
+                sha256 "${darwin_amd64_sha}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/NCG77/relic/releases/download/v#{version}/relic_v#{version}_linux_arm64"
+                sha256 "${linux_arm64_sha}"
+              end
+
+              on_intel do
+                url "https://github.com/NCG77/relic/releases/download/v#{version}/relic_v#{version}_linux_amd64"
+                sha256 "${linux_amd64_sha}"
+              end
+            end
+
+            def install
+              binary = Dir["relic_*"].first || "relic"
+              bin.install binary => "relic"
+            end
+
+            test do
+              assert_match "Usage:", shell_output("#{bin}/relic --help")
+            end
+          end
+          EOF
+
+          ruby -c Formula/relic.rb
+
+          if git diff --quiet Formula/relic.rb; then
+            echo "Formula/relic.rb is already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/relic.rb
+          git commit -m "chore(homebrew): update formula for ${VERSION}"
+
+          if git push origin main; then
+            echo "Updated Formula/relic.rb on main."
+          else
+            branch="chore/homebrew-formula-${VERSION}"
+            git checkout -B "$branch"
+            git push -u origin "$branch" --force-with-lease
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(homebrew): update formula for ${VERSION}" \
+              --body "Automated Homebrew formula update for release ${VERSION}."
+          fi
