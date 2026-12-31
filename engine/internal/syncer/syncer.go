@@ -355,6 +355,8 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		res.InstructionFiles = append(res.InstructionFiles, target.path)
 	}
 
+	manifestCache := make(map[skillManifestKey]*skillManifest, len(skills))
+
 	for _, root := range skillRoots {
 		for _, s := range skills {
 			if err := validateSkillNameForPath(s.Name); err != nil {
@@ -378,12 +380,29 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				continue
 			}
 
+			key := skillManifestKey{srcDir: filepath.Clean(srcDir), skillName: s.Name}
 			var skipped []string
 			var syncErr error
 			if opts.DryRun {
-				skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
+				if cached, ok := manifestCache[key]; ok {
+					skipped = cached.skipped
+				} else {
+					skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
+					if syncErr == nil {
+						manifestCache[key] = &skillManifest{skipped: skipped}
+					}
+				}
 			} else {
-				skipped, syncErr = syncSkillDir(srcDir, dstDir, opts.AllowScripts)
+				if cached, ok := manifestCache[key]; ok {
+					skipped, syncErr = syncSkillDirFromManifest(cached, dstDir)
+				} else {
+					var manifest *skillManifest
+					manifest, syncErr = syncSkillDir(srcDir, dstDir, opts.AllowScripts)
+					if syncErr == nil {
+						manifestCache[key] = manifest
+						skipped = manifest.skipped
+					}
+				}
 			}
 			if syncErr != nil {
 				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, syncErr)
@@ -879,9 +898,27 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 	return skipped, nil
 }
 
+type skillManifestKey struct {
+	srcDir    string
+	skillName string
+}
+
+type skillManifestFile struct {
+	rel     string
+	srcPath string
+}
+
+type skillManifest struct {
+	dirs    []string
+	files   []skillManifestFile
+	skipped []string
+}
+
 // syncSkillDir stages the entire skill into a sibling temp directory before swapping it
 // into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.
-func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, err error) {
+// It returns a manifest of allowed subdirectories, files, and skipped paths for reuse
+// across remaining agent roots in the same Sync call.
+func syncSkillDir(srcDir, dstDir string, allowScripts bool) (*skillManifest, error) {
 	realSrc, err := filepath.EvalSymlinks(srcDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
@@ -902,6 +939,7 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 		}
 	}()
 
+	manifest := &skillManifest{}
 	skillName := filepath.Base(dstDir)
 	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -921,18 +959,27 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 
 		if d.IsDir() {
 			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
-				skipped = append(skipped, skillName+"/"+relSlash+"/")
+				manifest.skipped = append(manifest.skipped, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
 			target := filepath.Join(stageDir, rel)
 			if !config.IsWithinDir(stageDir, target) {
 				return fmt.Errorf("unsafe destination path %q", target)
 			}
-			return os.MkdirAll(target, 0o755)
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			manifest.dirs = append(manifest.dirs, rel)
+			return nil
 		}
 
 		if d.Name() == ManagedMarkerFile {
 			return nil
+		}
+
+		target := filepath.Join(stageDir, rel)
+		if !config.IsWithinDir(stageDir, target) {
+			return fmt.Errorf("unsafe destination path %q", target)
 		}
 
 		if !allowScripts {
@@ -940,21 +987,22 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 			if infoErr != nil {
 				return infoErr
 			}
-			blocked, checkErr := isBlockedScriptFile(path, info.Mode())
-			if checkErr != nil {
-				return checkErr
+			blocked, copyErr := copyFileIfAllowed(path, target, info.Mode())
+			if copyErr != nil {
+				return copyErr
 			}
 			if blocked {
-				skipped = append(skipped, skillName+"/"+relSlash)
+				manifest.skipped = append(manifest.skipped, skillName+"/"+relSlash)
 				return nil
+			}
+		} else {
+			if err := copyFile(path, target); err != nil {
+				return err
 			}
 		}
 
-		target := filepath.Join(stageDir, rel)
-		if !config.IsWithinDir(stageDir, target) {
-			return fmt.Errorf("unsafe destination path %q", target)
-		}
-		return copyFile(path, target)
+		manifest.files = append(manifest.files, skillManifestFile{rel: rel, srcPath: path})
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -969,7 +1017,57 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 		return nil, err
 	}
 	cleanStage = false
-	return skipped, nil
+	return manifest, nil
+}
+
+// syncSkillDirFromManifest stages a skill into dstDir using a manifest previously
+// scanned during the same Sync call, avoiding redundant directory walks and header checks.
+func syncSkillDirFromManifest(manifest *skillManifest, dstDir string) ([]string, error) {
+	parentDir := filepath.Dir(dstDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create skill root %q: %w", parentDir, err)
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	cleanStage := true
+	defer func() {
+		if cleanStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	for _, rel := range manifest.dirs {
+		target := filepath.Join(stageDir, rel)
+		if !config.IsWithinDir(stageDir, target) {
+			return nil, fmt.Errorf("unsafe destination path %q", target)
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, entry := range manifest.files {
+		target := filepath.Join(stageDir, entry.rel)
+		if !config.IsWithinDir(stageDir, target) {
+			return nil, fmt.Errorf("unsafe destination path %q", target)
+		}
+		if err := copyFile(entry.srcPath, target); err != nil {
+			return nil, err
+		}
+	}
+
+	markerPath := filepath.Join(stageDir, ManagedMarkerFile)
+	if err := os.WriteFile(markerPath, []byte(managedMarkerContent), 0o644); err != nil {
+		return nil, fmt.Errorf("write managed marker %q: %w", markerPath, err)
+	}
+
+	if err := swapDir(stageDir, dstDir); err != nil {
+		return nil, err
+	}
+	cleanStage = false
+	return manifest.skipped, nil
 }
 
 func swapDir(stageDir, dstDir string) error {
@@ -1001,13 +1099,17 @@ func swapDir(stageDir, dstDir string) error {
 	return nil
 }
 
-func isBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
+func isBlockedByMetadata(path string, mode os.FileMode) bool {
 	if mode&0o111 != 0 {
-		return true, nil
+		return true
 	}
 	base := filepath.Base(path)
 	ext := strings.ToLower(filepath.Ext(base))
-	if !allowedSkillFileExts[ext] && !allowedSkillFileNames[strings.ToLower(base)] {
+	return !allowedSkillFileExts[ext] && !allowedSkillFileNames[strings.ToLower(base)]
+}
+
+func isBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
+	if isBlockedByMetadata(path, mode) {
 		return true, nil
 	}
 
@@ -1023,6 +1125,48 @@ func isBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
 		return false, fmt.Errorf("read skill file header %q: %w", path, err)
 	}
 	return hasExecutableHeader(header[:n]), nil
+}
+
+func copyFileIfAllowed(src, dst string, mode os.FileMode) (bool, error) {
+	if isBlockedByMetadata(src, mode) {
+		return true, nil
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return false, fmt.Errorf("inspect skill file %q: %w", src, err)
+	}
+	defer in.Close()
+
+	var header [512]byte
+	n, readErr := io.ReadFull(in, header[:])
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		return false, fmt.Errorf("read skill file header %q: %w", src, readErr)
+	}
+	if hasExecutableHeader(header[:n]) {
+		return true, nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return false, err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return false, err
+	}
+	defer out.Close()
+
+	if n > 0 {
+		if _, err := out.Write(header[:n]); err != nil {
+			return false, err
+		}
+	}
+	if readErr == nil {
+		if _, err := io.Copy(out, in); err != nil {
+			return false, err
+		}
+	}
+	return false, out.Close()
 }
 
 func hasExecutableHeader(header []byte) bool {

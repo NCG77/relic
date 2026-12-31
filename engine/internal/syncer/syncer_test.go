@@ -1,9 +1,12 @@
 package syncer
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -693,6 +696,320 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
 	}
+}
+
+func TestCopyFileIfAllowed_EdgeCases(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+
+	allowedCases := []struct {
+		name    string
+		file    string
+		content []byte
+	}{
+		{name: "empty file", file: "empty.txt", content: nil},
+		{name: "under 512 bytes", file: "small.md", content: []byte("# Small\nHello world.\n")},
+		{name: "exact 512 bytes", file: "exact512.md", content: bytes.Repeat([]byte("a"), 512)},
+		{name: "over 512 bytes", file: "large.md", content: bytes.Repeat([]byte("0123456789abcdef"), 100)},
+		{name: "allowed filename LICENSE", file: "LICENSE", content: []byte("MIT License\n")},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filepath.Join(srcDir, tc.file)
+			dst := filepath.Join(dstDir, tc.file)
+			if err := os.WriteFile(src, tc.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			blocked, err := copyFileIfAllowed(src, dst, 0o644)
+			if err != nil {
+				t.Fatalf("copyFileIfAllowed() error: %v", err)
+			}
+			if blocked {
+				t.Fatalf("expected %q to be allowed, got blocked=true", tc.file)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatalf("read copied file %q: %v", dst, err)
+			}
+			if !bytes.Equal(got, tc.content) {
+				t.Fatalf("copied bytes mismatch for %q: got %d bytes, want %d bytes", tc.file, len(got), len(tc.content))
+			}
+		})
+	}
+
+	blockedCases := []struct {
+		name    string
+		file    string
+		mode    os.FileMode
+		content []byte
+	}{
+		{name: "BOM-prefixed shebang", file: "bom-shebang.txt", mode: 0o644, content: []byte("\xef\xbb\xbf#!/bin/sh\necho hi\n")},
+		{name: "shebang header", file: "shebang.md", mode: 0o644, content: []byte("#!/usr/bin/env bash\necho hi\n")},
+		{name: "ELF header", file: "elf.txt", mode: 0o644, content: []byte("\x7fELF\x02\x01\x01\x00")},
+		{name: "PE header", file: "pe.txt", mode: 0o644, content: []byte("MZ\x90\x00\x03\x00")},
+		{name: "Mach-O header", file: "macho.txt", mode: 0o644, content: []byte("\xcf\xfa\xed\xfe\x07\x00\x00\x01")},
+		{name: "ZIP header", file: "zip.txt", mode: 0o644, content: []byte("PK\x03\x04zip-bytes")},
+		{name: "executable bit on md", file: "exec.md", mode: 0o755, content: []byte("# Safe looking markdown\n")},
+		{name: "disallowed extension", file: "helper.py", mode: 0o644, content: []byte("print('hi')\n")},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filepath.Join(srcDir, tc.file)
+			dst := filepath.Join(dstDir, "blocked", tc.file)
+			if err := os.WriteFile(src, tc.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			blocked, err := copyFileIfAllowed(src, dst, tc.mode)
+			if err != nil {
+				t.Fatalf("copyFileIfAllowed() error: %v", err)
+			}
+			if !blocked {
+				t.Fatalf("expected %q to be blocked, got blocked=false", tc.file)
+			}
+			if _, err := os.Stat(dst); !os.IsNotExist(err) {
+				t.Fatalf("blocked file %q must not create destination %q", tc.file, dst)
+			}
+		})
+	}
+
+	t.Run("missing allowlisted file returns error", func(t *testing.T) {
+		missing := filepath.Join(srcDir, "missing.txt")
+		dst := filepath.Join(dstDir, "missing.txt")
+		if _, err := copyFileIfAllowed(missing, dst, 0o644); err == nil {
+			t.Fatal("expected error for missing allowlisted file")
+		}
+		if _, err := os.Stat(dst); !os.IsNotExist(err) {
+			t.Fatal("destination must not be created on read failure")
+		}
+	})
+}
+
+func TestSync_MultiRootManifestReuseAndEdgeCases(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	largeContent := strings.Repeat("0123456789abcdef\n", 64)
+	exact512Content := strings.Repeat("x", 512)
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":                             "# Brain\n",
+		"skills/audit/SKILL.md":                 "---\nname: audit\ndescription: Audit skill.\n---\n\n# Audit\n",
+		"skills/audit/notes/empty.txt":          "",
+		"skills/audit/notes/small.md":           "# Small note\n",
+		"skills/audit/notes/exact512.md":        exact512Content,
+		"skills/audit/notes/large.md":           largeContent,
+		"skills/audit/notes/bom-shebang.txt":    "\xef\xbb\xbf#!/bin/sh\necho bom\n",
+		"skills/audit/notes/elf.txt":            "\x7fELF\x02\x01\x01\x00",
+		"skills/audit/helper.py":                "print('blocked')\n",
+		"skills/audit/scripts/run.sh":           "#!/bin/sh\necho hi\n",
+	})
+	emptySubDir := filepath.Join(filepath.Dir(brain.Skills[0].FilePath), "empty-subdir")
+	if err := os.MkdirAll(emptySubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	projectDir := t.TempDir()
+	dryRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true})
+	if err != nil {
+		t.Fatalf("Sync(DryRun) error: %v", err)
+	}
+	res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if !slices.Equal(dryRes.SkippedScripts, res.SkippedScripts) {
+		t.Fatalf("multi-root dry-run SkippedScripts %v != real sync SkippedScripts %v", dryRes.SkippedScripts, res.SkippedScripts)
+	}
+
+	expectedSkipped := []string{
+		"audit/helper.py",
+		"audit/notes/bom-shebang.txt",
+		"audit/notes/elf.txt",
+		"audit/scripts/",
+	}
+	if !slices.Equal(res.SkippedScripts, expectedSkipped) {
+		t.Fatalf("SkippedScripts = %v, want %v", res.SkippedScripts, expectedSkipped)
+	}
+	if len(res.SkillDirs) != 3 {
+		t.Fatalf("expected 3 project skill roots, got %d (%v)", len(res.SkillDirs), res.SkillDirs)
+	}
+
+	roots := []string{
+		filepath.Join(projectDir, ".claude", "skills", "audit"),
+		filepath.Join(projectDir, ".cursor", "skills", "audit"),
+		filepath.Join(projectDir, ".agents", "skills", "audit"),
+	}
+	expectedFiles := map[string]string{
+		"notes/empty.txt":   "",
+		"notes/small.md":    "# Small note\n",
+		"notes/exact512.md": exact512Content,
+		"notes/large.md":    largeContent,
+	}
+	for _, root := range roots {
+		if !hasManagedMarker(root) {
+			t.Errorf("expected .relic-managed in %q", root)
+		}
+		if info, err := os.Stat(filepath.Join(root, "empty-subdir")); err != nil || !info.IsDir() {
+			t.Errorf("expected empty-subdir to be preserved in %q (err=%v)", root, err)
+		}
+		for rel, want := range expectedFiles {
+			got, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Errorf("read %q in %q: %v", rel, root, err)
+				continue
+			}
+			if string(got) != want {
+				t.Errorf("content mismatch for %q in %q: got %d bytes, want %d bytes", rel, root, len(got), len(want))
+			}
+		}
+		for _, blocked := range []string{"helper.py", "notes/bom-shebang.txt", "notes/elf.txt", "scripts/run.sh"} {
+			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(blocked))); !os.IsNotExist(err) {
+				t.Errorf("blocked file %q must not exist in %q", blocked, root)
+			}
+		}
+	}
+
+	t.Run("lazy scan populates manifest when first root is unmanaged and skipped", func(t *testing.T) {
+		partialProj := t.TempDir()
+		unmanagedClaude := filepath.Join(partialProj, ".claude", "skills", "audit", "SKILL.md")
+		writeTestFile(t, unmanagedClaude, "# User Owned\n")
+
+		partialDry, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: partialProj, DryRun: true})
+		if err != nil {
+			t.Fatalf("partial dry-run Sync() error: %v", err)
+		}
+		partialRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: partialProj})
+		if err != nil {
+			t.Fatalf("partial Sync() error: %v", err)
+		}
+		if len(partialRes.SkippedSkills) != 1 || len(partialRes.SkillDirs) != 2 {
+			t.Fatalf("expected 1 skipped skill and 2 synced roots, got skipped=%v synced=%v", partialRes.SkippedSkills, partialRes.SkillDirs)
+		}
+		if !slices.Equal(partialDry.SkippedScripts, expectedSkipped) || !slices.Equal(partialRes.SkippedScripts, expectedSkipped) {
+			t.Fatalf("partial SkippedScripts mismatch: dry=%v real=%v want=%v", partialDry.SkippedScripts, partialRes.SkippedScripts, expectedSkipped)
+		}
+		gotUser, err := os.ReadFile(unmanagedClaude)
+		if err != nil || string(gotUser) != "# User Owned\n" {
+			t.Fatalf("unmanaged skill in first root was overwritten: %q err=%v", string(gotUser), err)
+		}
+		for _, syncedRoot := range []string{
+			filepath.Join(partialProj, ".cursor", "skills", "audit", "notes", "large.md"),
+			filepath.Join(partialProj, ".agents", "skills", "audit", "notes", "large.md"),
+		} {
+			got, err := os.ReadFile(syncedRoot)
+			if err != nil || string(got) != largeContent {
+				t.Errorf("expected synced file %q to match largeContent (err=%v)", syncedRoot, err)
+			}
+		}
+	})
+
+	t.Run("skill skipped in every root is never scanned", func(t *testing.T) {
+		symlinkBrain := loadTestBrain(t, map[string]string{
+			"AGENTS.md":             "# Brain\n",
+			"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		})
+		srcSkillDir := filepath.Dir(symlinkBrain.Skills[0].FilePath)
+		secret := filepath.Join(t.TempDir(), "secret.txt")
+		writeTestFile(t, secret, "SECRET")
+		if err := os.Symlink(secret, filepath.Join(srcSkillDir, "leak.txt")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		skipProj := t.TempDir()
+		for _, root := range []string{".claude", ".cursor", ".agents"} {
+			writeTestFile(t, filepath.Join(skipProj, root, "skills", "alpha", "SKILL.md"), "# Unmanaged\n")
+		}
+		if _, err := Sync(symlinkBrain, Options{Scope: ScopeProject, TargetDir: skipProj, DryRun: true}); err != nil {
+			t.Fatalf("dry-run Sync() should not scan skill skipped in every root: %v", err)
+		}
+		if _, err := Sync(symlinkBrain, Options{Scope: ScopeProject, TargetDir: skipProj}); err != nil {
+			t.Fatalf("Sync() should not scan skill skipped in every root: %v", err)
+		}
+	})
+}
+
+func TestSync_AtomicStagePreservesExistingOnUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0000 permission test requires non-root Unix")
+	}
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha v1\n",
+	})
+	projectDir := t.TempDir()
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+		t.Fatal(err)
+	}
+
+	unreadablePath := filepath.Join(filepath.Dir(brain.Skills[0].FilePath), "unreadable.md")
+	writeTestFile(t, unreadablePath, "# Secret\n")
+	if err := os.Chmod(unreadablePath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
+
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err == nil {
+		t.Fatal("expected Sync() to fail on unreadable allowlisted file")
+	}
+	for _, root := range []string{".claude", ".cursor", ".agents"} {
+		dstSkill := filepath.Join(projectDir, root, "skills", "alpha", "SKILL.md")
+		data, err := os.ReadFile(dstSkill)
+		if err != nil || !strings.Contains(string(data), "# Alpha v1") {
+			t.Fatalf("existing skill in %s was corrupted on unreadable-file failure: data=%q err=%v", root, string(data), err)
+		}
+	}
+}
+
+func BenchmarkSync_MultiSkillMultiRoot(b *testing.B) {
+	b.Setenv("RELIC_HOME", b.TempDir())
+	brainDir := b.TempDir()
+	if err := os.WriteFile(filepath.Join(brainDir, "AGENTS.md"), []byte("# Benchmark Brain\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	body := strings.Repeat("Reference documentation line.\n", 25)
+	for i := range 50 {
+		skillName := fmt.Sprintf("skill-%02d", i)
+		refDir := filepath.Join(brainDir, "skills", skillName, "references")
+		if err := os.MkdirAll(refDir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		skillMD := fmt.Sprintf("---\nname: %s\ndescription: Skill %d.\n---\n\n# %s\n\n%s", skillName, i, skillName, body)
+		if err := os.WriteFile(filepath.Join(brainDir, "skills", skillName, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		for j := range 4 {
+			if err := os.WriteFile(filepath.Join(refDir, fmt.Sprintf("doc-%d.md", j)), []byte(body), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
+	if err != nil || len(valErrs) > 0 {
+		b.Fatalf("ValidateBrainDir failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	b.Run("dry-run", func(b *testing.B) {
+		projDir := b.TempDir()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projDir, DryRun: true}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("cold-sync", func(b *testing.B) {
+		for b.Loop() {
+			b.StopTimer()
+			projDir := b.TempDir()
+			b.StartTimer()
+			if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projDir}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {
