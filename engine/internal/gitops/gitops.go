@@ -9,13 +9,21 @@ import (
 	"strings"
 )
 
-func runGit(dir string, args ...string) (string, error) {
-	cmdArgs := []string{
-		"-c", "core.hooksPath=",
-		"-c", "protocol.ext.allow=never",
-		"-c", "protocol.fd.allow=never",
-		"-c", "submodule.recurse=false",
-	}
+var safeGitConfigArgs = []string{
+	"-c", "core.hooksPath=",
+	"-c", "core.fsmonitor=false",
+	"-c", "diff.external=",
+	"-c", "core.askPass=",
+	"-c", "core.editor=",
+	"-c", "core.pager=cat",
+	"-c", "protocol.ext.allow=never",
+	"-c", "protocol.fd.allow=never",
+	"-c", "submodule.recurse=false",
+}
+
+func newGitCmd(dir string, args ...string) *exec.Cmd {
+	cmdArgs := make([]string, 0, len(safeGitConfigArgs)+2+len(args))
+	cmdArgs = append(cmdArgs, safeGitConfigArgs...)
 	if dir != "" {
 		cmdArgs = append(cmdArgs, "-C", dir)
 	}
@@ -23,6 +31,74 @@ func runGit(dir string, args ...string) (string, error) {
 
 	cmd := exec.Command("git", cmdArgs...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd
+}
+
+func isUnsafeRepoLocalConfigKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "core.sshcommand", "core.gitproxy", "credential.helper", "gpg.program":
+		return true
+	}
+	if strings.HasPrefix(k, "credential.") && strings.HasSuffix(k, ".helper") {
+		return true
+	}
+	if strings.HasPrefix(k, "filter.") && (strings.HasSuffix(k, ".clean") || strings.HasSuffix(k, ".smudge") || strings.HasSuffix(k, ".process")) {
+		return true
+	}
+	if strings.HasPrefix(k, "diff.") && (strings.HasSuffix(k, ".textconv") || strings.HasSuffix(k, ".command")) {
+		return true
+	}
+	if strings.HasPrefix(k, "remote.") && (strings.HasSuffix(k, ".uploadpack") || strings.HasSuffix(k, ".receivepack")) {
+		return true
+	}
+	if strings.HasPrefix(k, "gpg.") && strings.HasSuffix(k, ".program") {
+		return true
+	}
+	if strings.HasPrefix(k, "merge.") && strings.HasSuffix(k, ".driver") {
+		return true
+	}
+	return false
+}
+
+// validateRepoLocalConfig rejects executable config entries defined in repo-local
+// or worktree Git config while preserving user global/system configuration.
+func validateRepoLocalConfig(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	cmd := newGitCmd(dir, "config", "--show-scope", "--null", "--list")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		// Non-existent dir or unreadable config will be surfaced by the actual git call.
+		return nil
+	}
+
+	parts := bytes.Split(stdout.Bytes(), []byte{0})
+	for i := 0; i+1 < len(parts); i += 2 {
+		scope := string(parts[i])
+		if scope != "local" && scope != "worktree" {
+			continue
+		}
+		entry := string(parts[i+1])
+		key, val, hasVal := strings.Cut(entry, "\n")
+		if hasVal && strings.TrimSpace(val) == "" {
+			continue
+		}
+		if isUnsafeRepoLocalConfigKey(key) {
+			return fmt.Errorf("unsafe repo-local git config key %q is not allowed", key)
+		}
+	}
+	return nil
+}
+
+func runGit(dir string, args ...string) (string, error) {
+	if err := validateRepoLocalConfig(dir); err != nil {
+		return "", err
+	}
+	cmd := newGitCmd(dir, args...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -482,7 +558,7 @@ func PullWithSummary(repoDir string, dryRun bool) (*PullResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	diffStat, err := runGit(repoDir, "diff", "--stat", rangeSpec)
+	diffStat, err := runGit(repoDir, "diff", "--no-ext-diff", "--stat", rangeSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +605,9 @@ func CommitFiles(repoDir string, relPaths []string, message string) (committed b
 		}
 		cleanRels = append(cleanRels, cleanRel)
 	}
+	if err := validateRepoLocalConfig(repoDir); err != nil {
+		return false, err
+	}
 	if !IsGitRepo(repoDir) {
 		return false, nil
 	}
@@ -536,17 +615,8 @@ func CommitFiles(repoDir string, relPaths []string, message string) (committed b
 	if _, err := runGit(repoDir, addArgs...); err != nil {
 		return false, err
 	}
-	diffArgs := []string{
-		"-c", "core.hooksPath=",
-		"-c", "protocol.ext.allow=never",
-		"-c", "protocol.fd.allow=never",
-		"-C", repoDir,
-		"diff", "--cached", "--quiet", "--",
-	}
-	diffArgs = append(diffArgs, cleanRels...)
-	checkCmd := exec.Command("git", diffArgs...)
-	checkCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if err := checkCmd.Run(); err == nil {
+	diffArgs := append([]string{"diff", "--cached", "--quiet", "--no-ext-diff", "--"}, cleanRels...)
+	if err := newGitCmd(repoDir, diffArgs...).Run(); err == nil {
 		return false, nil
 	}
 	if _, err := runGit(repoDir, "commit", "-m", message); err != nil {

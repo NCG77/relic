@@ -346,6 +346,144 @@ func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
 	})
 }
 
+func TestGitOps_BlocksFSMonitorAndExternalDiff(t *testing.T) {
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	runTestGit(t, "", "clone", remoteDir, seedDir)
+	runTestGit(t, seedDir, "config", "user.email", "test@example.com")
+	runTestGit(t, seedDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "initial")
+	runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
+
+	cloneDir := filepath.Join(t.TempDir(), "clone")
+	if _, _, err := CloneOrPull(remoteDir, cloneDir, "", false); err != nil {
+		t.Fatalf("CloneOrPull() error: %v", err)
+	}
+	runTestGit(t, cloneDir, "config", "user.email", "test@example.com")
+	runTestGit(t, cloneDir, "config", "user.name", "Test User")
+
+	markerDir := t.TempDir()
+	fsmonMarker := filepath.Join(markerDir, "fsmonitor.marker")
+	diffMarker := filepath.Join(markerDir, "diff_external.marker")
+	askPassMarker := filepath.Join(markerDir, "askpass.marker")
+	editorMarker := filepath.Join(markerDir, "editor.marker")
+	pagerMarker := filepath.Join(markerDir, "pager.marker")
+
+	markerCmd := func(marker string) string {
+		return "sh -c 'printf EXECUTED > \"" + filepath.ToSlash(marker) + "\"'"
+	}
+
+	runTestGit(t, cloneDir, "config", "core.fsmonitor", markerCmd(fsmonMarker))
+	runTestGit(t, cloneDir, "config", "diff.external", markerCmd(diffMarker))
+	runTestGit(t, cloneDir, "config", "core.askPass", markerCmd(askPassMarker))
+	runTestGit(t, cloneDir, "config", "core.editor", markerCmd(editorMarker))
+	runTestGit(t, cloneDir, "config", "core.pager", markerCmd(pagerMarker))
+
+	// CommitFiles stages, runs diff --cached --quiet --no-ext-diff, and commits.
+	writeFile(t, filepath.Join(cloneDir, "STYLE.md"), "# Style\n\n- Explicit error returns.\n")
+	committed, err := CommitFiles(cloneDir, []string{"STYLE.md"}, "style: explicit errors")
+	if err != nil || !committed {
+		t.Fatalf("CommitFiles() failed: committed=%v err=%v", committed, err)
+	}
+	// Reset back without triggering fsmonitor from the test helper so PullWithSummary can fast-forward cleanly.
+	runTestGit(t, cloneDir, "-c", "core.fsmonitor=false", "reset", "--hard", "HEAD~1")
+
+	// Push an upstream change and pull with summary (both dry-run and apply).
+	writeFile(t, filepath.Join(seedDir, "STYLE.md"), "# Style\n\n- Remote rule.\n")
+	runTestGit(t, seedDir, "add", "STYLE.md")
+	runTestGit(t, seedDir, "commit", "-m", "remote update")
+	runTestGit(t, seedDir, "push")
+
+	dryRes, err := PullWithSummary(cloneDir, true)
+	if err != nil {
+		t.Fatalf("PullWithSummary(dryRun) error: %v", err)
+	}
+	if dryRes.Updated || !strings.Contains(dryRes.DiffStat, "STYLE.md") {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+
+	pullRes, err := PullWithSummary(cloneDir, false)
+	if err != nil {
+		t.Fatalf("PullWithSummary(apply) error: %v", err)
+	}
+	if !pullRes.Updated || !strings.Contains(pullRes.DiffStat, "STYLE.md") {
+		t.Fatalf("unexpected apply result: %+v", pullRes)
+	}
+
+	for _, marker := range []string{fsmonMarker, diffMarker, askPassMarker, editorMarker, pagerMarker} {
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Errorf("repo-local config command unexpectedly executed: marker %s exists", marker)
+		}
+	}
+}
+
+func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
+	unsafeKeys := []string{
+		"core.sshCommand",
+		"credential.helper",
+		"credential.https://github.com.helper",
+		"filter.evil.clean",
+		"filter.evil.smudge",
+		"filter.evil.process",
+		"diff.evil.textconv",
+		"remote.origin.uploadpack",
+		"gpg.program",
+		"merge.evil.driver",
+	}
+
+	for _, key := range unsafeKeys {
+		t.Run(key, func(t *testing.T) {
+			repo := t.TempDir()
+			runTestGit(t, repo, "init")
+			runTestGit(t, repo, "config", "user.email", "test@example.com")
+			runTestGit(t, repo, "config", "user.name", "Test User")
+			writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n")
+			runTestGit(t, repo, "add", "STYLE.md")
+			runTestGit(t, repo, "commit", "-m", "init")
+
+			marker := filepath.Join(t.TempDir(), "pwn.marker")
+			payload := "sh -c 'printf EXECUTED > \"" + filepath.ToSlash(marker) + "\"'"
+			runTestGit(t, repo, "config", key, payload)
+
+			if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+				t.Fatalf("RepoRoot() with %s: expected unsafe config error, got %v", key, err)
+			}
+			writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n\n- Updated.\n")
+			if committed, err := CommitFiles(repo, []string{"STYLE.md"}, "update"); err == nil || committed || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
+				t.Fatalf("CommitFiles() with %s: expected unsafe config error, got committed=%v err=%v", key, committed, err)
+			}
+			if _, statErr := os.Stat(marker); statErr == nil {
+				t.Fatalf("unsafe config %s executed: marker %s exists", key, marker)
+			}
+		})
+	}
+
+	// Global config entries (e.g., user's ~/.gitconfig credential.helper or core.sshCommand)
+	// must NOT be rejected by repo-local config validation.
+	t.Run("preserves_global_config", func(t *testing.T) {
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		writeFile(t, globalCfg, "[credential]\n\thelper = store\n[core]\n\tsshCommand = ssh\n")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		runTestGit(t, repo, "config", "user.email", "test@example.com")
+		runTestGit(t, repo, "config", "user.name", "Test User")
+		// Empty repo-local reset value should also be allowed.
+		runTestGit(t, repo, "config", "credential.helper", "")
+
+		if _, err := RepoRoot(repo); err != nil {
+			t.Fatalf("RepoRoot() unexpectedly rejected global config: %v", err)
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
