@@ -99,6 +99,126 @@ func TestValidationAndSymlinkRejection(t *testing.T) {
 	}
 }
 
+func TestGitExclude_SymlinkAndWorktreeValidation(t *testing.T) {
+	t.Run("rejects symlinked .git/info directory", func(t *testing.T) {
+		proj := t.TempDir()
+		outside := t.TempDir()
+		initGit(t, proj)
+		infoDir := filepath.Join(proj, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := EnsureGitExclude(proj); err == nil {
+			t.Fatal("expected EnsureGitExclude to reject symlinked .git/info")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("outside/exclude must not be created, stat err=%v", err)
+		}
+		if _, err := RemoveGitExclude(proj); err == nil {
+			t.Fatal("expected RemoveGitExclude to reject symlinked .git/info")
+		}
+	})
+
+	t.Run("rejects symlinked .git/info/exclude file", func(t *testing.T) {
+		proj := t.TempDir()
+		outside := t.TempDir()
+		initGit(t, proj)
+		target := filepath.Join(outside, "target.txt")
+		original := excludeStartMarker + "\n" + excludeEntry + "\n" + excludeEndMarker + "\nkeep\n"
+		if err := os.WriteFile(target, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		excludePath := filepath.Join(proj, ".git", "info", "exclude")
+		_ = os.Remove(excludePath)
+		if err := os.Symlink(target, excludePath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := EnsureGitExclude(proj); err == nil {
+			t.Fatal("expected EnsureGitExclude to reject symlinked exclude file")
+		}
+		if _, err := RemoveGitExclude(proj); err == nil {
+			t.Fatal("expected RemoveGitExclude to reject symlinked exclude file")
+		}
+		after, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != original {
+			t.Fatalf("outside target was modified: %q", string(after))
+		}
+	})
+
+	t.Run("rejects unverified external .git gitfile", func(t *testing.T) {
+		proj := t.TempDir()
+		outside := t.TempDir()
+		initGit(t, proj)
+		externalGitDir := filepath.Join(outside, "external-gitdir")
+		if err := os.Rename(filepath.Join(proj, ".git"), externalGitDir); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(externalGitDir, "info", "exclude"))
+		if err := os.WriteFile(filepath.Join(proj, ".git"), []byte("gitdir: "+externalGitDir+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := EnsureGitExclude(proj); err == nil {
+			t.Fatal("expected EnsureGitExclude to reject unverified external .git gitfile")
+		}
+		if _, err := os.Stat(filepath.Join(externalGitDir, "info", "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("external-gitdir/info/exclude must not be created, stat err=%v", err)
+		}
+	})
+
+	t.Run("allows symlinked repo root and legitimate git worktree", func(t *testing.T) {
+		mainRepo := t.TempDir()
+		initGit(t, mainRepo)
+		runMemGit(t, mainRepo, "config", "user.email", "test@example.com")
+		runMemGit(t, mainRepo, "config", "user.name", "Test User")
+		if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("# Main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runMemGit(t, mainRepo, "add", "README.md")
+		runMemGit(t, mainRepo, "commit", "-m", "initial")
+
+		linkRepo := filepath.Join(t.TempDir(), "repo-link")
+		if err := os.Symlink(mainRepo, linkRepo); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if changed, err := EnsureGitExclude(linkRepo); err != nil || !changed {
+			t.Fatalf("EnsureGitExclude through symlinked repo failed: changed=%v err=%v", changed, err)
+		}
+		if removed, err := RemoveGitExclude(linkRepo); err != nil || !removed {
+			t.Fatalf("RemoveGitExclude through symlinked repo failed: removed=%v err=%v", removed, err)
+		}
+
+		wtDir := filepath.Join(t.TempDir(), "wt-mem")
+		runMemGit(t, mainRepo, "worktree", "add", "-b", "wt-mem", wtDir)
+		if changed, err := EnsureGitExclude(wtDir); err != nil || !changed {
+			t.Fatalf("EnsureGitExclude in worktree failed: changed=%v err=%v", changed, err)
+		}
+		excludeData, err := os.ReadFile(filepath.Join(mainRepo, ".git", "info", "exclude"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(excludeData), excludeEntry) {
+			t.Fatalf("expected %q in common .git/info/exclude, got:\n%s", excludeEntry, string(excludeData))
+		}
+		if removed, err := RemoveGitExclude(wtDir); err != nil || !removed {
+			t.Fatalf("RemoveGitExclude in worktree failed: removed=%v err=%v", removed, err)
+		}
+	})
+}
+
+func runMemGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmdArgs := append([]string{"-C", dir}, args...)
+	if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
 func initGit(t *testing.T, dir string) {
 	t.Helper()
 	cmd := exec.Command("git", "-C", dir, "init")

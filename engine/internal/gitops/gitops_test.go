@@ -177,6 +177,175 @@ func TestGitOps_NonGitAndDetachedHead(t *testing.T) {
 	}
 }
 
+func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
+	t.Run("rejects symlinked .git entry", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		runTestGit(t, repo, "init")
+		externalGit := filepath.Join(outside, "real-git")
+		if err := os.Rename(filepath.Join(repo, ".git"), externalGit); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(externalGit, filepath.Join(repo, ".git")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected symlinked .git entry to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked .git/info directory", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		runTestGit(t, repo, "init")
+		infoDir := filepath.Join(repo, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected symlinked .git/info directory to be rejected")
+		}
+		if err := WriteExcludeFile(filepath.Join(infoDir, "exclude"), []byte("canary\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile to reject symlinked .git/info directory")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("outside/exclude must not be created, stat err=%v", err)
+		}
+	})
+
+	t.Run("rejects symlinked .git/info/exclude file", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		runTestGit(t, repo, "init")
+		target := filepath.Join(outside, "target.txt")
+		writeFile(t, target, "untouched\n")
+
+		excludePath := filepath.Join(repo, ".git", "info", "exclude")
+		_ = os.Remove(excludePath)
+		if err := os.Symlink(target, excludePath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected symlinked .git/info/exclude file to be rejected")
+		}
+		if _, err := ReadExcludeFile(excludePath); err == nil {
+			t.Fatal("expected ReadExcludeFile to reject symlinked exclude file")
+		}
+		if err := WriteExcludeFile(excludePath, []byte("overwritten\n")); err == nil {
+			t.Fatal("expected WriteExcludeFile to reject symlinked exclude file")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "untouched\n" {
+			t.Fatalf("outside target was modified: %q", string(got))
+		}
+	})
+
+	t.Run("rejects unverified external .git gitfile", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := t.TempDir()
+		runTestGit(t, repo, "init")
+		externalGitDir := filepath.Join(outside, "external-gitdir")
+		if err := os.Rename(filepath.Join(repo, ".git"), externalGitDir); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(repo, ".git"), "gitdir: "+externalGitDir+"\n")
+
+		if _, err := ExcludeFile(repo); err == nil {
+			t.Fatal("expected unverified external .git gitfile to be rejected")
+		}
+	})
+
+	t.Run("allows symlinked repository root", func(t *testing.T) {
+		realRepo := t.TempDir()
+		runTestGit(t, realRepo, "init")
+		linkRepo := filepath.Join(t.TempDir(), "repo-link")
+		if err := os.Symlink(realRepo, linkRepo); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		got, err := ExcludeFile(linkRepo)
+		if err != nil {
+			t.Fatalf("ExcludeFile() through symlinked repo root failed: %v", err)
+		}
+		wantReal, err := filepath.EvalSymlinks(realRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(wantReal, ".git", "info", "exclude")
+		if got != want {
+			t.Fatalf("ExcludeFile() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("allows legitimate git worktree and rejects symlinked common info", func(t *testing.T) {
+		mainRepo := t.TempDir()
+		runTestGit(t, mainRepo, "init")
+		runTestGit(t, mainRepo, "config", "user.email", "test@example.com")
+		runTestGit(t, mainRepo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(mainRepo, "README.md"), "# Main\n")
+		runTestGit(t, mainRepo, "add", "README.md")
+		runTestGit(t, mainRepo, "commit", "-m", "initial")
+
+		wtDir := filepath.Join(t.TempDir(), "wt-feature")
+		runTestGit(t, mainRepo, "worktree", "add", "-b", "feature", wtDir)
+
+		got, err := ExcludeFile(wtDir)
+		if err != nil {
+			t.Fatalf("ExcludeFile() on worktree failed: %v", err)
+		}
+		realMain, err := filepath.EvalSymlinks(mainRepo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(realMain, ".git", "info", "exclude")
+		if got != want {
+			t.Fatalf("worktree ExcludeFile() = %q, want %q", got, want)
+		}
+
+		// Replace common info dir with a symlink and verify worktree rejects it.
+		outside := t.TempDir()
+		infoDir := filepath.Join(realMain, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := ExcludeFile(wtDir); err == nil {
+			t.Fatal("expected worktree with symlinked common info dir to be rejected")
+		}
+	})
+
+	t.Run("WriteExcludeFile creates missing info directory safely", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		infoDir := filepath.Join(repo, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		excludePath, err := ExcludeFile(repo)
+		if err != nil {
+			t.Fatalf("ExcludeFile() with missing info dir failed: %v", err)
+		}
+		if err := WriteExcludeFile(excludePath, []byte("CLAUDE.md\n")); err != nil {
+			t.Fatalf("WriteExcludeFile() failed: %v", err)
+		}
+		data, err := ReadExcludeFile(excludePath)
+		if err != nil {
+			t.Fatalf("ReadExcludeFile() failed: %v", err)
+		}
+		if string(data) != "CLAUDE.md\n" {
+			t.Fatalf("ReadExcludeFile() = %q, want %q", string(data), "CLAUDE.md\n")
+		}
+	})
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
