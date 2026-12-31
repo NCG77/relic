@@ -100,15 +100,28 @@ type saveProjectContextInput struct {
 
 func runMCP(args []string, stderr io.Writer) int {
 	var defaultSource, defaultBranch string
+	var defaultLayers []string
+	noLayers := false
 	allowWrites := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--layer <url|path>] [--pack <url|path>] [--no-layers] [--allow-writes]")
 			return 0
 		case arg == "--allow-writes":
 			allowWrites = true
+		case arg == "--no-layers":
+			noLayers = true
+		case arg == "--layer" || arg == "--pack" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--pack="):
+			name := flagBaseName(arg, "--layer", "--pack")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			defaultLayers = append(defaultLayers, val)
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
@@ -135,7 +148,7 @@ func runMCP(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	server := newMCPServer(defaultSource, defaultBranch, allowWrites)
+	server := newMCPServerWithLayers(defaultSource, defaultBranch, defaultLayers, !noLayers, allowWrites)
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "relic mcp error: %v\n", err)
 		return 1
@@ -144,6 +157,10 @@ func runMCP(args []string, stderr io.Writer) int {
 }
 
 func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Server {
+	return newMCPServerWithLayers(defaultSource, defaultBranch, nil, true, allowWrites)
+}
+
+func newMCPServerWithLayers(defaultSource, defaultBranch string, defaultLayers []string, includeConfiguredLayers, allowWrites bool) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "relic",
 		Version: "0.2.1",
@@ -158,7 +175,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if effectiveBranch == "" {
 			effectiveBranch = defaultBranch
 		}
-		return resolveBrainWithOptions(effectiveSource, effectiveBranch, refresh, resolveOptions{
+		return resolveComposedBrain(effectiveSource, effectiveBranch, refresh, defaultLayers, includeConfiguredLayers, resolveOptions{
 			ReadOnly: !allowWrites,
 		})
 	}
@@ -206,7 +223,11 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 		for _, s := range brain.Skills {
 			if s.Name == skillName {
-				content, readErr := readSafeSkillFile(brain.Dir, s.FilePath)
+				skillRoot := s.LayerDir
+				if skillRoot == "" {
+					skillRoot = brain.Dir
+				}
+				content, readErr := readSafeSkillFile(skillRoot, s.FilePath)
 				if readErr != nil {
 					return nil, nil, fmt.Errorf("read skill %q: %w", skillName, readErr)
 				}
@@ -592,6 +613,13 @@ func formatSkillsIndex(brainName string, brain *skill.Brain) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", brainName)
 	fmt.Fprintf(&b, "Style rules in STYLE.md: %d\n\n", style.CountRules(brain.StyleMD))
+	if len(brain.Layers) > 0 {
+		fmt.Fprintf(&b, "Layers (read-only overlays, precedence: %s):\n", strings.Join(brain.LayerPrecedence(), " > "))
+		for _, layer := range brain.Layers {
+			fmt.Fprintf(&b, "- `%s`: %s\n", layer.Name, layer.Source)
+		}
+		b.WriteString("\n")
+	}
 	if warnings := style.CheckBudget(brain.StyleMD); len(warnings) > 0 {
 		fmt.Fprintf(&b, "> Budget warning: %s\n\n", strings.Join(warnings, " "))
 	}
@@ -602,6 +630,9 @@ func formatSkillsIndex(brainName string, brain *skill.Brain) string {
 	b.WriteString("## Skills\n\n")
 	for _, s := range brain.Skills {
 		var meta []string
+		if len(brain.Layers) > 0 && s.LayerName != "" {
+			meta = append(meta, "layer: "+s.LayerName)
+		}
 		if len(s.Profiles) > 0 {
 			meta = append(meta, "profiles: "+strings.Join(s.Profiles, ", "))
 		}

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestCompile_GeneratesOutputsAndProfiles(t *testing.T) {
@@ -414,3 +416,55 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestCompileWithLayers_ComposesInstructionsSkillsAndProvenance(t *testing.T) {
+	primaryDir := t.TempDir()
+	writeFile(t, filepath.Join(primaryDir, "AGENTS.md"), "# Personal Brain\n\nPersonal rules.\n")
+	writeFile(t, filepath.Join(primaryDir, "STYLE.md"), "# Personal Style\n\n## General\n- Personal rule.\n")
+	writeFile(t, filepath.Join(primaryDir, "skills", "shared", "SKILL.md"), "---\nname: shared\ndescription: Primary shared.\nprofiles: [coding]\n---\n\n# Primary Shared Body\n")
+
+	packDir := filepath.Join(t.TempDir(), "team-pack")
+	writeFile(t, filepath.Join(packDir, "AGENTS.md"), "# Team Pack\n\nTeam rules.\n")
+	writeFile(t, filepath.Join(packDir, "STYLE.md"), "# Team Style\n\n## Go\n- Team Go rule.\n")
+	writeFile(t, filepath.Join(packDir, "skills", "shared", "SKILL.md"), "---\nname: shared\ndescription: Team shared.\nprofiles: [coding]\n---\n\n# Team Shared Body\n")
+	writeFile(t, filepath.Join(packDir, "skills", "team-lint", "SKILL.md"), "---\nname: team-lint\ndescription: Team lint workflow.\nprofiles: [coding]\n---\n\n# Team Lint Body\n")
+
+	outDir := filepath.Join(t.TempDir(), "dist")
+	res, err := CompileWithLayers(primaryDir, outDir, []skill.LayerSpec{{Name: "team-pack", Dir: packDir}})
+	if err != nil {
+		t.Fatalf("CompileWithLayers() error: %v", err)
+	}
+
+	fullBytes, err := os.ReadFile(res.BrainFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := string(fullBytes)
+	if !strings.Contains(full, "# Personal Brain") || !strings.Contains(full, "## Overlay Layer: team-pack (read-only)") || !strings.Contains(full, "Team Go rule.") {
+		t.Fatalf("brain-full.md missing composed instructions:\n%s", full)
+	}
+	if !strings.Contains(full, "# Primary Shared Body") || strings.Contains(full, "# Team Shared Body") {
+		t.Fatalf("expected primary to override team shared skill in brain-full.md:\n%s", full)
+	}
+	if !strings.Contains(full, "# Team Lint Body") || !strings.Contains(full, "> **Layer:** team-pack (read-only)") {
+		t.Fatalf("expected team-lint skill with layer attribution in brain-full.md:\n%s", full)
+	}
+
+	llmsBytes, err := os.ReadFile(res.LLMsTxt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llms := string(llmsBytes)
+	if !strings.Contains(llms, "## Layers") || !strings.Contains(llms, "Precedence: primary > team-pack") || !strings.Contains(llms, "layer: team-pack") {
+		t.Fatalf("llms.txt missing layer section or attribution:\n%s", llms)
+	}
+
+	codingBytes, err := os.ReadFile(res.ProfileFiles["coding"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(codingBytes), "# Team Lint Body") || !strings.Contains(string(codingBytes), "# Primary Shared Body") {
+		t.Fatalf("coding profile missing expected composed skills:\n%s", string(codingBytes))
+	}
+}
+

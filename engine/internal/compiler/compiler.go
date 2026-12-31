@@ -25,10 +25,11 @@ type CompileResult struct {
 
 // Compile validates brainDir and writes brain-full.md, llms.txt (including ## Projects when non-empty projects exist), profiles/*.md, and projects/*.md into outDir.
 func Compile(brainDir, outDir string) (*CompileResult, error) {
-	if strings.TrimSpace(outDir) == "" {
-		outDir = "dist"
-	}
+	return CompileWithLayers(brainDir, outDir, nil)
+}
 
+// CompileWithLayers validates brainDir, composes any read-only overlay layers, and compiles into outDir.
+func CompileWithLayers(brainDir, outDir string, layers []skill.LayerSpec) (*CompileResult, error) {
 	brain, valErrs, err := skill.ValidateBrainDir(brainDir)
 	if err != nil {
 		return nil, err
@@ -39,6 +40,33 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			msgs[i] = ve.Error()
 		}
 		return nil, fmt.Errorf("brain validation failed with %d error(s):\n  - %s", len(valErrs), strings.Join(msgs, "\n  - "))
+	}
+
+	if len(layers) > 0 {
+		composed, layerValErrs, compErr := skill.Compose(brain, layers)
+		if compErr != nil {
+			return nil, compErr
+		}
+		if len(layerValErrs) > 0 {
+			msgs := make([]string, len(layerValErrs))
+			for i, ve := range layerValErrs {
+				msgs[i] = ve.Error()
+			}
+			return nil, fmt.Errorf("layer validation failed with %d error(s):\n  - %s", len(layerValErrs), strings.Join(msgs, "\n  - "))
+		}
+		brain = composed
+	}
+
+	return CompileBrain(brain, outDir)
+}
+
+// CompileBrain compiles an already-validated (and optionally composed) Brain into outDir.
+func CompileBrain(brain *skill.Brain, outDir string) (*CompileResult, error) {
+	if brain == nil {
+		return nil, fmt.Errorf("brain cannot be nil")
+	}
+	if strings.TrimSpace(outDir) == "" {
+		outDir = "dist"
 	}
 
 	if err := ensureSafeOutDir(outDir); err != nil {
@@ -313,6 +341,13 @@ func renderCompiledBundle(agentsMD string, skills []*skill.Skill) string {
 		b.WriteString("\n---\n\n")
 		fmt.Fprintf(&b, "## Skill: `%s`\n\n", s.Name)
 		fmt.Fprintf(&b, "> **Description:** %s\n", strings.TrimSpace(s.Description))
+		if s.LayerName != "" {
+			if s.LayerName == skill.PrimaryLayerName {
+				fmt.Fprintf(&b, "> **Layer:** %s\n", s.LayerName)
+			} else {
+				fmt.Fprintf(&b, "> **Layer:** %s (read-only)\n", s.LayerName)
+			}
+		}
 		if len(s.Profiles) > 0 {
 			fmt.Fprintf(&b, "> **Profiles:** %s\n", strings.Join(s.Profiles, ", "))
 		}
@@ -336,11 +371,22 @@ func renderLLMsTxt(brain *skill.Brain, profileNames, projectNames []string) stri
 	b.WriteString("## Brain\n\n")
 	b.WriteString("- [brain-full.md](brain-full.md): Complete compiled brain instructions and active skills\n")
 
+	if len(brain.Layers) > 0 {
+		b.WriteString("\n## Layers\n\n")
+		fmt.Fprintf(&b, "- Precedence: %s\n", strings.Join(brain.LayerPrecedence(), " > "))
+		for _, layer := range brain.Layers {
+			fmt.Fprintf(&b, "- `%s` (read-only): %s\n", layer.Name, layer.Source)
+		}
+	}
+
 	if len(brain.Skills) > 0 {
 		b.WriteString("\n## Skills\n\n")
 		for _, s := range brain.Skills {
 			desc := strings.Join(strings.Fields(s.Description), " ")
 			var tags []string
+			if s.LayerName != "" {
+				tags = append(tags, "layer: "+s.LayerName)
+			}
 			if len(s.Profiles) > 0 {
 				tags = append(tags, "profiles: "+strings.Join(s.Profiles, ", "))
 			}

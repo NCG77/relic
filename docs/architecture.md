@@ -16,7 +16,7 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
     ├── internal/starter  ──► Embedded starter-brain/ (go:embed) for offline `relic init`
     ├── internal/config   ──► ~/.relic/config.json, sync-state.json (0600), branch cache
     ├── internal/gitops   ──► Hardened git clone/pinned pull-with-diff/switch/commit/push/exclude
-    ├── internal/skill    ──► Parse & ValidateBrainDir (symlink & 5 MiB size guards)
+    ├── internal/skill    ──► Parse, ValidateBrainDir, ValidateLayerDir & Compose (symlink & 5 MiB guards)
     ├── internal/style    ──► AppendRule, ForgetRule, ReplaceRule, CheckBudget (atomic writes)
     ├── internal/memory   ──► Local cross-agent handoff state (.relic/memory.md, 0600, git exclude)
     ├── internal/project  ──► Brain-backed shared project memory (projects/<slug>/, slug detect, export)
@@ -31,11 +31,12 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
 
 - **`parser.go`**: `ParseFile` and `Parse` strip UTF-8 BOM (`\uFEFF`), normalize `\r\n`/`\r` to `\n`, require opening and closing `---` YAML frontmatter delimiters, unmarshal `Frontmatter`, and preserve the trimmed Markdown body.
 - **`validator.go`**: `ValidateBrainDir(dir)` requires a non-empty `AGENTS.md` and a `skills/` directory, optionally loads `STYLE.md`, validates optional `projects/<slug>/` directories (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`, slug pattern, and symlink/size checks), uses `os.Lstat` to reject symlinks on `AGENTS.md`, `STYLE.md`, `skills/`, `SKILL.md`, and `projects/`, and enforces `MaxMarkdownBytes` (`5 MiB`).
-- `Brain.CombinedInstructions()` merges `AGENTS.md` and `STYLE.md` into a single Markdown document used by both `syncer` and `compiler`.
+- **`compose.go`**: `ValidateLayerDir(dir)` validates read-only overlay packs (allowing any non-empty subset of `AGENTS.md`, `STYLE.md`, and/or `skills/` while enforcing symlink rejection on the layer root and all entries, path containment, `MaxMarkdownBytes`, and reserved marker guards). `Compose(primary, specs)` merges a primary brain with overlay layers using deterministic precedence (`primary > layer_1 > layer_2 > ...`), recording `Skill.LayerName`, `Skill.LayerDir`, `Brain.Layers`, and `Brain.Overrides` without mutating `primary`.
+- `Brain.CombinedInstructions()` merges primary `AGENTS.md` and `STYLE.md`, followed by any overlay layer instructions/style under `## Overlay Layer: <name> (read-only)` headings (producing identical output when no layers are configured).
 
 ### 2. Config, Source Resolution & Branch Cache (`engine/internal/config`)
 
-- Stores configuration in `$RELIC_HOME/config.json` and sync tracking in `$RELIC_HOME/sync-state.json` (including SHA-256 `FileHashes` for generated `.cursor/rules/relic.mdc`; defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
+- Stores configuration in `$RELIC_HOME/config.json` (including optional `layers` list of `LayerEntry` objects or path strings) and sync tracking in `$RELIC_HOME/sync-state.json` (including SHA-256 `FileHashes` for generated `.cursor/rules/relic.mdc`; defaults to `~/.relic/`, dir mode `0700`, atomic temp-file writes with mode `0600`).
 - `ParseSource(raw, branchOverride)` accepts:
   - `https://github.com/<owner>/<repo>[.git]`
   - `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]` (`<branch>` is parsed as a single path segment; use `owner/repo@<branch>` or `--branch <branch>` for slash-containing branch names)
@@ -95,11 +96,11 @@ Wraps the local `git` CLI with:
 
 ### 8. Unified CLI & Local Stdio MCP (`engine/cmd/relic`)
 
-- `main.go`, `handoff.go`, `project.go`, and `resolve.go`: CLI subcommands (`init`, `use`, `list`/`ls`, `sync`, `unsync`, `handoff`/`memory`, `project`/`proj`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`, `version`).
+- `main.go`, `layers.go`, `handoff.go`, `project.go`, and `resolve.go`: CLI subcommands (`init`, `use`, `list`/`ls`, `layer`/`pack`, `sync`, `unsync`, `handoff`/`memory`, `project`/`proj`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`, `version`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
-  - Read tools (**7**, always registered): `get_style`, `list_skills`, `load_skill`, `load_profile`, `list_projects`, `get_project_context` (support `source?`, `branch?`, `refresh?`), and `get_project_memory` (`project_dir?`).
-  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **12**): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`.
-  - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
+  - Read tools (**7**, always registered; compose configured/`--layer` read-only overlays): `get_style`, `list_skills`, `load_skill`, `load_profile`, `list_projects`, `get_project_context` (support `source?`, `branch?`, `refresh?`), and `get_project_memory` (`project_dir?`).
+  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **12**; strictly target only the primary brain): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`.
+  - `load_skill` validates symlink freedom, containment within the skill's owning layer root (`s.LayerDir` / `brain.Dir`), and `MaxMarkdownBytes`.
 
 ### 9. CI, Security Scanning & Release Automation (`.github/`)
 

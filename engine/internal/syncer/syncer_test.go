@@ -704,3 +704,63 @@ func writeTestFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestSync_ComposedBrainLayersAndReadOnlyGuard(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	primary := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Primary\n\nPrimary rules.\n",
+		"STYLE.md":  "# Primary Style\n\n## General\n- Primary style rule.\n",
+		"skills/shared/SKILL.md": "---\nname: shared\ndescription: Primary shared.\n---\n\n# Primary Shared\n",
+	})
+
+	packDir := filepath.Join(t.TempDir(), "framework-pack")
+	writeTestFile(t, filepath.Join(packDir, "AGENTS.md"), "# Framework\n\nFramework rules.\n")
+	writeTestFile(t, filepath.Join(packDir, "STYLE.md"), "# Framework Style\n\n## Go\n- Framework style rule.\n")
+	writeTestFile(t, filepath.Join(packDir, "skills", "shared", "SKILL.md"), "---\nname: shared\ndescription: Framework shared.\n---\n\n# Framework Shared\n")
+	writeTestFile(t, filepath.Join(packDir, "skills", "pack-skill", "SKILL.md"), "---\nname: pack-skill\ndescription: Pack skill.\n---\n\n# Pack Skill\n")
+
+	composed, valErrs, err := skill.Compose(primary, []skill.LayerSpec{{Name: "framework-pack", Dir: packDir}})
+	if err != nil || len(valErrs) > 0 {
+		t.Fatalf("Compose() failed: err=%v valErrs=%v", err, valErrs)
+	}
+
+	// Refuses to sync into the read-only overlay layer directory itself.
+	if _, err := Sync(composed, Options{Scope: ScopeProject, TargetDir: packDir, Agents: []Agent{AgentClaude}}); err == nil || !strings.Contains(err.Error(), "read-only overlay layer") {
+		t.Fatalf("expected read-only overlay error when targeting layer dir, got %v", err)
+	}
+
+	projectDir := t.TempDir()
+	res, err := Sync(composed, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if res.SkillsSynced != 2 {
+		t.Fatalf("SkillsSynced = %d, want 2", res.SkillsSynced)
+	}
+
+	claudeMD, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(claudeMD), "Primary style rule.") || !strings.Contains(string(claudeMD), "## Overlay Layer: framework-pack (read-only)") || !strings.Contains(string(claudeMD), "Framework style rule.") {
+		t.Fatalf("CLAUDE.md missing composed instructions:\n%s", string(claudeMD))
+	}
+
+	sharedSkill, err := os.ReadFile(filepath.Join(projectDir, ".claude", "skills", "shared", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sharedSkill), "# Primary Shared") {
+		t.Fatalf("expected primary shared skill to take precedence, got:\n%s", string(sharedSkill))
+	}
+
+	packSkill, err := os.ReadFile(filepath.Join(projectDir, ".claude", "skills", "pack-skill", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(packSkill), "# Pack Skill") {
+		t.Fatalf("expected overlay pack-skill to be synced, got:\n%s", string(packSkill))
+	}
+}
+

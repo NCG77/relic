@@ -284,6 +284,16 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	if scope == ScopeProject && len(brain.Layers) > 0 {
+		targetDir := canonicalPath(strings.TrimPrefix(stateKey, "project:"))
+		for _, layer := range brain.Layers {
+			layerDir := canonicalPath(layer.Dir)
+			if config.IsWithinDir(layerDir, targetDir) {
+				return nil, fmt.Errorf("refusing to sync into read-only overlay layer directory %q (%s)", layer.Dir, layer.Name)
+			}
+		}
+	}
+
 	skills := selectSkills(brain.Skills, opts.Profile)
 	combined := brain.CombinedInstructions()
 	if scope == ScopeProject {

@@ -11,7 +11,8 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `layer` | `relic layer [list\|add\|remove\|clear] [...]` | Alias: `pack`; manages read-only overlay brain/skill packs (`primary > layer_1 > ...`) |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--layer <url\|path>] [--no-layers] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--pack` alias for `--layer`; `--agents` defaults to `all` |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
@@ -20,10 +21,10 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
-| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
-| `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
-| `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
-| `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
+| `status` | `relic status [--layer <url\|path>] [--no-layers]` | Shows active brain, layers, precedence, overrides, style budget, skills, and projects |
+| `validate` | `relic validate [dir] [--layer <url\|path>] [--no-layers]` | Defaults to active brain if `[dir]` omitted; prints layer origins & overrides when layers active |
+| `compile` | `relic compile [dir] [--out <dir>] [--layer <url\|path>] [--no-layers]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
+| `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--layer <url\|path>] [--no-layers] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
 | `version` | `relic version` | Aliases: `-v`, `--version` |
 | `help` | `relic help` / `relic --help` / `relic <cmd> --help` | `-h` / `--help` |
 
@@ -91,6 +92,28 @@ relic use NCG77/relic@personal --refresh
 ```
 
 **Supported source formats:** `https://github.com/<owner>/<repo>[.git]`, `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]`, `git@github.com:<owner>/<repo>[.git]`, `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected.)
+
+### `relic layer` / `relic pack`
+Compose your primary personal brain with one or more external team or framework skill packs as **strictly read-only overlays**.
+
+```bash
+# Add local or GitHub overlay packs (validated immediately; never mutated)
+relic layer add ./team-brain
+relic layer add ./go-skill-pack --name go-pack
+relic pack add owner/framework-skills@main
+
+# List configured layers in precedence order (primary > layer_1 > layer_2 > ...)
+relic layer list
+
+# Remove one layer by alias or path, or clear all configured layers
+relic layer remove go-pack
+relic layer clear
+```
+
+- **Precedence**: `primary > configured layers (in order) > CLI --layer/--pack flags (in order)`. Your personal brain always wins on skill name conflicts; among overlays, earlier layers take precedence over later layers.
+- **Partial packs**: Overlay layers may contain any non-empty subset of `AGENTS.md`, `STYLE.md`, and/or `skills/*/SKILL.md`.
+- **Per-command flags**: `sync`, `status`, `validate`, `compile`, and `mcp` accept repeatable `--layer <url|path>` (alias `--pack`) and `--no-layers` (to skip configured layers in `$RELIC_HOME/config.json`).
+- **Read-only enforcement**: Write commands (`learn`, `forget`, `replace`, `project`, `handoff`, `pull`, `push`, and MCP write tools) always target only the primary personal brain.
 
 ### `relic status` / `relic pull` / `relic push`
 

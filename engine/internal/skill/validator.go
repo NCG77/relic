@@ -59,7 +59,8 @@ func (e ValidationError) Error() string {
 	return e.Message
 }
 
-// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, and optional projects/.
+// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, optional projects/,
+// and optional composed read-only overlay layers.
 type Brain struct {
 	Dir          string
 	AgentsPath   string
@@ -69,15 +70,45 @@ type Brain struct {
 	ProjectsDir  string
 	ProjectNames []string
 	Skills       []*Skill
+	Layers       []BrainLayer
+	Overrides    []SkillOverride
 }
 
-// CombinedInstructions returns AGENTS.md merged with STYLE.md (when present).
+// CombinedInstructions returns AGENTS.md merged with STYLE.md (when present),
+// followed by any composed read-only overlay layer instructions and style rules in precedence order.
 func (b *Brain) CombinedInstructions() string {
 	if b == nil {
 		return ""
 	}
-	agents := strings.TrimRight(b.AgentsMD, "\n")
-	style := strings.TrimSpace(b.StyleMD)
+	base := combineAgentsAndStyle(b.AgentsMD, b.StyleMD)
+	if len(b.Layers) == 0 {
+		return base
+	}
+
+	var out strings.Builder
+	if base != "" {
+		out.WriteString(strings.TrimRight(base, "\n"))
+		out.WriteString("\n")
+	}
+
+	for _, layer := range b.Layers {
+		layerText := combineAgentsAndStyle(layer.AgentsMD, layer.StyleMD)
+		if strings.TrimSpace(layerText) == "" {
+			continue
+		}
+		if out.Len() > 0 {
+			out.WriteString("\n---\n\n")
+		}
+		fmt.Fprintf(&out, "## Overlay Layer: %s (read-only)\n\n", layer.Name)
+		out.WriteString(strings.TrimRight(layerText, "\n"))
+		out.WriteString("\n")
+	}
+	return out.String()
+}
+
+func combineAgentsAndStyle(agentsMD, styleMD string) string {
+	agents := strings.TrimRight(agentsMD, "\n")
+	style := strings.TrimSpace(styleMD)
 	if style == "" {
 		if agents == "" {
 			return ""
@@ -419,6 +450,7 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 			seenNames[parsed.Name] = skillPath
 		}
 
+		parsed.LayerDir = brain.Dir
 		brain.Skills = append(brain.Skills, parsed)
 	}
 

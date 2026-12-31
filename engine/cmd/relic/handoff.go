@@ -346,7 +346,7 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 	}
 
 	if doSync {
-		_, brain, err := resolveBrain("", "", false)
+		_, brain, err := resolveComposedBrain("", "", false, nil, true, resolveOptions{})
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: memory saved, but sync skipped: %v\n", err)
 			return 0

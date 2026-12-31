@@ -199,6 +199,50 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 	return entry, brain, nil
 }
 
+func resolveComposedBrain(sourceOverride, branchOverride string, forceRefresh bool, cliLayers []string, includeConfigured bool, opts resolveOptions) (*config.BrainEntry, *skill.Brain, error) {
+	entry, primary, err := resolveBrainWithOptions(sourceOverride, branchOverride, forceRefresh, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	composed, err := composeBrainWithLayers(primary, cliLayers, includeConfigured, opts.ReadOnly)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entry, composed, nil
+}
+
+func composeBrainWithLayers(primary *skill.Brain, cliLayers []string, includeConfigured, readOnly bool) (*skill.Brain, error) {
+	var cfg *config.Config
+	if includeConfigured {
+		loaded, err := config.Load()
+		if err != nil {
+			return nil, err
+		}
+		cfg = loaded
+	}
+
+	specs, err := resolveLayerSpecs(cfg, cliLayers, includeConfigured, readOnly)
+	if err != nil {
+		return nil, err
+	}
+	if len(specs) == 0 {
+		return primary, nil
+	}
+
+	composed, valErrs, err := skill.Compose(primary, specs)
+	if err != nil {
+		return nil, err
+	}
+	if len(valErrs) > 0 {
+		msgs := make([]string, len(valErrs))
+		for i, ve := range valErrs {
+			msgs[i] = ve.Error()
+		}
+		return nil, fmt.Errorf("layer validation failed:\n  - %s", strings.Join(msgs, "\n  - "))
+	}
+	return composed, nil
+}
+
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {
 	brain, valErrs, err := skill.ValidateBrainDir(dir)
 	if err != nil {

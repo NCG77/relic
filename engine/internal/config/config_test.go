@@ -276,3 +276,77 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		t.Fatal("expected error on corrupt sync-state.json")
 	}
 }
+
+func TestConfig_LayersRoundTripAndStringShorthand(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	// Without layers, config.json omits the "layers" field for backward compatibility.
+	cfg := &Config{
+		ActiveBrain: "personal",
+		Brains: map[string]BrainEntry{
+			"personal": {Name: "personal", Source: "/tmp/personal", LocalPath: "/tmp/personal"},
+		},
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	rawBytes, err := os.ReadFile(filepath.Join(relicHome, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawBytes), `"layers"`) {
+		t.Fatalf("expected layers field to be omitted when empty:\n%s", string(rawBytes))
+	}
+
+	// Structured LayerEntry round-trip.
+	cfg.Layers = []LayerEntry{
+		{Name: "team-pack", Source: "/tmp/team-pack", LocalPath: "/tmp/team-pack", BrainDir: "/tmp/team-pack/starter-brain"},
+		{Name: "go-pack", Source: "/tmp/go-pack", LocalPath: "/tmp/go-pack"},
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Layers) != 2 {
+		t.Fatalf("expected 2 layers, got %d", len(reloaded.Layers))
+	}
+	if reloaded.Layers[0].EffectiveBrainDir() != "/tmp/team-pack/starter-brain" {
+		t.Fatalf("unexpected layer 0 dir: %q", reloaded.Layers[0].EffectiveBrainDir())
+	}
+	if reloaded.Layers[1].EffectiveBrainDir() != "/tmp/go-pack" {
+		t.Fatalf("unexpected layer 1 dir: %q", reloaded.Layers[1].EffectiveBrainDir())
+	}
+
+	// Manual string-shorthand layers in config.json should also unmarshal cleanly.
+	shorthandJSON := `{
+  "active_brain": "personal",
+  "brains": {
+    "personal": {"name": "personal", "source": "/tmp/personal", "local_path": "/tmp/personal"}
+  },
+  "layers": ["/tmp/team-pack", "/tmp/go-pack"]
+}`
+	if err := os.WriteFile(filepath.Join(relicHome, "config.json"), []byte(shorthandJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := Load()
+	if err != nil {
+		t.Fatalf("Load() string shorthand failed: %v", err)
+	}
+	if len(parsed.Layers) != 2 || parsed.Layers[0].Name != "team-pack" || parsed.Layers[0].LocalPath != "/tmp/team-pack" {
+		t.Fatalf("unexpected parsed shorthand layers: %+v", parsed.Layers)
+	}
+
+	// Empty string layer entry must fail.
+	emptyLayerJSON := `{"active_brain":"personal","brains":{},"layers":["   "]}`
+	if err := os.WriteFile(filepath.Join(relicHome, "config.json"), []byte(emptyLayerJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for empty string layer entry")
+	}
+}
+

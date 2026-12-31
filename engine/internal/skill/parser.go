@@ -21,9 +21,11 @@ type Frontmatter struct {
 // Skill holds a parsed SKILL.md document and its source location metadata.
 type Skill struct {
 	Frontmatter
-	Body     string
-	FilePath string
-	DirName  string
+	Body      string
+	FilePath  string
+	DirName   string
+	LayerName string
+	LayerDir  string
 }
 
 // ParseFile reads a SKILL.md file from disk and parses its frontmatter and body.

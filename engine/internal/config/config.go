@@ -35,10 +35,57 @@ func (e BrainEntry) EffectiveBrainDir() string {
 	return e.LocalPath
 }
 
-// Config stores the active brain pointer and known brain repositories.
+// LayerEntry describes a read-only overlay brain or skill pack configured in $RELIC_HOME/config.json.
+type LayerEntry struct {
+	Name         string    `json:"name"`
+	Source       string    `json:"source"`
+	CloneURL     string    `json:"clone_url,omitempty"`
+	LocalPath    string    `json:"local_path"`
+	BrainDir     string    `json:"brain_dir,omitempty"`
+	Branch       string    `json:"branch,omitempty"`
+	Subpath      string    `json:"subpath,omitempty"`
+	IsRemote     bool      `json:"is_remote,omitempty"`
+	LastPulledAt time.Time `json:"last_pulled_at,omitempty"`
+}
+
+// EffectiveBrainDir returns BrainDir when set, falling back to LocalPath.
+func (e LayerEntry) EffectiveBrainDir() string {
+	if strings.TrimSpace(e.BrainDir) != "" {
+		return e.BrainDir
+	}
+	return e.LocalPath
+}
+
+// UnmarshalJSON supports both full LayerEntry JSON objects and plain path/source strings.
+func (e *LayerEntry) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err == nil {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return errors.New("layer entry path must not be empty")
+		}
+		*e = LayerEntry{
+			Name:      filepath.Base(filepath.Clean(trimmed)),
+			Source:    trimmed,
+			LocalPath: trimmed,
+		}
+		return nil
+	}
+
+	type alias LayerEntry
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = LayerEntry(decoded)
+	return nil
+}
+
+// Config stores the active brain pointer, known brain repositories, and read-only overlay layers.
 type Config struct {
 	ActiveBrain string                `json:"active_brain"`
 	Brains      map[string]BrainEntry `json:"brains"`
+	Layers      []LayerEntry          `json:"layers,omitempty"`
 }
 
 // SyncRecord tracks Relic-managed files and skills written to a target directory.

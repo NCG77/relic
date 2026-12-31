@@ -44,6 +44,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUse(args[1:], stdout, stderr)
 	case "list", "ls":
 		return runList(args[1:], stdout, stderr)
+	case "layer", "pack":
+		return runLayer(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "unsync":
@@ -255,9 +257,9 @@ func runList(args []string, stdout, stderr io.Writer) int {
 }
 
 func runSync(args []string, stdout, stderr io.Writer) int {
-	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
+	opts, sourceOverride, branch, forceRefresh, cliLayers, noLayers, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--layer <url|path>] [--pack <url|path>] [--no-layers] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -265,7 +267,7 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain(sourceOverride, branch, forceRefresh)
+	entry, brain, err := resolveComposedBrain(sourceOverride, branch, forceRefresh, cliLayers, !noLayers, resolveOptions{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -277,10 +279,14 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	layerSuffix := ""
+	if len(brain.Layers) > 0 {
+		layerSuffix = fmt.Sprintf(" + %d layer(s)", len(brain.Layers))
+	}
 	if res.DryRun {
-		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q%s (%d skill(s), scope: %s):\n", entry.Name, layerSuffix, res.SkillsSynced, opts.Scope)
 	} else {
-		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Synced brain %q%s (%d skill(s), scope: %s)\n", entry.Name, layerSuffix, res.SkillsSynced, opts.Scope)
 	}
 	for _, f := range res.InstructionFiles {
 		fmt.Fprintf(stdout, "  - %s\n", f)
@@ -394,19 +400,20 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
+func parseSyncArgs(args []string) (syncer.Options, string, string, bool, []string, bool, bool, error) {
 	opts := syncer.Options{
 		Scope:  syncer.ScopeProject,
 		Agents: syncer.DefaultAgents,
 	}
 	var sourceOverride, branch string
-	var forceRefresh bool
+	var forceRefresh, noLayers bool
+	var cliLayers []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			return opts, "", "", false, true, nil
+			return opts, "", "", false, nil, false, true, nil
 		case arg == "--project":
 			opts.Scope = syncer.ScopeProject
 		case arg == "--global" || arg == "-g":
@@ -421,37 +428,47 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			opts.DryRun = true
 		case arg == "--no-project-memory":
 			opts.NoProjectMemory = true
+		case arg == "--no-layers":
+			noLayers = true
 		case arg == "--refresh":
 			forceRefresh = true
+		case arg == "--layer" || arg == "--pack" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--pack="):
+			name := flagBaseName(arg, "--layer", "--pack")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				return opts, "", "", false, nil, false, false, err
+			}
+			i = nextIdx
+			cliLayers = append(cliLayers, val)
 		case arg == "--project-name" || strings.HasPrefix(arg, "--project-name="):
 			val, nextIdx, err := readFlagValue(args, i, "--project-name")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			i = nextIdx
 			opts.ProjectName = val
 		case arg == "--agents" || strings.HasPrefix(arg, "--agents="):
 			val, nextIdx, err := readFlagValue(args, i, "--agents")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			i = nextIdx
 			parsed, err := syncer.ParseAgents(val)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			opts.Agents = parsed
 		case arg == "--profile" || strings.HasPrefix(arg, "--profile="):
 			val, nextIdx, err := readFlagValue(args, i, "--profile")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			i = nextIdx
 			opts.Profile = val
 		case arg == "--source" || strings.HasPrefix(arg, "--source="):
 			val, nextIdx, err := readFlagValue(args, i, "--source")
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			i = nextIdx
 			sourceOverride = val
@@ -459,16 +476,16 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 			name := flagBaseName(arg, "--branch", "-b")
 			val, nextIdx, err := readFlagValue(args, i, name)
 			if err != nil {
-				return opts, "", "", false, false, err
+				return opts, "", "", false, nil, false, false, err
 			}
 			i = nextIdx
 			branch = val
 		default:
-			return opts, "", "", false, false, fmt.Errorf("unexpected argument %q", arg)
+			return opts, "", "", false, nil, false, false, fmt.Errorf("unexpected argument %q", arg)
 		}
 	}
 
-	return opts, sourceOverride, branch, forceRefresh, false, nil
+	return opts, sourceOverride, branch, forceRefresh, cliLayers, noLayers, false, nil
 }
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
@@ -741,16 +758,32 @@ func runPush(args []string, stdout, stderr io.Writer) int {
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic status")
-		return 0
-	}
-	if len(args) > 0 {
-		fmt.Fprintln(stderr, "Usage: relic status")
-		return 2
+	var cliLayers []string
+	var noLayers bool
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic status [--layer <url|path>] [--pack <url|path>] [--no-layers]")
+			return 0
+		case arg == "--no-layers":
+			noLayers = true
+		case arg == "--layer" || arg == "--pack" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--pack="):
+			name := flagBaseName(arg, "--layer", "--pack")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			cliLayers = append(cliLayers, val)
+		default:
+			fmt.Fprintln(stderr, "Usage: relic status [--layer <url|path>] [--pack <url|path>] [--no-layers]")
+			return 2
+		}
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	entry, brain, err := resolveComposedBrain("", "", false, cliLayers, !noLayers, resolveOptions{})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -776,14 +809,40 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	if entry.IsRemote && !entry.LastPulledAt.IsZero() {
 		fmt.Fprintf(stdout, "Last pulled:  %s (manual refresh only via `relic pull`)\n", entry.LastPulledAt.Format(time.RFC3339))
 	}
-	fmt.Fprintf(stdout, "Style rules:  %d (%s)\n", style.CountRules(brain.StyleMD), brain.StylePath)
+	if len(brain.Layers) > 0 {
+		fmt.Fprintf(stdout, "Layers (%d, read-only, precedence: %s):\n", len(brain.Layers), strings.Join(brain.LayerPrecedence(), " > "))
+		for i, layer := range brain.Layers {
+			fmt.Fprintf(stdout, "  %d. %s -> %s (AGENTS.md: %s, STYLE.md: %d rule(s), skills: %d)\n",
+				i+1, layer.Name, layer.Dir, yesNo(strings.TrimSpace(layer.AgentsMD) != ""), style.CountRules(layer.StyleMD), layer.SkillCount)
+		}
+	}
+	overlayStyleRules := countOverlayStyleRules(brain)
+	if overlayStyleRules > 0 {
+		fmt.Fprintf(stdout, "Style rules:  %d (%s) + %d from overlay layer(s)\n", style.CountRules(brain.StyleMD), brain.StylePath, overlayStyleRules)
+	} else {
+		fmt.Fprintf(stdout, "Style rules:  %d (%s)\n", style.CountRules(brain.StyleMD), brain.StylePath)
+	}
 	printBudgetWarnings(stdout, brain.StyleMD)
 	fmt.Fprintf(stdout, "Skills (%d):\n", len(brain.Skills))
 	for _, s := range brain.Skills {
+		var line strings.Builder
+		fmt.Fprintf(&line, "  - %s", s.Name)
 		if len(s.Profiles) > 0 {
-			fmt.Fprintf(stdout, "  - %s [%s]\n", s.Name, strings.Join(s.Profiles, ", "))
-		} else {
-			fmt.Fprintf(stdout, "  - %s\n", s.Name)
+			fmt.Fprintf(&line, " [%s]", strings.Join(s.Profiles, ", "))
+		}
+		if len(brain.Layers) > 0 && s.LayerName != "" {
+			if overridden := brain.OverridesForSkill(s.Name); len(overridden) > 0 {
+				fmt.Fprintf(&line, " (layer: %s, overrides: %s)", s.LayerName, strings.Join(overridden, ", "))
+			} else {
+				fmt.Fprintf(&line, " (layer: %s)", s.LayerName)
+			}
+		}
+		fmt.Fprintln(stdout, line.String())
+	}
+	if len(brain.Overrides) > 0 {
+		fmt.Fprintf(stdout, "Overrides (%d):\n", len(brain.Overrides))
+		for _, ov := range brain.Overrides {
+			fmt.Fprintf(stdout, "  - %s: %s overrides %s\n", ov.SkillName, ov.WinnerLayer, ov.OverriddenLayer)
 		}
 	}
 	if len(brain.ProjectNames) > 0 {
@@ -796,18 +855,44 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		fmt.Fprintln(stdout, "Usage: relic validate [dir]")
-		return 0
+	var cliLayers []string
+	var noLayers bool
+	var positional []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic validate [dir] [--layer <url|path>] [--pack <url|path>] [--no-layers]")
+			return 0
+		case arg == "--no-layers":
+			noLayers = true
+		case arg == "--layer" || arg == "--pack" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--pack="):
+			name := flagBaseName(arg, "--layer", "--pack")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			cliLayers = append(cliLayers, val)
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+			return 2
+		default:
+			positional = append(positional, arg)
+		}
 	}
-	if len(args) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic validate [dir]")
+
+	if len(positional) > 1 {
+		fmt.Fprintln(stderr, "Usage: relic validate [dir] [--layer <url|path>] [--pack <url|path>] [--no-layers]")
 		return 2
 	}
 
 	var dir string
-	if len(args) == 1 {
-		resolved, err := config.ResolveBrainSubdir(args[0], "")
+	explicitDir := len(positional) == 1
+	if explicitDir {
+		resolved, err := config.ResolveBrainSubdir(positional[0], "")
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
@@ -822,7 +907,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		dir = entry.EffectiveBrainDir()
 	}
 
-	brain, valErrs, err := skill.ValidateBrainDir(dir)
+	primary, valErrs, err := skill.ValidateBrainDir(dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -836,45 +921,102 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
-	printBudgetWarnings(stderr, brain.StyleMD)
-	return 0
-}
-
-func runCompile(args []string, stdout, stderr io.Writer) int {
-	dir, outDir, helpRequested, err := parseCompileArgs(args)
-	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic compile [dir] [--out <out-dir>]")
-		return 0
-	}
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\nUsage: relic compile [dir] [--out <out-dir>]\n", err)
-		return 2
-	}
-
-	if dir == "" {
-		entry, _, err := resolveBrain("", "", false)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		dir = entry.EffectiveBrainDir()
-	} else {
-		resolved, err := config.ResolveBrainSubdir(dir, "")
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		dir = resolved
-	}
-
-	res, err := compiler.Compile(dir, outDir)
+	includeConfigured := !explicitDir && !noLayers
+	brain, err := composeBrainWithLayers(primary, cliLayers, includeConfigured, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Compiled %s -> %s\n", res.Brain.Dir, res.OutDir)
+	if len(brain.Layers) == 0 {
+		fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
+		printBudgetWarnings(stderr, brain.StyleMD)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d primary style rule(s), %d project(s), %d overlay layer(s))\n",
+		brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames), len(brain.Layers))
+	fmt.Fprintf(stdout, "Layers (precedence: %s):\n", strings.Join(brain.LayerPrecedence(), " > "))
+	fmt.Fprintf(stdout, "  - %s -> %s (AGENTS.md: %s, STYLE.md: %d rule(s), skills: %d)\n",
+		skill.PrimaryLayerName, primary.Dir, yesNo(strings.TrimSpace(primary.AgentsMD) != ""), style.CountRules(primary.StyleMD), len(primary.Skills))
+	for _, layer := range brain.Layers {
+		fmt.Fprintf(stdout, "  - %s (read-only) -> %s (AGENTS.md: %s, STYLE.md: %d rule(s), skills: %d)\n",
+			layer.Name, layer.Dir, yesNo(strings.TrimSpace(layer.AgentsMD) != ""), style.CountRules(layer.StyleMD), layer.SkillCount)
+	}
+	fmt.Fprintf(stdout, "Skill origins (%d):\n", len(brain.Skills))
+	for _, s := range brain.Skills {
+		if overridden := brain.OverridesForSkill(s.Name); len(overridden) > 0 {
+			fmt.Fprintf(stdout, "  - %s (layer: %s, overrides: %s)\n", s.Name, s.LayerName, strings.Join(overridden, ", "))
+		} else {
+			fmt.Fprintf(stdout, "  - %s (layer: %s)\n", s.Name, s.LayerName)
+		}
+	}
+	if len(brain.Overrides) > 0 {
+		fmt.Fprintf(stdout, "Overrides (%d):\n", len(brain.Overrides))
+		for _, ov := range brain.Overrides {
+			fmt.Fprintf(stdout, "  - %s: %s overrides %s\n", ov.SkillName, ov.WinnerLayer, ov.OverriddenLayer)
+		}
+	}
+	printBudgetWarnings(stderr, brain.StyleMD)
+	return 0
+}
+
+func runCompile(args []string, stdout, stderr io.Writer) int {
+	dir, outDir, cliLayers, noLayers, helpRequested, err := parseCompileArgs(args)
+	if helpRequested {
+		fmt.Fprintln(stdout, "Usage: relic compile [dir] [--out <out-dir>] [--layer <url|path>] [--pack <url|path>] [--no-layers]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\nUsage: relic compile [dir] [--out <out-dir>] [--layer <url|path>] [--pack <url|path>] [--no-layers]\n", err)
+		return 2
+	}
+
+	explicitDir := dir != ""
+	var primary *skill.Brain
+	if !explicitDir {
+		_, b, resolveErr := resolveBrain("", "", false)
+		if resolveErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
+			return 1
+		}
+		primary = b
+	} else {
+		resolved, resolveErr := config.ResolveBrainSubdir(dir, "")
+		if resolveErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", resolveErr)
+			return 1
+		}
+		b, valErr := loadAndValidateBrain(resolved)
+		if valErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", valErr)
+			return 1
+		}
+		primary = b
+	}
+
+	includeConfigured := !explicitDir && !noLayers
+	brain, err := composeBrainWithLayers(primary, cliLayers, includeConfigured, false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	res, err := compiler.CompileBrain(brain, outDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if len(res.Brain.Layers) > 0 {
+		layerNames := make([]string, len(res.Brain.Layers))
+		for i, l := range res.Brain.Layers {
+			layerNames[i] = l.Name
+		}
+		fmt.Fprintf(stdout, "Compiled %s -> %s (%d overlay layer(s): %s)\n", res.Brain.Dir, res.OutDir, len(res.Brain.Layers), strings.Join(layerNames, ", "))
+	} else {
+		fmt.Fprintf(stdout, "Compiled %s -> %s\n", res.Brain.Dir, res.OutDir)
+	}
 	fmt.Fprintf(stdout, "  - %s\n", res.BrainFull)
 	fmt.Fprintf(stdout, "  - %s\n", res.LLMsTxt)
 	profiles := make([]string, 0, len(res.ProfileFiles))
@@ -893,10 +1035,16 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	for _, slug := range projects {
 		fmt.Fprintf(stdout, "  - %s (project: %s)\n", res.ProjectFiles[slug], slug)
 	}
+	if len(res.Brain.Overrides) > 0 {
+		fmt.Fprintf(stdout, "Overrides (%d):\n", len(res.Brain.Overrides))
+		for _, ov := range res.Brain.Overrides {
+			fmt.Fprintf(stdout, "  - %s: %s overrides %s\n", ov.SkillName, ov.WinnerLayer, ov.OverriddenLayer)
+		}
+	}
 	return 0
 }
 
-func parseCompileArgs(args []string) (dir, outDir string, help bool, err error) {
+func parseCompileArgs(args []string) (dir, outDir string, cliLayers []string, noLayers, help bool, err error) {
 	outDir = "dist"
 	var positional []string
 
@@ -904,33 +1052,54 @@ func parseCompileArgs(args []string) (dir, outDir string, help bool, err error) 
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			return "", "", true, nil
+			return "", "", nil, false, true, nil
+		case arg == "--no-layers":
+			noLayers = true
+		case arg == "--layer" || arg == "--pack" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--pack="):
+			name := flagBaseName(arg, "--layer", "--pack")
+			val, nextIdx, flagErr := readFlagValue(args, i, name)
+			if flagErr != nil {
+				return "", "", nil, false, false, flagErr
+			}
+			i = nextIdx
+			cliLayers = append(cliLayers, val)
 		case arg == "--out" || arg == "-o" || strings.HasPrefix(arg, "--out=") || strings.HasPrefix(arg, "-o="):
 			name := flagBaseName(arg, "--out", "-o")
 			val, nextIdx, flagErr := readFlagValue(args, i, name)
 			if flagErr != nil {
-				return "", "", false, flagErr
+				return "", "", nil, false, false, flagErr
 			}
 			i = nextIdx
 			outDir = val
 		case strings.HasPrefix(arg, "-"):
-			return "", "", false, fmt.Errorf("unknown flag %q", arg)
+			return "", "", nil, false, false, fmt.Errorf("unknown flag %q", arg)
 		default:
 			positional = append(positional, arg)
 		}
 	}
 
 	if len(positional) > 1 {
-		return "", "", false, fmt.Errorf("unexpected extra argument %q", positional[1])
+		return "", "", nil, false, false, fmt.Errorf("unexpected extra argument %q", positional[1])
 	}
 	if strings.TrimSpace(outDir) == "" {
-		return "", "", false, fmt.Errorf("output directory cannot be empty")
+		return "", "", nil, false, false, fmt.Errorf("output directory cannot be empty")
 	}
 	if len(positional) == 1 {
 		dir = positional[0]
 	}
 
-	return dir, outDir, false, nil
+	return dir, outDir, cliLayers, noLayers, false, nil
+}
+
+func countOverlayStyleRules(brain *skill.Brain) int {
+	if brain == nil {
+		return 0
+	}
+	total := 0
+	for _, layer := range brain.Layers {
+		total += style.CountRules(layer.StyleMD)
+	}
+	return total
 }
 
 func flagBaseName(arg, longName, shortName string) string {
@@ -971,16 +1140,17 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic layer [list | add | remove | clear] [flags]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--layer <url|path>] [--no-layers] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
-	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
-	fmt.Fprintln(w, "  relic validate [dir]")
-	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
-	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status [--layer <url|path>] [--no-layers]")
+	fmt.Fprintln(w, "  relic validate [dir] [--layer <url|path>] [--no-layers]")
+	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>] [--layer <url|path>] [--no-layers]")
+	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--layer <url|path>] [--no-layers] [--allow-writes]")
 	fmt.Fprintln(w, "  relic version")
 }
