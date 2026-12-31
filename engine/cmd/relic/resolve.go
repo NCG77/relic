@@ -13,6 +13,7 @@ import (
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/skill"
+	"github.com/NCG77/relic/engine/internal/starter"
 )
 
 func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
@@ -217,13 +218,11 @@ func loadAndValidateBrain(dir string) (*skill.Brain, error) {
 // copyBrainBlueprint copies AGENTS.md, STYLE.md (if present), and skills/ from srcBrainDir into destDir
 // without copying .git metadata, overwriting existing files, or following symlinks.
 func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
-	absDest, err := filepath.Abs(destDir)
+	destRoot, absDest, err := starter.OpenSafeRoot(destDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve directory %q: %w", destDir, err)
+		return nil, err
 	}
-	if err := os.MkdirAll(absDest, 0o755); err != nil {
-		return nil, fmt.Errorf("create brain directory %q: %w", absDest, err)
-	}
+	defer destRoot.Close()
 
 	realSrc, err := filepath.EvalSymlinks(srcBrainDir)
 	if err != nil {
@@ -232,7 +231,8 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 
 	var created []string
 	copyOne := func(rel string) error {
-		srcPath := filepath.Join(realSrc, filepath.FromSlash(rel))
+		relPath := filepath.FromSlash(rel)
+		srcPath := filepath.Join(realSrc, relPath)
 		info, statErr := os.Lstat(srcPath)
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
@@ -243,11 +243,20 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to copy symlink %q", srcPath)
 		}
-		dstPath := filepath.Join(absDest, filepath.FromSlash(rel))
-		if _, err := os.Lstat(dstPath); err == nil {
+		if err := starter.EnsureDirInRoot(destRoot, absDest, filepath.Dir(relPath)); err != nil {
+			return err
+		}
+		dstInfo, dstErr := destRoot.Lstat(relPath)
+		if dstErr == nil {
+			if dstInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to write through symlink %q", filepath.Join(absDest, relPath))
+			}
 			return nil
 		}
-		if err := copyRegularFile(srcPath, dstPath); err != nil {
+		if !os.IsNotExist(dstErr) {
+			return fmt.Errorf("stat %q: %w", filepath.Join(absDest, relPath), dstErr)
+		}
+		if err := copyRegularFile(destRoot, absDest, srcPath, relPath); err != nil {
 			return err
 		}
 		created = append(created, rel)
@@ -293,8 +302,8 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 	return created, nil
 }
 
-func copyRegularFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+func copyRegularFile(destRoot *os.Root, destDir, src, rel string) error {
+	if err := starter.EnsureDirInRoot(destRoot, destDir, filepath.Dir(rel)); err != nil {
 		return err
 	}
 	in, err := os.Open(src)
@@ -303,13 +312,12 @@ func copyRegularFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := destRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-
 	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
 		return err
 	}
 	return out.Close()
