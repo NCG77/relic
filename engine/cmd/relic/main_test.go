@@ -196,7 +196,7 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 		t.Fatalf("use failed: %s", stderr.String())
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -326,7 +326,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	runTestGit(t, targetRepo, "switch", "main")
 
 	// 3. Start MCP server in default read-only mode (allowWrites=false).
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -459,7 +459,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 	<-serverErr
 
 	// 4. Verify --allow-writes remains backward-compatible for local branch switching.
-	rwCtx, rwCancel := context.WithCancel(context.Background())
+	rwCtx, rwCancel := context.WithCancel(t.Context())
 	defer rwCancel()
 
 	rwServerTransport, rwClientTransport := mcp.NewInMemoryTransports()
@@ -508,7 +508,7 @@ func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {
 		t.Fatalf("use failed: %s", stderr.String())
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -985,7 +985,7 @@ func TestMCP_SaveProjectContext_BatchedDecisionsAndStyleRules(t *testing.T) {
 		t.Fatalf("use failed: %s", stderr.String())
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()

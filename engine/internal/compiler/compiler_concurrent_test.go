@@ -60,45 +60,41 @@ func TestWriteOutputFile_ConcurrentReadersAndWriters(t *testing.T) {
 	fullPath := filepath.Join(outDir, relPath)
 
 	for w := range writers {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer writersActive.Add(-1)
 			for i := range iterations {
-				body := fmt.Sprintf("# Compiled Brain\n\nWriter %02d iteration %03d complete bundle.\n", worker, i)
+				body := fmt.Sprintf("# Compiled Brain\n\nWriter %02d iteration %03d complete bundle.\n", w, i)
 				if err := writeOutputFile(root, outDir, relPath, body); err != nil {
 					if runtime.GOOS != "windows" {
-						recordErr("writer %d iter %d: %v", worker, i, err)
+						recordErr("writer %d iter %d: %v", w, i, err)
 					}
 					continue
 				}
 				writeSuccess.Add(1)
 			}
-		}(w)
+		})
 	}
 
 	for r := range readers {
-		wg.Add(1)
-		go func(reader int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := 0; i < iterations*3 || writersActive.Load() > 0; i++ {
 				data, err := os.ReadFile(fullPath)
 				if err != nil {
 					if runtime.GOOS == "windows" {
 						continue
 					}
-					recordErr("reader %d read error: %v", reader, err)
+					recordErr("reader %d read error: %v", r, err)
 					return
 				}
 				if _, ok := validSnapshots[string(data)]; !ok {
-					recordErr("reader %d observed partial or corrupted content: %q", reader, string(data))
+					recordErr("reader %d observed partial or corrupted content: %q", r, string(data))
 					return
 				}
 				if i > 1000 {
 					break
 				}
 			}
-		}(r)
+		})
 	}
 
 	wg.Wait()

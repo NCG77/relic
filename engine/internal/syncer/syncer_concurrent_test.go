@@ -39,20 +39,18 @@ func TestSyncUnsync_Concurrent(t *testing.T) {
 	}
 
 	for i, dir := range projectDirs {
-		wg.Add(1)
-		go func(idx int, projDir string) {
-			defer wg.Done()
+		wg.Go(func() {
 			for round := range 3 {
 				if _, err := Sync(brain, Options{
 					Scope:     ScopeProject,
-					TargetDir: projDir,
+					TargetDir: dir,
 					Agents:    []Agent{AgentClaude, AgentCodex},
 				}); err != nil {
-					recordErr("project[%d] round %d Sync error: %v", idx, round, err)
+					recordErr("project[%d] round %d Sync error: %v", i, round, err)
 					return
 				}
 			}
-		}(i, dir)
+		})
 	}
 	wg.Wait()
 	if len(errs) > 0 {
@@ -85,17 +83,15 @@ func TestSyncUnsync_Concurrent(t *testing.T) {
 	sharedDir := t.TempDir()
 	const workers = 6
 	for w := range workers {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for iter := range 4 {
-				if (worker+iter)%2 == 0 {
+				if (w+iter)%2 == 0 {
 					if _, err := Sync(brain, Options{
 						Scope:     ScopeProject,
 						TargetDir: sharedDir,
 						Agents:    []Agent{AgentClaude, AgentCursor},
 					}); err != nil {
-						recordErr("shared worker %d iter %d Sync error: %v", worker, iter, err)
+						recordErr("shared worker %d iter %d Sync error: %v", w, iter, err)
 					}
 				} else {
 					if _, err := Unsync(Options{
@@ -103,11 +99,11 @@ func TestSyncUnsync_Concurrent(t *testing.T) {
 						TargetDir: sharedDir,
 						Agents:    []Agent{AgentClaude, AgentCursor},
 					}); err != nil {
-						recordErr("shared worker %d iter %d Unsync error: %v", worker, iter, err)
+						recordErr("shared worker %d iter %d Unsync error: %v", w, iter, err)
 					}
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 	if len(errs) > 0 {
@@ -158,29 +154,27 @@ func TestSwapDir_ConcurrentAndErrorPaths(t *testing.T) {
 		}
 
 		for w := range workers {
-			wg.Add(1)
-			go func(worker int) {
-				defer wg.Done()
-				dstDir := filepath.Join(parentDir, fmt.Sprintf("skill-%02d", worker))
+			wg.Go(func() {
+				dstDir := filepath.Join(parentDir, fmt.Sprintf("skill-%02d", w))
 				for r := range rounds {
 					stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
 					if err != nil {
-						recordErr("worker %d round %d MkdirTemp: %v", worker, r, err)
+						recordErr("worker %d round %d MkdirTemp: %v", w, r, err)
 						return
 					}
-					payload := fmt.Sprintf("worker=%d round=%d\n", worker, r)
+					payload := fmt.Sprintf("worker=%d round=%d\n", w, r)
 					if err := os.WriteFile(filepath.Join(stageDir, "SKILL.md"), []byte(payload), 0o644); err != nil {
 						_ = os.RemoveAll(stageDir)
-						recordErr("worker %d round %d write SKILL.md: %v", worker, r, err)
+						recordErr("worker %d round %d write SKILL.md: %v", w, r, err)
 						return
 					}
 					if err := swapDir(stageDir, dstDir); err != nil {
 						_ = os.RemoveAll(stageDir)
-						recordErr("worker %d round %d swapDir: %v", worker, r, err)
+						recordErr("worker %d round %d swapDir: %v", w, r, err)
 						return
 					}
 				}
-			}(w)
+			})
 		}
 		wg.Wait()
 		if len(errs) > 0 {

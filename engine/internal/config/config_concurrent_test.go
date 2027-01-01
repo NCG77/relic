@@ -60,12 +60,10 @@ func TestWriteJSONAtomic_ConcurrentReadersAndWriters(t *testing.T) {
 	}
 
 	for w := range writers {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer writersActive.Add(-1)
 			for i := range iterations {
-				name := fmt.Sprintf("brain-w%02d-i%03d", worker, i)
+				name := fmt.Sprintf("brain-w%02d-i%03d", w, i)
 				cfg := &Config{
 					ActiveBrain: name,
 					Brains: map[string]BrainEntry{
@@ -78,46 +76,44 @@ func TestWriteJSONAtomic_ConcurrentReadersAndWriters(t *testing.T) {
 				}
 				if err := writeJSONAtomic(target, cfg); err != nil {
 					if runtime.GOOS != "windows" {
-						recordErr("writer %d iter %d: %v", worker, i, err)
+						recordErr("writer %d iter %d: %v", w, i, err)
 					}
 					continue
 				}
 				writeSuccess.Add(1)
 			}
-		}(w)
+		})
 	}
 
 	for r := range readers {
-		wg.Add(1)
-		go func(reader int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := 0; i < iterations*3 || writersActive.Load() > 0; i++ {
 				data, err := os.ReadFile(target)
 				if err != nil {
 					if runtime.GOOS == "windows" {
 						continue
 					}
-					recordErr("reader %d read error: %v", reader, err)
+					recordErr("reader %d read error: %v", r, err)
 					return
 				}
 				var cfg Config
 				if err := json.Unmarshal(data, &cfg); err != nil {
-					recordErr("reader %d observed invalid JSON: %v\ncontent=%q", reader, err, string(data))
+					recordErr("reader %d observed invalid JSON: %v\ncontent=%q", r, err, string(data))
 					return
 				}
 				if _, ok := validPayloads[cfg.ActiveBrain]; !ok {
-					recordErr("reader %d observed unexpected ActiveBrain %q", reader, cfg.ActiveBrain)
+					recordErr("reader %d observed unexpected ActiveBrain %q", r, cfg.ActiveBrain)
 					return
 				}
 				if entry, ok := cfg.Brains[cfg.ActiveBrain]; !ok || entry.Name != cfg.ActiveBrain {
-					recordErr("reader %d observed inconsistent Brains map for %q", reader, cfg.ActiveBrain)
+					recordErr("reader %d observed inconsistent Brains map for %q", r, cfg.ActiveBrain)
 					return
 				}
 				if i > 1000 {
 					break
 				}
 			}
-		}(r)
+		})
 	}
 
 	wg.Wait()

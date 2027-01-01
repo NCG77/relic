@@ -138,7 +138,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 	runTestGit(t, brainDir, "commit", "-m", "add demo project")
 
 	t.Run("read-only default mode", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, stderr := connectSubprocessMCP(t, ctx, bin, relicHome)
@@ -196,7 +196,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 	})
 
 	t.Run("allow-writes mode", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, stderr := connectSubprocessMCP(t, ctx, bin, relicHome, "--allow-writes")
@@ -270,7 +270,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 	runTestGit(t, repoBrain, "switch", "main")
 
 	t.Run("--source overrides active brain", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source", repoBrain)
@@ -281,7 +281,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 	})
 
 	t.Run("--branch rejected without --allow-writes", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source="+repoBrain, "--branch", "feature-x")
@@ -293,7 +293,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 	})
 
 	t.Run("--branch switches branch with --allow-writes", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source", repoBrain, "--branch", "feature-x", "--allow-writes")
@@ -304,7 +304,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 	})
 
 	t.Run("-b short flag switches branch with --allow-writes", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 
 		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source", repoBrain, "-b", "feature-y", "--allow-writes")
@@ -330,7 +330,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
 
 				cmd := newRelicCmd(ctx, bin, relicHome, tc.args...)
@@ -354,7 +354,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 	})
 
 	t.Run("--help exits with code 0 and writes usage only to stderr", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 
 		cmd := newRelicCmd(ctx, bin, relicHome, "mcp", "--help")
@@ -377,7 +377,7 @@ func TestMCPSubprocess_StdoutFraming(t *testing.T) {
 	bin := buildRelicBinary(t)
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
 	cmd := newRelicCmd(ctx, bin, relicHome, "mcp")
@@ -578,7 +578,7 @@ func TestMCPSubprocess_CleanShutdown(t *testing.T) {
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
 	t.Run("stdin EOF exits cleanly with code 0", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 
 		cmd, stdinW, _, stderr := startAndHandshakeRawMCP(t, ctx, bin, relicHome)
@@ -602,7 +602,7 @@ func TestMCPSubprocess_CleanShutdown(t *testing.T) {
 				t.Skip("POSIX signal delivery (SIGINT/SIGTERM) is not supported on Windows")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 
 			cmd, _, _, stderr := startAndHandshakeRawMCP(t, ctx, bin, relicHome)
@@ -685,7 +685,7 @@ func TestMCP_ToolEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
