@@ -87,7 +87,7 @@ func resolveBrain(sourceOverride, branchOverride string, forceRefresh bool) (*co
 
 func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh bool, opts resolveOptions) (*config.BrainEntry, *skill.Brain, error) {
 	if opts.ReadOnly && forceRefresh {
-		return nil, nil, errors.New("refresh=true is not permitted in read-only mode; restart with `relic mcp --allow-writes` or run `relic pull`")
+		return nil, nil, errors.New("refresh=true is not permitted in read-only mode; run `relic pull` to update your cached brain")
 	}
 
 	trimmed := strings.TrimSpace(sourceOverride)
@@ -111,7 +111,8 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 			if opts.ReadOnly {
 				info, statErr := os.Stat(parsed.LocalPath)
 				if statErr != nil || !info.IsDir() {
-					return nil, nil, fmt.Errorf("remote source %q is not cached locally and cannot be cloned in read-only mode; restart with `relic mcp --allow-writes` or run `relic use %s`", parsed.Source, parsed.Source)
+					useCmd := formatRelicUseCommand(trimmed, branchOverride, parsed)
+					return nil, nil, fmt.Errorf("remote source %q is not cached locally and cannot be cloned in read-only mode; run `%s` to cache it locally first", parsed.Source, useCmd)
 				}
 			} else {
 				cloned, pulled, cloneErr := gitops.CloneOrPull(parsed.CloneURL, parsed.LocalPath, parsed.Branch, forceRefresh)
@@ -140,10 +141,7 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 				}
 			}
 		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
-			if opts.ReadOnly {
-				return nil, nil, fmt.Errorf("branch override %q on local Git repository %q is not permitted in read-only mode; restart with `relic mcp --allow-writes`", parsed.Branch, parsed.LocalPath)
-			}
-			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
+			if err := checkOrSwitchLocalBranch(parsed.LocalPath, parsed.Branch, opts.ReadOnly); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -169,9 +167,25 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 		}, brain, nil
 	}
 
+	branch := strings.TrimSpace(branchOverride)
+	if err := config.ValidateBranch(branch); err != nil {
+		return nil, nil, err
+	}
+
 	entry, err := config.ActiveEntry(cfg)
 	if err != nil {
 		return nil, nil, err
+	}
+	if branch != "" {
+		if entry.IsRemote {
+			if entry.Branch != branch && strings.TrimSpace(entry.Source) != "" {
+				return resolveBrainWithOptions(entry.Source, branch, forceRefresh, opts)
+			}
+		} else if gitops.IsGitRepo(entry.LocalPath) {
+			if err := checkOrSwitchLocalBranch(entry.LocalPath, branch, opts.ReadOnly); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	if entry.IsRemote && forceRefresh {
 		cloned, pulled, cloneErr := gitops.CloneOrPull(entry.CloneURL, entry.LocalPath, entry.Branch, true)
@@ -198,6 +212,30 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 		return nil, nil, err
 	}
 	return entry, brain, nil
+}
+
+func formatRelicUseCommand(rawSource, branchOverride string, parsed *config.ParsedSource) string {
+	if strings.TrimSpace(branchOverride) != "" {
+		if strings.Contains(rawSource, "/tree/") || strings.Contains(rawSource, "@") {
+			return fmt.Sprintf("relic use %s", parsed.Source)
+		}
+		return fmt.Sprintf("relic use %s --branch %s", rawSource, parsed.Branch)
+	}
+	return fmt.Sprintf("relic use %s", rawSource)
+}
+
+func checkOrSwitchLocalBranch(localPath, branch string, readOnly bool) error {
+	if readOnly {
+		current := gitops.CurrentBranch(localPath)
+		if current != branch {
+			if current == "" {
+				return fmt.Errorf("local Git repository %q is in detached HEAD state (requested branch %q) and cannot switch branches in read-only mode; run `git -C %s switch %s` or `relic use %s --branch %s` first", localPath, branch, localPath, branch, localPath, branch)
+			}
+			return fmt.Errorf("local Git repository %q is on branch %q (requested %q) and cannot switch branches in read-only mode; run `git -C %s switch %s` or `relic use %s --branch %s` first", localPath, current, branch, localPath, branch, localPath, branch)
+		}
+		return nil
+	}
+	return gitops.SwitchBranch(localPath, branch)
 }
 
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -364,7 +365,7 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 		return out
 	}
 
-	assertToolRejected := func(toolName string, args map[string]any, label string) {
+	assertToolRejected := func(toolName string, args map[string]any, label string, wantSubstrings ...string) {
 		t.Helper()
 		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      toolName,
@@ -379,10 +380,29 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 		} else {
 			errMsg = firstMCPText(res)
 		}
-		if !strings.Contains(errMsg, "--allow-writes") {
-			t.Fatalf("%s (%s): expected error mentioning --allow-writes, got: %q", toolName, label, errMsg)
+		for _, want := range wantSubstrings {
+			if !strings.Contains(errMsg, want) {
+				t.Fatalf("%s (%s): expected error containing %q, got: %q", toolName, label, want, errMsg)
+			}
+		}
+		if strings.Contains(errMsg, "--allow-writes") {
+			t.Fatalf("%s (%s): read-only error should not steer users to --allow-writes, got: %q", toolName, label, errMsg)
 		}
 	}
+
+	// Set up a detached-HEAD local Git repo to verify detached HEAD rejection in read-only mode.
+	detachedRepo := filepath.Join(t.TempDir(), "detached-repo")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", detachedRepo}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init detachedRepo failed: %s", stderr.String())
+	}
+	runTestGit(t, detachedRepo, "init", "-b", "main")
+	runTestGit(t, detachedRepo, "config", "user.email", "test@example.com")
+	runTestGit(t, detachedRepo, "config", "user.name", "Test User")
+	runTestGit(t, detachedRepo, "add", ".")
+	runTestGit(t, detachedRepo, "commit", "-m", "initial commit")
+	runTestGit(t, detachedRepo, "checkout", "--detach", "HEAD")
 
 	uncachedDir := filepath.Join(relicHome, "brains", "octocat", "uncached-brain")
 
@@ -411,6 +431,18 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 			t.Fatalf("%s (local source): unexpectedly saw other-branch content", tc.name)
 		}
 
+		// Read local brain directory with matching active branch succeeds in read-only mode.
+		res, err = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tc.name,
+			Arguments: mergeArgs(tc.baseArgs, map[string]any{"source": targetRepo, "branch": "main"}),
+		})
+		if err != nil || (res != nil && res.IsError) {
+			t.Fatalf("%s (matching local branch): unexpected error: err=%v text=%q", tc.name, err, firstMCPText(res))
+		}
+		if strings.Contains(firstMCPText(res), "OTHER_BRANCH_MARKER") {
+			t.Fatalf("%s (matching local branch): unexpectedly saw other-branch content", tc.name)
+		}
+
 		// Read already-cached remote brain without refresh succeeds.
 		res, err = session.CallTool(ctx, &mcp.CallToolParams{
 			Name:      tc.name,
@@ -420,21 +452,40 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 			t.Fatalf("%s (cached remote): unexpected error: err=%v text=%q", tc.name, err, firstMCPText(res))
 		}
 
-		// Reject local Git branch override.
+		// Reject mismatched local Git branch override with read-only remediation copy.
 		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
 			"source": targetRepo,
 			"branch": "other-branch",
-		}), "local branch override")
+		}), "local branch override", "git -C", "switch other-branch", "relic use")
 
-		// Reject refresh=true on active pinned remote brain.
+		// Reject detached HEAD local Git repo when a branch is requested.
+		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
+			"source": detachedRepo,
+			"branch": "main",
+		}), "detached HEAD", "detached HEAD", "git -C", "switch main", "relic use")
+
+		// Reject refresh=true on active pinned remote brain (blocked by read-only schema).
 		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
 			"refresh": true,
 		}), "refresh=true")
 
-		// Reject uncached remote source.
+		// Reject uncached remote source with relic use remediation copy.
 		assertToolRejected(tc.name, mergeArgs(tc.baseArgs, map[string]any{
 			"source": "octocat/uncached-brain",
-		}), "uncached remote")
+		}), "uncached remote", "relic use octocat/uncached-brain")
+	}
+
+	// Defense-in-depth: direct resolveBrainWithOptions with refresh=true in read-only mode
+	// still rejects cleanly and directs users to `relic pull` (not --allow-writes).
+	if _, _, refreshErr := resolveBrainWithOptions("", "", true, resolveOptions{ReadOnly: true}); refreshErr == nil {
+		t.Fatal("expected resolveBrainWithOptions(refresh=true, ReadOnly=true) to fail")
+	} else {
+		if !strings.Contains(refreshErr.Error(), "relic pull") {
+			t.Fatalf("expected refresh error to mention relic pull, got: %q", refreshErr.Error())
+		}
+		if strings.Contains(refreshErr.Error(), "--allow-writes") {
+			t.Fatalf("refresh error should not steer users to --allow-writes, got: %q", refreshErr.Error())
+		}
 	}
 
 	// Verify zero mutations occurred.
@@ -493,6 +544,181 @@ func TestMCP_ReadOnlyBlocksMutations(t *testing.T) {
 
 	rwCancel()
 	<-rwServerErr
+}
+
+func TestMCP_ToolSchemasByMode(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainReadTools := map[string]bool{
+		"get_style":           true,
+		"list_skills":         true,
+		"load_skill":          true,
+		"load_profile":        true,
+		"list_projects":       true,
+		"get_project_context": true,
+	}
+
+	toolSchemaProps := func(t *testing.T, tool *mcp.Tool) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatalf("marshal InputSchema for %s: %v", tool.Name, err)
+		}
+		var schema map[string]any
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatalf("unmarshal InputSchema for %s: %v", tool.Name, err)
+		}
+		props, _ := schema["properties"].(map[string]any)
+		return props
+	}
+
+	// Read-only mode: 7 tools, none expose "refresh".
+	roCtx, roCancel := context.WithCancel(context.Background())
+	defer roCancel()
+	roServerT, roClientT := mcp.NewInMemoryTransports()
+	roServer := newMCPServer("", "", false)
+	roErr := make(chan error, 1)
+	go func() { roErr <- roServer.Run(roCtx, roServerT) }()
+
+	roClient := mcp.NewClient(&mcp.Implementation{Name: "schema-ro", Version: "1.0.0"}, nil)
+	roSession, err := roClient.Connect(roCtx, roClientT, nil)
+	if err != nil {
+		t.Fatalf("roClient.Connect error: %v", err)
+	}
+	defer roSession.Close()
+
+	roTools, err := roSession.ListTools(roCtx, nil)
+	if err != nil {
+		t.Fatalf("ro ListTools error: %v", err)
+	}
+	if len(roTools.Tools) != 7 {
+		t.Fatalf("read-only tool count = %d, want 7", len(roTools.Tools))
+	}
+	for _, tool := range roTools.Tools {
+		props := toolSchemaProps(t, tool)
+		if _, hasRefresh := props["refresh"]; hasRefresh {
+			t.Fatalf("read-only tool %q unexpectedly exposes refresh property: %v", tool.Name, props)
+		}
+		if brainReadTools[tool.Name] {
+			if _, hasSource := props["source"]; !hasSource {
+				t.Fatalf("read-only brain tool %q missing source property", tool.Name)
+			}
+			if _, hasBranch := props["branch"]; !hasBranch {
+				t.Fatalf("read-only brain tool %q missing branch property", tool.Name)
+			}
+		}
+	}
+	roCancel()
+	<-roErr
+
+	// Write mode: 12 tools, all 6 brain read tools expose "refresh".
+	rwCtx, rwCancel := context.WithCancel(context.Background())
+	defer rwCancel()
+	rwServerT, rwClientT := mcp.NewInMemoryTransports()
+	rwServer := newMCPServer("", "", true)
+	rwErr := make(chan error, 1)
+	go func() { rwErr <- rwServer.Run(rwCtx, rwServerT) }()
+
+	rwClient := mcp.NewClient(&mcp.Implementation{Name: "schema-rw", Version: "1.0.0"}, nil)
+	rwSession, err := rwClient.Connect(rwCtx, rwClientT, nil)
+	if err != nil {
+		t.Fatalf("rwClient.Connect error: %v", err)
+	}
+	defer rwSession.Close()
+
+	rwTools, err := rwSession.ListTools(rwCtx, nil)
+	if err != nil {
+		t.Fatalf("rw ListTools error: %v", err)
+	}
+	if len(rwTools.Tools) != 12 {
+		t.Fatalf("allow-writes tool count = %d, want 12", len(rwTools.Tools))
+	}
+	for _, tool := range rwTools.Tools {
+		if !brainReadTools[tool.Name] {
+			continue
+		}
+		props := toolSchemaProps(t, tool)
+		if _, hasRefresh := props["refresh"]; !hasRefresh {
+			t.Fatalf("allow-writes brain tool %q missing refresh property: %v", tool.Name, props)
+		}
+	}
+	rwCancel()
+	<-rwErr
+}
+
+func TestMCP_StartupValidation(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	localRepo := filepath.Join(t.TempDir(), "local-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", localRepo}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init localRepo failed: %s", stderr.String())
+	}
+	runTestGit(t, localRepo, "init", "-b", "main")
+	runTestGit(t, localRepo, "config", "user.email", "test@example.com")
+	runTestGit(t, localRepo, "config", "user.name", "Test User")
+	runTestGit(t, localRepo, "add", ".")
+	runTestGit(t, localRepo, "commit", "-m", "main commit")
+	runTestGit(t, localRepo, "switch", "-c", "work")
+	runTestGit(t, localRepo, "switch", "main")
+
+	t.Run("uncached remote fails fast with relic use guidance", func(t *testing.T) {
+		stderr.Reset()
+		code := runMCP([]string{"--source", "NCG77/relic", "--branch", "personal"}, &stderr)
+		if code != 1 {
+			t.Fatalf("runMCP exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "relic use NCG77/relic --branch personal") {
+			t.Fatalf("expected relic use guidance in stderr, got: %q", msg)
+		}
+		if strings.Contains(msg, "--allow-writes") {
+			t.Fatalf("stderr should not steer read-only users to --allow-writes: %q", msg)
+		}
+	})
+
+	t.Run("mismatched local branch fails fast with git switch and relic use guidance", func(t *testing.T) {
+		stderr.Reset()
+		code := runMCP([]string{"--source", localRepo, "-b", "work"}, &stderr)
+		if code != 1 {
+			t.Fatalf("runMCP exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "git -C") || !strings.Contains(msg, "switch work") || !strings.Contains(msg, "relic use") {
+			t.Fatalf("expected git switch and relic use guidance in stderr, got: %q", msg)
+		}
+		if strings.Contains(msg, "--allow-writes") {
+			t.Fatalf("stderr should not steer read-only users to --allow-writes: %q", msg)
+		}
+		if gotBranch := runTestGitOutput(t, localRepo, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("localRepo branch mutated: got %q, want main", gotBranch)
+		}
+	})
+
+	t.Run("detached HEAD local repo fails fast", func(t *testing.T) {
+		detachedRepo := filepath.Join(t.TempDir(), "detached-brain")
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"init", detachedRepo}, &stdout, &stderr); code != 0 {
+			t.Fatalf("init detachedRepo failed: %s", stderr.String())
+		}
+		runTestGit(t, detachedRepo, "init", "-b", "main")
+		runTestGit(t, detachedRepo, "config", "user.email", "test@example.com")
+		runTestGit(t, detachedRepo, "config", "user.name", "Test User")
+		runTestGit(t, detachedRepo, "add", ".")
+		runTestGit(t, detachedRepo, "commit", "-m", "initial commit")
+		runTestGit(t, detachedRepo, "checkout", "--detach", "HEAD")
+
+		stderr.Reset()
+		code := runMCP([]string{"--source", detachedRepo, "-b", "main"}, &stderr)
+		if code != 1 {
+			t.Fatalf("runMCP detached HEAD exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "detached HEAD") || !strings.Contains(msg, "switch main") {
+			t.Fatalf("expected detached HEAD guidance in stderr, got: %q", msg)
+		}
+	})
 }
 
 func TestMCP_AllSevenToolsWithAllowWrites(t *testing.T) {

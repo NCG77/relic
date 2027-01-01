@@ -240,7 +240,7 @@ Add this snippet once to Antigravity, Claude Code, Cursor, or Codex. Your agent 
 
 *(On Windows, if `relic.exe` is not on your `PATH`, pass the full path as `"command"`, e.g. `"C:\\Users\\you\\.local\\bin\\relic.exe"`.)*
 
-Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want the AI to edit `STYLE.md`, `.relic/memory.md`, or `projects/<project>/`:
+Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want the AI to edit `STYLE.md`, `.relic/memory.md`, or `projects/<project>/` (in default read-only mode, `--source` / `--branch` require a pre-cached remote via `relic use` or a local Git repo already checked out on that branch, validated at startup):
 ```json
 {
   "mcpServers": {
@@ -252,17 +252,17 @@ Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want
 }
 ```
 
-Read-only mode exposes **7** tools; `--allow-writes` exposes **12** tools.
+Read-only mode exposes **7** tools (omitting `refresh` from schemas); `--allow-writes` exposes **12** tools and enables `refresh?` on brain read tools.
 
 | MCP Tool | Mode | Arguments | What It Does |
 | :--- | :--- | :--- | :--- |
-| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
-| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
-| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
-| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Loads merged instructions + all active skills tagged with `<profile>`. |
+| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
+| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Lists available skills, descriptions, and profiles. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Loads full `SKILL.md` instructions for `<skill_name>`. |
+| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Loads merged instructions + all active skills tagged with `<profile>`. |
 | `get_project_memory` | Read (default) | `project_dir?` | Loads `.relic/memory.md` so the agent can resume work from another agent. |
-| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
-| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
+| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
+| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a rule to `STYLE.md` and creates a local `git commit`. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |

@@ -23,10 +23,21 @@ import (
 	"github.com/NCG77/relic/engine/internal/style"
 )
 
+type sourceReadOnlyInput struct {
+	Source string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL (including /tree/<branch>/<subpath>), owner/repo[@branch] slug, or local path"`
+	Branch string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
+}
+
 type sourceInput struct {
 	Source  string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL (including /tree/<branch>/<subpath>), owner/repo[@branch] slug, or local path"`
 	Branch  string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 	Refresh bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
+}
+
+type loadSkillReadOnlyInput struct {
+	SkillName string `json:"skill_name" jsonschema:"Exact name of the skill to load"`
+	Source    string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
+	Branch    string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 }
 
 type loadSkillInput struct {
@@ -34,6 +45,12 @@ type loadSkillInput struct {
 	Source    string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
 	Branch    string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 	Refresh   bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
+}
+
+type loadProfileReadOnlyInput struct {
+	Profile string `json:"profile" jsonschema:"Profile name to load (e.g. coding, review, docs)"`
+	Source  string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
+	Branch  string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 }
 
 type loadProfileInput struct {
@@ -71,6 +88,15 @@ type saveProjectMemoryInput struct {
 	Blockers   []string `json:"blockers,omitempty" jsonschema:"Open blockers, failing tests, or edge cases to watch"`
 	Agent      string   `json:"agent,omitempty" jsonschema:"Agent saving this handoff (e.g. antigravity, claude, cursor, codex)"`
 	Track      bool     `json:"track,omitempty" jsonschema:"If true, do not add .relic/memory.md to .git/info/exclude"`
+}
+
+type getProjectContextReadOnlyInput struct {
+	Project      string `json:"project,omitempty" jsonschema:"Optional project slug under projects/<project>/ in the Relic brain (auto-detected from git origin or folder name if omitted)"`
+	ProjectDir   string `json:"project_dir,omitempty" jsonschema:"Optional local project directory used to auto-detect the project slug"`
+	File         string `json:"file,omitempty" jsonschema:"Optional single file to load: status, plan, decisions, or style"`
+	IncludeBrain bool   `json:"include_brain,omitempty" jsonschema:"Set true to prepend global AGENTS.md and STYLE.md (defaults to false for MCP)"`
+	Source       string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
+	Branch       string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
 }
 
 type getProjectContextInput struct {
@@ -133,6 +159,15 @@ func runMCP(args []string, stderr io.Writer) int {
 		}
 	}
 
+	if strings.TrimSpace(defaultSource) != "" || strings.TrimSpace(defaultBranch) != "" {
+		if _, _, err := resolveBrainWithOptions(defaultSource, defaultBranch, false, resolveOptions{
+			ReadOnly: !allowWrites,
+		}); err != nil {
+			fmt.Fprintf(stderr, "relic mcp error: %v\n", err)
+			return 1
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -164,11 +199,8 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		})
 	}
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_style",
-		Description: "Load the user's personal coding style (STYLE.md) and engineering rules (AGENTS.md) from the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	handleGetStyle := func(source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(source, branch, refresh)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -180,28 +212,22 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			combined += "\n\n---\n> **Budget warning:** " + strings.Join(warnings, " ") + "\n"
 		}
 		return textResult(combined), nil, nil
-	})
+	}
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_skills",
-		Description: "List all available skills and profiles in the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+	handleListSkills := func(source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(source, branch, refresh)
 		if err != nil {
 			return nil, nil, err
 		}
 		return textResult(formatSkillsIndex(entry.Name, brain)), nil, nil
-	})
+	}
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "load_skill",
-		Description: "Load the full SKILL.md instructions for a specific skill from the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillInput) (*mcp.CallToolResult, any, error) {
-		skillName := strings.TrimSpace(in.SkillName)
+	handleLoadSkill := func(skillNameRaw, source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		skillName := strings.TrimSpace(skillNameRaw)
 		if skillName == "" {
 			return nil, nil, errors.New("skill_name must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, brain, err := resolveForTool(source, branch, refresh)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -215,17 +241,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			}
 		}
 		return nil, nil, fmt.Errorf("skill %q not found in brain %q", skillName, entry.Name)
-	})
+	}
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "load_profile",
-		Description: "Load merged AGENTS.md, STYLE.md, and all enabled skills matching a profile (e.g. coding, review, docs).",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadProfileInput) (*mcp.CallToolResult, any, error) {
-		profile := strings.TrimSpace(in.Profile)
+	handleLoadProfile := func(profileRaw, source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		profile := strings.TrimSpace(profileRaw)
 		if profile == "" {
 			return nil, nil, errors.New("profile must not be empty")
 		}
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		entry, brain, err := resolveForTool(source, branch, refresh)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -246,7 +269,113 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			fmt.Fprintf(&b, "## Skill: `%s`\n\n> **Description:** %s\n\n%s\n", s.Name, strings.TrimSpace(s.Description), strings.TrimSpace(s.Body))
 		}
 		return textResult(b.String()), nil, nil
-	})
+	}
+
+	handleListProjects := func(source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(source, branch, refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		slugs, err := project.List(brain.Dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(slugs) == 0 {
+			return textResult(fmt.Sprintf("No projects found in brain %q.", entry.Name)), nil, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "# Projects in %s\n\n", entry.Name)
+		for _, slug := range slugs {
+			fmt.Fprintf(&b, "- `%s`\n", slug)
+		}
+		return textResult(b.String()), nil, nil
+	}
+
+	handleGetProjectContext := func(projectName, projectDir, file string, includeBrain bool, source, branch string, refresh bool) (*mcp.CallToolResult, any, error) {
+		entry, brain, err := resolveForTool(source, branch, refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		dir, err := resolveProjectDir(projectDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		slug, err := project.ResolveSlug(projectName, dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx, exists, err := project.Read(brain.Dir, slug)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !exists || !ctx.HasContent() {
+			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
+		}
+		if strings.TrimSpace(file) != "" {
+			filename, content, fileErr := ctx.FileContent(file)
+			if fileErr != nil {
+				return nil, nil, fileErr
+			}
+			if strings.TrimSpace(content) == "" {
+				return textResult(fmt.Sprintf("%s is empty for project %q.", filename, slug)), nil, nil
+			}
+			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
+		}
+		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, includeBrain)), nil, nil
+	}
+
+	getStyleTool := &mcp.Tool{
+		Name:        "get_style",
+		Description: "Load the user's personal coding style (STYLE.md) and engineering rules (AGENTS.md) from the active Relic brain or a provided GitHub/local repo.",
+	}
+	listSkillsTool := &mcp.Tool{
+		Name:        "list_skills",
+		Description: "List all available skills and profiles in the active Relic brain or a provided GitHub/local repo.",
+	}
+	loadSkillTool := &mcp.Tool{
+		Name:        "load_skill",
+		Description: "Load the full SKILL.md instructions for a specific skill from the active Relic brain or a provided GitHub/local repo.",
+	}
+	loadProfileTool := &mcp.Tool{
+		Name:        "load_profile",
+		Description: "Load merged AGENTS.md, STYLE.md, and all enabled skills matching a profile (e.g. coding, review, docs).",
+	}
+	listProjectsTool := &mcp.Tool{
+		Name:        "list_projects",
+		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
+	}
+	getProjectContextTool := &mcp.Tool{
+		Name:        "get_project_context",
+		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
+	}
+
+	if allowWrites {
+		mcp.AddTool(server, getStyleTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+			return handleGetStyle(in.Source, in.Branch, in.Refresh)
+		})
+		mcp.AddTool(server, listSkillsTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+			return handleListSkills(in.Source, in.Branch, in.Refresh)
+		})
+		mcp.AddTool(server, loadSkillTool, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillInput) (*mcp.CallToolResult, any, error) {
+			return handleLoadSkill(in.SkillName, in.Source, in.Branch, in.Refresh)
+		})
+		mcp.AddTool(server, loadProfileTool, func(_ context.Context, _ *mcp.CallToolRequest, in loadProfileInput) (*mcp.CallToolResult, any, error) {
+			return handleLoadProfile(in.Profile, in.Source, in.Branch, in.Refresh)
+		})
+	} else {
+		mcp.AddTool(server, getStyleTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleGetStyle(in.Source, in.Branch, false)
+		})
+		mcp.AddTool(server, listSkillsTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleListSkills(in.Source, in.Branch, false)
+		})
+		mcp.AddTool(server, loadSkillTool, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleLoadSkill(in.SkillName, in.Source, in.Branch, false)
+		})
+		mcp.AddTool(server, loadProfileTool, func(_ context.Context, _ *mcp.CallToolRequest, in loadProfileReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleLoadProfile(in.Profile, in.Source, in.Branch, false)
+		})
+	}
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_project_memory",
@@ -266,64 +395,21 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		return textResult(content), nil, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_projects",
-		Description: "List shared project memory folders under projects/<project>/ in the active Relic brain or a provided GitHub/local repo.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
-		if err != nil {
-			return nil, nil, err
-		}
-		slugs, err := project.List(brain.Dir)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(slugs) == 0 {
-			return textResult(fmt.Sprintf("No projects found in brain %q.", entry.Name)), nil, nil
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "# Projects in %s\n\n", entry.Name)
-		for _, slug := range slugs {
-			fmt.Fprintf(&b, "- `%s`\n", slug)
-		}
-		return textResult(b.String()), nil, nil
-	})
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_project_context",
-		Description: "Load shared project memory (STATUS.md, PLAN.md, DECISIONS.md, STYLE.md) from projects/<project>/ in the active Relic brain so you can resume work seamlessly across agents.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
-		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
-		if err != nil {
-			return nil, nil, err
-		}
-		dir, err := resolveProjectDir(in.ProjectDir)
-		if err != nil {
-			return nil, nil, err
-		}
-		slug, err := project.ResolveSlug(in.Project, dir)
-		if err != nil {
-			return nil, nil, err
-		}
-		ctx, exists, err := project.Read(brain.Dir, slug)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !exists || !ctx.HasContent() {
-			return textResult(fmt.Sprintf("No shared project memory found for %q in brain %q.", slug, entry.Name)), nil, nil
-		}
-		if strings.TrimSpace(in.File) != "" {
-			filename, content, fileErr := ctx.FileContent(in.File)
-			if fileErr != nil {
-				return nil, nil, fileErr
-			}
-			if strings.TrimSpace(content) == "" {
-				return textResult(fmt.Sprintf("%s is empty for project %q.", filename, slug)), nil, nil
-			}
-			return textResult(strings.TrimRight(content, "\n") + "\n"), nil, nil
-		}
-		return textResult(project.RenderBundle(brain.CombinedInstructions(), ctx, in.IncludeBrain)), nil, nil
-	})
+	if allowWrites {
+		mcp.AddTool(server, listProjectsTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceInput) (*mcp.CallToolResult, any, error) {
+			return handleListProjects(in.Source, in.Branch, in.Refresh)
+		})
+		mcp.AddTool(server, getProjectContextTool, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextInput) (*mcp.CallToolResult, any, error) {
+			return handleGetProjectContext(in.Project, in.ProjectDir, in.File, in.IncludeBrain, in.Source, in.Branch, in.Refresh)
+		})
+	} else {
+		mcp.AddTool(server, listProjectsTool, func(_ context.Context, _ *mcp.CallToolRequest, in sourceReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleListProjects(in.Source, in.Branch, false)
+		})
+		mcp.AddTool(server, getProjectContextTool, func(_ context.Context, _ *mcp.CallToolRequest, in getProjectContextReadOnlyInput) (*mcp.CallToolResult, any, error) {
+			return handleGetProjectContext(in.Project, in.ProjectDir, in.File, in.IncludeBrain, in.Source, in.Branch, false)
+		})
+	}
 
 	if !allowWrites {
 		return server

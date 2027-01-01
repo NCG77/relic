@@ -282,12 +282,15 @@ relic mcp
 # Opt into write tools (12 tools: STYLE.md rules + save_project_memory + save_project_context)
 relic mcp --allow-writes
 
-# Pin default source and branch
+# Pin default source and branch (in read-only mode, cache remotes first with `relic use`
+# and ensure local Git repos are already checked out on that branch; validated at startup)
 relic mcp --source NCG77/relic --branch personal
 relic mcp --source ./my-brain -b work
 ```
 
 ### MCP Client Configuration JSON
+
+*(When pinning `--source` / `--branch` in default read-only mode, run `relic use <source> [--branch <branch>]` once beforehand to cache remote brains locally, or ensure a local Git repo is already on that branch. Otherwise `relic mcp` exits at startup with the exact CLI command to run.)*
 
 ```json
 {
@@ -306,20 +309,20 @@ relic mcp --source ./my-brain -b work
 
 | Tool | Mode | Arguments | Behavior |
 | :--- | :--- | :--- | :--- |
-| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
-| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists skill names, descriptions, profiles, and manual-only flags. |
-| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
-| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills matching `<profile>`. |
+| `get_style` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
+| `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Lists skill names, descriptions, profiles, and manual-only flags. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
+| `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Returns merged instructions + all active skills matching `<profile>`. |
 | `get_project_memory` | Read (default) | `project_dir?` | Loads `<project_dir>/.relic/memory.md` (defaults to current working directory). |
-| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
-| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
+| `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` (`--allow-writes`) | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
+| `get_project_context` | Read (default) | `project?`, `project_dir?`, `file?`, `include_brain?`, `source?`, `branch?`, `refresh?` (`--allow-writes`) | Loads `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`; project-only unless `include_brain: true`). |
 | `save_style_rule` | `--allow-writes` | `rule`, `section?` | Appends a single-line rule to `STYLE.md` and commits locally. |
 | `replace_style_rule` | `--allow-writes` | `old_match`, `new_rule`, `section?` | Replaces a uniquely matching rule in `STYLE.md` and commits locally. |
 | `forget_style_rule` | `--allow-writes` | `match` | Removes a uniquely matching rule from `STYLE.md` and commits locally. |
 | `save_project_memory` | `--allow-writes` | `project_dir?`, `goal?`, `decisions?`, `completed?`, `next_steps?`, `blockers?`, `agent?`, `track?` | Saves a handoff snapshot to `.relic/memory.md` (hidden in `.git/info/exclude` unless `track: true`). |
 | `save_project_context` | `--allow-writes` | `project?`, `project_dir?`, `goal?`, `status_decisions?`, `completed?`, `next_steps?`, `blockers?`, `decisions?`, `plan?`, `plan_append?`, `style_rules?`, `style_section?`, `agent?` | Updates `projects/<project>/` in the active brain and commits locally. |
 
-*(Brain write tools — `save_style_rule`, `replace_style_rule`, `forget_style_rule`, and `save_project_context` — always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
+*(In default read-only mode, `refresh` is omitted from tool schemas — run `relic pull` from the CLI to update cached remotes. Brain write tools — `save_style_rule`, `replace_style_rule`, `forget_style_rule`, and `save_project_context` — always target the server's configured `--source`/`--branch` or active brain — never an arbitrary per-call override.)*
 
 ---
 
