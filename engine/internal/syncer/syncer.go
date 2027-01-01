@@ -1,7 +1,6 @@
 package syncer
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -58,41 +57,6 @@ const (
 	ManagedMarkerFile    = ".relic-managed"
 	managedMarkerContent = "managed-by: relic\n"
 )
-
-var allowedSkillFileExts = map[string]bool{
-	".md":   true,
-	".txt":  true,
-	".json": true,
-	".yaml": true,
-	".yml":  true,
-	".toml": true,
-	".csv":  true,
-	".png":  true,
-	".jpg":  true,
-	".jpeg": true,
-	".gif":  true,
-	".webp": true,
-	".svg":  true,
-}
-
-var allowedSkillFileNames = map[string]bool{
-	"license": true,
-}
-
-var executableMagicHeaders = [][]byte{
-	[]byte("#!"),
-	{0x7f, 'E', 'L', 'F'},    // ELF
-	{'M', 'Z'},               // PE / DOS executable
-	{0xfe, 0xed, 0xfa, 0xce}, // Mach-O 32-bit big-endian
-	{0xce, 0xfa, 0xed, 0xfe}, // Mach-O 32-bit little-endian
-	{0xfe, 0xed, 0xfa, 0xcf}, // Mach-O 64-bit big-endian
-	{0xcf, 0xfa, 0xed, 0xfe}, // Mach-O 64-bit little-endian
-	{0xca, 0xfe, 0xba, 0xbe}, // Mach-O universal / Java class
-	{0xbe, 0xba, 0xfe, 0xca}, // Mach-O universal little-endian
-	{0xca, 0xfe, 0xba, 0xbf}, // Mach-O universal 64-bit big-endian
-	{0xbf, 0xba, 0xfe, 0xca}, // Mach-O universal 64-bit little-endian
-	{'P', 'K', 0x03, 0x04},   // ZIP / JAR archive
-}
 
 // Options configures how a brain is synced or unsynced across coding agent directories.
 type Options struct {
@@ -855,7 +819,7 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 		}
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
+			if !allowScripts && skill.IsScriptDirName(d.Name()) {
 				skipped = append(skipped, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
@@ -868,7 +832,7 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 		if infoErr != nil {
 			return infoErr
 		}
-		blocked, checkErr := isBlockedScriptFile(path, info.Mode())
+		blocked, checkErr := skill.IsBlockedScriptFile(path, info.Mode())
 		if checkErr != nil {
 			return checkErr
 		}
@@ -924,7 +888,7 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 		relSlash := filepath.ToSlash(rel)
 
 		if d.IsDir() {
-			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
+			if !allowScripts && skill.IsScriptDirName(d.Name()) {
 				skipped = append(skipped, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
@@ -944,7 +908,7 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 			if infoErr != nil {
 				return infoErr
 			}
-			blocked, checkErr := isBlockedScriptFile(path, info.Mode())
+			blocked, checkErr := skill.IsBlockedScriptFile(path, info.Mode())
 			if checkErr != nil {
 				return checkErr
 			}
@@ -1005,46 +969,6 @@ func swapDir(stageDir, dstDir string) error {
 	}
 	_ = os.RemoveAll(backupDir)
 	return nil
-}
-
-func isBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
-	if mode&0o111 != 0 {
-		return true, nil
-	}
-	base := filepath.Base(path)
-	ext := strings.ToLower(filepath.Ext(base))
-	if !allowedSkillFileExts[ext] && !allowedSkillFileNames[strings.ToLower(base)] {
-		return true, nil
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return false, fmt.Errorf("inspect skill file %q: %w", path, err)
-	}
-	defer f.Close()
-
-	var header [512]byte
-	n, err := io.ReadFull(f, header[:])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return false, fmt.Errorf("read skill file header %q: %w", path, err)
-	}
-	return hasExecutableHeader(header[:n]), nil
-}
-
-func hasExecutableHeader(header []byte) bool {
-	if len(header) == 0 {
-		return false
-	}
-	trimmed := bytes.TrimPrefix(header, []byte{0xef, 0xbb, 0xbf})
-	if bytes.HasPrefix(trimmed, []byte("#!")) {
-		return true
-	}
-	for _, magic := range executableMagicHeaders {
-		if bytes.HasPrefix(header, magic) {
-			return true
-		}
-	}
-	return false
 }
 
 func sha256Hex(data []byte) string {

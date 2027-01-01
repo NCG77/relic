@@ -893,6 +893,7 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	for _, slug := range projects {
 		fmt.Fprintf(stdout, "  - %s (project: %s)\n", res.ProjectFiles[slug], slug)
 	}
+	printBudgetWarnings(stderr, res.Brain.StyleMD)
 	return 0
 }
 

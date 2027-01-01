@@ -197,13 +197,14 @@ Pass `"--allow-writes"` in `args` only if you want the agent to modify `STYLE.md
 
 #### Exposed MCP Tools
 
-Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** tools.
+Read-only mode exposes **8** tools by default; `--allow-writes` exposes **13** tools.
 
 | Tool | Mode | Arguments | Purpose |
 | :--- | :--- | :--- | :--- |
 | `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
-| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>` plus an index of safe companion files. |
+| `load_skill_file` | Read (default) | `skill_name`, `file_path`, `source?`, `branch?`, `refresh?` | Loads a safe UTF-8 text companion file (e.g. `assets/` or `references/`) from `<skill_name>` on demand. |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills tagged with `<profile>`. |
 | `get_project_memory` | Read (default) | `project_dir?` | Loads `.relic/memory.md` so the agent can resume work from another agent. |
 | `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project folders under `projects/<project>/` in the brain repo. |
@@ -232,7 +233,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |
 | `relic pull [--dry-run]` / `relic push` / `relic status` | Preview/apply remote diffs, push local commits, or inspect pinned commit & budget |
 | `relic validate [dir]` | Validate `AGENTS.md`, optional `STYLE.md`, `skills/*/SKILL.md`, and optional `projects/*/` |
-| `relic compile [dir] [--out <dir>]` | Compile `brain-full.md`, `llms.txt`, `profiles/*.md`, and `projects/*.md` (`-o`, default `dist`) |
+| `relic compile [dir] [--out <dir>]` | Compile `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md`, and `skills/<name>/` (`-o`, default `dist`) |
 | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | Run the local stdio MCP server (read-only by default; `-b`) |
 | `relic version` | Print CLI version (`-v`, `--version`) |
 
@@ -244,7 +245,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 - **Git hardening**: Every `git` call runs with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`; executable repo-local config keys (including `core.sshCommand`, `credential.helper`, `gpg.program`, `gpg.ssh.defaultKeyCommand`, and clean/smudge filters) are rejected; `clone` and `fetch` pass `--no-recurse-submodules`; branch/subpath names are validated; and `clone`, `add`, and `diff --cached` pass `--` option terminators.
 - **Symlink, exclude & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `relic init` confines destination writes with `os.Root` (`O_CREATE|O_WRONLY|O_EXCL`); `gitops` validates `.git/info/exclude` paths (rejecting symlinked `.git`, `info`, or `exclude` and unverified external `.git` pointers) with atomic writes; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
 - **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and `scripts/` plus executable/script files are skipped unless `--allow-scripts` is passed.
-- **Pinned remotes & read-only MCP default**: Remote brains never silently auto-pull (`relic pull --dry-run` previews commit and diff stat before applying), and `relic mcp` registers only the 7 read-only tools unless `--allow-writes` is explicitly passed (12 tools with `--allow-writes`).
+- **Pinned remotes & read-only MCP default**: Remote brains never silently auto-pull (`relic pull --dry-run` previews commit and diff stat before applying), and `relic mcp` registers only the 8 read-only tools unless `--allow-writes` is explicitly passed (13 tools with `--allow-writes`).
 
 ---
 

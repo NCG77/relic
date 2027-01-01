@@ -160,6 +160,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 			"list_skills",
 			"load_profile",
 			"load_skill",
+			"load_skill_file",
 		}
 		if !slices.Equal(names, wantReadOnly) {
 			t.Fatalf("read-only tools = %v, want %v", names, wantReadOnly)
@@ -219,6 +220,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 			"list_skills",
 			"load_profile",
 			"load_skill",
+			"load_skill_file",
 			"replace_style_rule",
 			"save_project_context",
 			"save_project_memory",
@@ -810,6 +812,110 @@ func TestMCP_ToolEdgeCases(t *testing.T) {
 		}
 		if strings.Contains(txt, "Review Body") {
 			t.Fatalf("load_profile(coding) must exclude non-matching profile skill:\n%s", txt)
+		}
+	})
+
+	t.Run("load_skill, load_profile, and load_skill_file with starter companion files and security guards", func(t *testing.T) {
+		_, starterDir := setupActiveStarterBrain(t, false)
+
+		// load_skill on change-summary lists assets/summary-template.md.
+		skillRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "load_skill",
+			Arguments: map[string]any{"skill_name": "change-summary", "source": starterDir},
+		})
+		skillText := firstMCPText(skillRes)
+		if err != nil || skillRes.IsError {
+			t.Fatalf("load_skill(change-summary) failed: err=%v text=%q", err, skillText)
+		}
+		if !strings.Contains(skillText, "assets/summary-template.md") || !strings.Contains(skillText, "load_skill_file") {
+			t.Fatalf("load_skill(change-summary) missing companion file index:\n%s", skillText)
+		}
+
+		// load_skill_file returns exact content of assets/summary-template.md.
+		wantTemplate, err := os.ReadFile(filepath.Join(starterDir, "skills", "change-summary", "assets", "summary-template.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "load_skill_file",
+			Arguments: map[string]any{
+				"skill_name": "change-summary",
+				"file_path":  "assets/summary-template.md",
+				"source":     starterDir,
+			},
+		})
+		if err != nil || fileRes.IsError {
+			t.Fatalf("load_skill_file(summary-template.md) failed: err=%v text=%q", err, firstMCPText(fileRes))
+		}
+		if firstMCPText(fileRes) != string(wantTemplate) {
+			t.Fatalf("load_skill_file(summary-template.md) content mismatch:\ngot:\n%s\nwant:\n%s", firstMCPText(fileRes), string(wantTemplate))
+		}
+
+		// load_skill_file returns exact content of docs-over-comments references/doc-style.md.
+		wantDocStyle, err := os.ReadFile(filepath.Join(starterDir, "skills", "docs-over-comments", "references", "doc-style.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		docStyleRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "load_skill_file",
+			Arguments: map[string]any{
+				"skill_name": "docs-over-comments",
+				"file_path":  "references/doc-style.md",
+				"source":     starterDir,
+			},
+		})
+		if err != nil || docStyleRes.IsError || firstMCPText(docStyleRes) != string(wantDocStyle) {
+			t.Fatalf("load_skill_file(doc-style.md) failed: err=%v text=%q", err, firstMCPText(docStyleRes))
+		}
+
+		// load_profile(review) lists companion files for change-summary.
+		profRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "load_profile",
+			Arguments: map[string]any{"profile": "review", "source": starterDir},
+		})
+		profText := firstMCPText(profRes)
+		if err != nil || profRes.IsError || !strings.Contains(profText, "assets/summary-template.md") {
+			t.Fatalf("load_profile(review) missing companion file listing: err=%v text=%q", err, profText)
+		}
+
+		// Security rejections: ../ traversal, scripts/, binary image, and symlink target.
+		writeCLIFile(t, filepath.Join(starterDir, "skills", "change-summary", "scripts", "run.sh"), "#!/bin/sh\necho hi\n")
+		if err := os.WriteFile(filepath.Join(starterDir, "skills", "change-summary", "assets", "pic.png"), []byte{0x89, 'P', 'N', 'G'}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		secCases := []struct {
+			filePath   string
+			wantSubstr string
+		}{
+			{filePath: "../no-comments/SKILL.md", wantSubstr: "traversal"},
+			{filePath: "scripts/run.sh", wantSubstr: "scripts/"},
+			{filePath: "assets/pic.png", wantSubstr: "binary image"},
+		}
+		for _, tc := range secCases {
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{
+				Name: "load_skill_file",
+				Arguments: map[string]any{
+					"skill_name": "change-summary",
+					"file_path":  tc.filePath,
+					"source":     starterDir,
+				},
+			})
+			assertMCPToolError(t, res, err, tc.wantSubstr)
+		}
+
+		outside := filepath.Join(t.TempDir(), "outside.md")
+		writeCLIFile(t, outside, "SECRET")
+		if err := os.Symlink(outside, filepath.Join(starterDir, "skills", "change-summary", "assets", "escape.md")); err == nil {
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{
+				Name: "load_skill_file",
+				Arguments: map[string]any{
+					"skill_name": "change-summary",
+					"file_path":  "assets/escape.md",
+					"source":     starterDir,
+				},
+			})
+			assertMCPToolError(t, res, err, "symlink")
 		}
 	})
 
