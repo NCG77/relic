@@ -187,6 +187,7 @@ func AppendRulesWithHeader(stylePath, section string, rules []string, header str
 
 // ForgetRule removes a single matching bullet rule from stylePath.
 // Exact case-insensitive match is tried first; otherwise a unique substring match is required.
+// When identical case-insensitive duplicates exist, ForgetRule removes one matching copy.
 func ForgetRule(stylePath, match string) (removedRule string, err error) {
 	query := strings.TrimSpace(match)
 	query = strings.TrimPrefix(query, "- ")
@@ -202,13 +203,17 @@ func ForgetRule(stylePath, match string) (removedRule string, err error) {
 	}
 
 	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
-	idx, oldText, err := findUniqueRuleLine(lines, query)
+	idx, oldText, err := findRuleLine(lines, query, true)
 	if err != nil {
 		return "", err
 	}
 
-	out := append(lines[:idx], lines[idx+1:]...)
-	updated := strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+	without := append(append([]string(nil), lines[:idx]...), lines[idx+1:]...)
+	pruned := pruneEmptySections(without)
+	updated := ""
+	if len(pruned) > 0 {
+		updated = strings.Join(pruned, "\n") + "\n"
+	}
 	if err := writeStyleAtomic(stylePath, updated); err != nil {
 		return "", err
 	}
@@ -245,14 +250,29 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 	}
 
 	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
-	idx, matchedText, err := findUniqueRuleLine(lines, query)
+	idx, matchedText, err := findRuleLine(lines, query, false)
 	if err != nil {
 		return "", err
 	}
 
+	cleanNewLower := strings.ToLower(cleanNew)
+	for i, line := range lines {
+		if i == idx {
+			continue
+		}
+		if text, ok := extractBulletText(line); ok && strings.ToLower(text) == cleanNewLower {
+			return "", fmt.Errorf("rule %q already exists in STYLE.md; use `relic forget` to remove the redundant rule", text)
+		}
+	}
+
 	if hasSection {
-		without := append(lines[:idx], lines[idx+1:]...)
-		updated := insertRuleIntoSection(strings.Join(without, "\n")+"\n", cleanSection, cleanNew)
+		without := append(append([]string(nil), lines[:idx]...), lines[idx+1:]...)
+		pruned := pruneEmptySections(without)
+		doc := ""
+		if len(pruned) > 0 {
+			doc = strings.Join(pruned, "\n") + "\n"
+		}
+		updated := insertRuleIntoSection(doc, cleanSection, cleanNew)
 		if err := writeStyleAtomic(stylePath, updated); err != nil {
 			return "", err
 		}
@@ -269,6 +289,10 @@ func ReplaceRule(stylePath, oldMatch, newRule, section string) (oldText string, 
 }
 
 func findUniqueRuleLine(lines []string, query string) (int, string, error) {
+	return findRuleLine(lines, query, false)
+}
+
+func findRuleLine(lines []string, query string, allowIdenticalDuplicates bool) (int, string, error) {
 	target := strings.ToLower(query)
 	var exactIdx []int
 	var subIdx []int
@@ -296,6 +320,20 @@ func findUniqueRuleLine(lines []string, query string) (int, string, error) {
 		return -1, "", fmt.Errorf("no rule matching %q found in STYLE.md", query)
 	}
 	if len(candidates) > 1 {
+		if allowIdenticalDuplicates {
+			firstLower := strings.ToLower(texts[candidates[0]])
+			allIdentical := true
+			for _, idx := range candidates[1:] {
+				if strings.ToLower(texts[idx]) != firstLower {
+					allIdentical = false
+					break
+				}
+			}
+			if allIdentical {
+				idx := candidates[len(candidates)-1]
+				return idx, texts[idx], nil
+			}
+		}
 		var choices []string
 		for _, idx := range candidates {
 			choices = append(choices, fmt.Sprintf("%q", texts[idx]))
@@ -304,6 +342,49 @@ func findUniqueRuleLine(lines []string, query string) (int, string, error) {
 	}
 	idx := candidates[0]
 	return idx, texts[idx], nil
+}
+
+// pruneEmptySections removes any `## ` heading that contains no non-blank content
+// before the next `## ` heading or end of file, and collapses duplicate blank lines.
+func pruneEmptySections(lines []string) []string {
+	var kept []string
+	for i := 0; i < len(lines); {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "## ") {
+			j := i + 1
+			hasContent := false
+			for j < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[j]), "## ") {
+				if strings.TrimSpace(lines[j]) != "" {
+					hasContent = true
+				}
+				j++
+			}
+			if !hasContent {
+				i = j
+				continue
+			}
+		}
+		kept = append(kept, lines[i])
+		i++
+	}
+
+	var out []string
+	prevBlank := false
+	for _, line := range kept {
+		if strings.TrimSpace(line) == "" {
+			if prevBlank || len(out) == 0 {
+				continue
+			}
+			out = append(out, "")
+			prevBlank = true
+			continue
+		}
+		out = append(out, line)
+		prevBlank = false
+	}
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	return out
 }
 
 // ListRules returns all bullet rules in styleMD paired with their current ## section heading.

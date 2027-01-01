@@ -261,6 +261,170 @@ func TestAppendRules_BatchBehaviorAndParity(t *testing.T) {
 	})
 }
 
+func TestReplaceRule_DuplicateGuardAndCaseOnlyEdit(t *testing.T) {
+	dir := t.TempDir()
+	stylePath := filepath.Join(dir, "STYLE.md")
+	initial := "# Personal Coding Style\n\n## General\n\n- Rule alpha.\n- Rule beta.\n"
+	if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replacing Rule beta with an existing rule (case-insensitive) must fail and leave STYLE.md untouched.
+	for _, dup := range []string{"Rule alpha.", "rule alpha.", "RULE ALPHA."} {
+		if _, err := ReplaceRule(stylePath, "Rule beta.", dup, ""); err == nil {
+			t.Fatalf("ReplaceRule(%q) succeeded, want duplicate error", dup)
+		} else if !strings.Contains(err.Error(), "already exists") {
+			t.Fatalf("ReplaceRule(%q) error = %v, want 'already exists'", dup, err)
+		}
+		got, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != initial {
+			t.Fatalf("STYLE.md modified after duplicate rejection:\n%s", string(got))
+		}
+	}
+
+	// Moving Rule beta to another section while duplicating Rule alpha must also fail.
+	if _, err := ReplaceRule(stylePath, "Rule beta.", "rule alpha.", "Other"); err == nil {
+		t.Fatal("expected section-moving ReplaceRule to reject duplicate")
+	}
+
+	// Case-only edit on the matched line itself must succeed.
+	oldText, err := ReplaceRule(stylePath, "Rule alpha.", "rule alpha.", "")
+	if err != nil {
+		t.Fatalf("case-only ReplaceRule failed: %v", err)
+	}
+	if oldText != "Rule alpha." {
+		t.Fatalf("oldText = %q, want %q", oldText, "Rule alpha.")
+	}
+	got, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "- rule alpha.\n") {
+		t.Fatalf("expected updated casing in STYLE.md:\n%s", string(got))
+	}
+}
+
+func TestForgetRule_IdenticalDuplicateRecoveryAndAmbiguity(t *testing.T) {
+	dir := t.TempDir()
+	stylePath := filepath.Join(dir, "STYLE.md")
+	initial := "# Personal Coding Style\n\n## General\n\n- Rule alpha.\n- Rule alpha.\n- Rule beta.\n"
+	if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Distinct multi-rule substring query must still fail with ambiguity error in both ForgetRule and ReplaceRule.
+	if _, err := ForgetRule(stylePath, "Rule"); err == nil || !strings.Contains(err.Error(), "multiple rules match") {
+		t.Fatalf("ForgetRule(\"Rule\") err = %v, want multiple rules match", err)
+	}
+	if _, err := ReplaceRule(stylePath, "Rule", "Rule gamma.", ""); err == nil || !strings.Contains(err.Error(), "multiple rules match") {
+		t.Fatalf("ReplaceRule(\"Rule\") err = %v, want multiple rules match", err)
+	}
+
+	// Identical duplicate exact match in ForgetRule removes one copy cleanly.
+	removed, err := ForgetRule(stylePath, "Rule alpha.")
+	if err != nil {
+		t.Fatalf("ForgetRule on identical duplicates failed: %v", err)
+	}
+	if removed != "Rule alpha." {
+		t.Fatalf("removed = %q, want %q", removed, "Rule alpha.")
+	}
+	afterFirst, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := CountRules(string(afterFirst)); got != 2 {
+		t.Fatalf("CountRules after first forget = %d, want 2:\n%s", got, string(afterFirst))
+	}
+
+	// Second forget removes the remaining copy.
+	if _, err := ForgetRule(stylePath, "Rule alpha."); err != nil {
+		t.Fatalf("second ForgetRule failed: %v", err)
+	}
+	afterSecond, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := CountRules(string(afterSecond)); got != 1 || strings.Contains(string(afterSecond), "Rule alpha.") {
+		t.Fatalf("expected only Rule beta. to remain:\n%s", string(afterSecond))
+	}
+}
+
+func TestStyle_PruneEmptySectionsAndPreserveContent(t *testing.T) {
+	t.Run("ForgetRule prunes orphaned section and collapses blank lines", func(t *testing.T) {
+		dir := t.TempDir()
+		stylePath := filepath.Join(dir, "STYLE.md")
+		initial := "# Custom Header\n\n<!-- Keep this comment -->\n\n## General\n\n- Keep rule.\n\n## OrphanSection\n\n- Sole orphan rule.\n\n## Trailing\n\n- Trailing rule.\n"
+		if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ForgetRule(stylePath, "Sole orphan rule."); err != nil {
+			t.Fatalf("ForgetRule failed: %v", err)
+		}
+		got, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "# Custom Header\n\n<!-- Keep this comment -->\n\n## General\n\n- Keep rule.\n\n## Trailing\n\n- Trailing rule.\n"
+		if string(got) != want {
+			t.Fatalf("STYLE.md after ForgetRule:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("ReplaceRule moving sole rule prunes emptied source section", func(t *testing.T) {
+		dir := t.TempDir()
+		stylePath := filepath.Join(dir, "STYLE.md")
+		initial := "# Personal Coding Style\n\n## General\n\n- Stay here.\n\n## OrphanSection\n\n- Move me.\n"
+		if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ReplaceRule(stylePath, "Move me.", "Moved cleanly.", "Destination"); err != nil {
+			t.Fatalf("ReplaceRule move failed: %v", err)
+		}
+		got, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), "## OrphanSection") {
+			t.Fatalf("expected ## OrphanSection to be pruned:\n%s", string(got))
+		}
+		want := "# Personal Coding Style\n\n## General\n\n- Stay here.\n\n## Destination\n\n- Moved cleanly.\n"
+		if string(got) != want {
+			t.Fatalf("STYLE.md after move:\n%q\nwant:\n%q", string(got), want)
+		}
+	})
+
+	t.Run("sections with non-bullet prose or subheadings are preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		stylePath := filepath.Join(dir, "STYLE.md")
+		initial := "# Personal Coding Style\n\n## NotesSection\n\nHand-authored guidance that must never be deleted.\n\n- Temporary bullet.\n\n## SubheadingSection\n\n### Subsection\n\n- Another temporary bullet.\n"
+		if err := os.WriteFile(stylePath, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ForgetRule(stylePath, "Temporary bullet."); err != nil {
+			t.Fatalf("ForgetRule prose section failed: %v", err)
+		}
+		if _, err := ForgetRule(stylePath, "Another temporary bullet."); err != nil {
+			t.Fatalf("ForgetRule subheading section failed: %v", err)
+		}
+		got, err := os.ReadFile(stylePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "## NotesSection") || !strings.Contains(string(got), "Hand-authored guidance") {
+			t.Fatalf("prose section was unexpectedly pruned:\n%s", string(got))
+		}
+		if !strings.Contains(string(got), "## SubheadingSection") || !strings.Contains(string(got), "### Subsection") {
+			t.Fatalf("subheading section was unexpectedly pruned:\n%s", string(got))
+		}
+	})
+}
+
 func BenchmarkAppendRules_50(b *testing.B) {
 	rules := make([]string, 50)
 	for i := range rules {
