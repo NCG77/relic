@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -1233,3 +1235,195 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestParseSyncArgs_WatchFlags(t *testing.T) {
+	parsed, err := parseSyncArgs([]string{"--watch"})
+	if err != nil {
+		t.Fatalf("parseSyncArgs(--watch) error: %v", err)
+	}
+	if !parsed.Watch {
+		t.Fatal("expected Watch=true for --watch")
+	}
+
+	parsedShort, err := parseSyncArgs([]string{"-w", "--agents", "claude"})
+	if err != nil {
+		t.Fatalf("parseSyncArgs(-w) error: %v", err)
+	}
+	if !parsedShort.Watch {
+		t.Fatal("expected Watch=true for -w")
+	}
+
+	if _, err := parseSyncArgs([]string{"--watch", "--dry-run"}); err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Fatalf("expected error combining --watch and --dry-run, got: %v", err)
+	}
+	if _, err := parseSyncArgs([]string{"-w", "--dry-run"}); err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Fatalf("expected error combining -w and --dry-run, got: %v", err)
+	}
+}
+
+func TestCLI_StyleCommandsWithSyncFlag(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "style-sync-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// learn --sync
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "--section", "Error Handling", "--sync", "Always wrap errors with %w."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn --sync exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Synced updated style into") {
+		t.Fatalf("expected sync confirmation after learn --sync, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	claudeMD, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read CLAUDE.md after learn --sync: %v", err)
+	}
+	if !strings.Contains(string(claudeMD), "Always wrap errors with %w.") {
+		t.Fatalf("expected learned rule in CLAUDE.md, got:\n%s", string(claudeMD))
+	}
+
+	// replace --sync
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replace", "--sync", "Always wrap errors", "Always wrap Go errors with %w."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("replace --sync exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Synced updated style into") {
+		t.Fatalf("expected sync confirmation after replace --sync, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read CLAUDE.md after replace --sync: %v", err)
+	}
+	if !strings.Contains(string(claudeMD), "Always wrap Go errors with %w.") {
+		t.Fatalf("expected replaced rule in CLAUDE.md, got:\n%s", string(claudeMD))
+	}
+
+	// forget --sync
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"forget", "--sync", "Always wrap Go errors"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("forget --sync exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Synced updated style into") {
+		t.Fatalf("expected sync confirmation after forget --sync, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	claudeMD, err = os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("read CLAUDE.md after forget --sync: %v", err)
+	}
+	if strings.Contains(string(claudeMD), "Always wrap Go errors with %w.") {
+		t.Fatalf("expected forgotten rule to be removed from CLAUDE.md, got:\n%s", string(claudeMD))
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestCLI_SyncWatch_InitialSyncAndCleanShutdown(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "watch-cli-brain")
+	var initOut, initErr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("init failed: %s", initErr.String())
+	}
+	if code := run([]string{"use", brainDir}, &initOut, &initErr); code != 0 {
+		t.Fatalf("use failed: %s", initErr.String())
+	}
+
+	projectDir := t.TempDir()
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Reject --watch with --dry-run at CLI level.
+	var dryOut, dryErr bytes.Buffer
+	if code := run([]string{"sync", "--watch", "--dry-run"}, &dryOut, &dryErr); code != 2 {
+		t.Fatalf("expected exit code 2 for --watch --dry-run, got %d (stderr=%q)", code, dryErr.String())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr lockedBuffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- runSyncWithContext(ctx, []string{"--project", "--agents", "claude", "--watch"}, &stdout, &stderr)
+	}()
+
+	// Wait for initial sync + watching banner.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(stdout.String(), "Watching ") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(stdout.String(), "Watching ") {
+		cancel()
+		<-doneCh
+		t.Fatalf("timed out waiting for watch startup, stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	// Modify STYLE.md and wait for synced CLAUDE.md to reflect the new rule.
+	writeCLIFile(t, filepath.Join(brainDir, "STYLE.md"), "# Style\n\n- Live watched rule.\n")
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+		if err == nil && strings.Contains(string(data), "Live watched rule.") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	data, err := os.ReadFile(filepath.Join(projectDir, "CLAUDE.md"))
+	if err != nil || !strings.Contains(string(data), "Live watched rule.") {
+		cancel()
+		<-doneCh
+		t.Fatalf("expected CLAUDE.md to contain live watched rule, err=%v content=%q stderr=%q", err, string(data), stderr.String())
+	}
+
+	cancel()
+	select {
+	case code := <-doneCh:
+		if code != 0 {
+			t.Fatalf("expected exit code 0 on watch cancel, got %d (stderr=%q)", code, stderr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for runSyncWithContext to exit")
+	}
+}
+
