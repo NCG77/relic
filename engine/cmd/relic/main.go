@@ -52,6 +52,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runHandoff(args[1:], stdout, stderr)
 	case "project", "proj":
 		return runProject(args[1:], stdout, stderr)
+	case "style":
+		return runStyle(args[1:], stdout, stderr)
 	case "learn":
 		return runLearn(args[1:], stdout, stderr)
 	case "forget":
@@ -469,6 +471,129 @@ func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, e
 	}
 
 	return opts, sourceOverride, branch, forceRefresh, false, nil
+}
+
+func runStyle(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		return runStyleList(nil, stdout, stderr)
+	}
+	if isHelpFlag(args[0]) || args[0] == "help" {
+		printStyleUsage(stdout)
+		return 0
+	}
+	if strings.HasPrefix(args[0], "-") {
+		return runStyleList(args, stdout, stderr)
+	}
+
+	sub := strings.ToLower(args[0])
+	rest := args[1:]
+	switch sub {
+	case "list", "show":
+		return runStyleList(rest, stdout, stderr)
+	case "add", "learn":
+		return runLearn(rest, stdout, stderr)
+	case "replace":
+		return runReplace(rest, stdout, stderr)
+	case "forget", "remove":
+		return runForget(rest, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "error: unknown style subcommand %q (expected list, show, add, replace, or forget)\n", sub)
+		return 2
+	}
+}
+
+func runStyleList(args []string, stdout, stderr io.Writer) int {
+	var sectionFilter string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic style [list | show] [--section <name>]")
+			return 0
+		case arg == "--section" || arg == "-s" || strings.HasPrefix(arg, "--section=") || strings.HasPrefix(arg, "-s="):
+			name := flagBaseName(arg, "--section", "-s")
+			val, nextIdx, err := readFlagValue(args, i, name)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 2
+			}
+			i = nextIdx
+			sectionFilter = val
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+			return 2
+		default:
+			fmt.Fprintf(stderr, "error: unexpected argument %q\n", arg)
+			return 2
+		}
+	}
+
+	_, brain, err := resolveBrain("", "", false)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	rules := style.ListRules(brain.StyleMD)
+	if len(rules) == 0 {
+		fmt.Fprintf(stdout, "No style rules saved in %s.\n", brain.StylePath)
+		printBudgetWarnings(stderr, brain.StyleMD)
+		return 0
+	}
+
+	filtered := rules
+	cleanFilter := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(sectionFilter), "#"))
+	if cleanFilter != "" {
+		filtered = nil
+		for _, r := range rules {
+			if strings.EqualFold(r.Section, cleanFilter) {
+				filtered = append(filtered, r)
+			}
+		}
+		if len(filtered) == 0 {
+			fmt.Fprintf(stdout, "No style rules found in section %q (%s).\n", cleanFilter, brain.StylePath)
+			printBudgetWarnings(stderr, brain.StyleMD)
+			return 0
+		}
+	}
+
+	type sectionGroup struct {
+		name  string
+		rules []string
+	}
+	var groups []sectionGroup
+	groupIdx := make(map[string]int)
+	for _, r := range filtered {
+		key := strings.ToLower(r.Section)
+		idx, ok := groupIdx[key]
+		if !ok {
+			idx = len(groups)
+			groupIdx[key] = idx
+			groups = append(groups, sectionGroup{name: r.Section})
+		}
+		groups[idx].rules = append(groups[idx].rules, r.Text)
+	}
+
+	for i, g := range groups {
+		if i > 0 {
+			fmt.Fprintln(stdout)
+		}
+		fmt.Fprintf(stdout, "## %s\n\n", g.name)
+		for _, text := range g.rules {
+			fmt.Fprintf(stdout, "- %s\n", text)
+		}
+	}
+	printBudgetWarnings(stderr, brain.StyleMD)
+	return 0
+}
+
+func printStyleUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  relic style [list | show] [--section <name>]")
+	fmt.Fprintln(w, `  relic style add [--section <name>] "<rule>"`)
+	fmt.Fprintln(w, `  relic style replace [--section <name>] "<old-match>" "<new-rule>"`)
+	fmt.Fprintln(w, `  relic style forget "<rule-or-match>"`)
 }
 
 func runLearn(args []string, stdout, stderr io.Writer) int {
@@ -975,6 +1100,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
+	fmt.Fprintln(w, "  relic style [list | show | add | replace | forget] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)

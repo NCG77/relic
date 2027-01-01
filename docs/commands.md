@@ -15,6 +15,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
+| `style` | `relic style [list\|show\|add\|replace\|forget] [--section <name>] [...]` | Default subcommand: `list`; `-s` alias for `--section` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
 | `replace` | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place |
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |

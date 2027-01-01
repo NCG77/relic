@@ -1233,3 +1233,196 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_UnifiedStyleCommandsGuardsAndPruning(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "style-brain")
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr = %s", code, stderr.String())
+	}
+	initGitRepo(t, brainDir)
+
+	// Start with an empty STYLE.md to verify empty state.
+	stylePath := filepath.Join(brainDir, "STYLE.md")
+	writeCLIFile(t, stylePath, "# Personal Coding Style\n")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use exit code = %d, stderr = %s", code, stderr.String())
+	}
+
+	// Empty state for `relic style` and `relic style list`.
+	for _, args := range [][]string{{"style"}, {"style", "list"}, {"style", "show"}} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("%v exit code = %d, stderr = %s", args, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "No style rules saved") {
+			t.Fatalf("%v expected empty state message, got %q", args, stdout.String())
+		}
+	}
+
+	// Add rules via `relic style add` and backward-compatible `relic learn`.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style", "add", "--section", "Error Handling", "Rule alpha."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style add exit code = %d, stderr = %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "--section", "OrphanSection", "Rule beta."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn exit code = %d, stderr = %s", code, stderr.String())
+	}
+
+	// List all rules via `relic style` and filter via `--section`.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "## Error Handling") || !strings.Contains(stdout.String(), "- Rule alpha.") || !strings.Contains(stdout.String(), "## OrphanSection") || !strings.Contains(stdout.String(), "- Rule beta.") {
+		t.Fatalf("unexpected `relic style` output:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style", "list", "--section", "error handling"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style list --section exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "- Rule alpha.") || strings.Contains(stdout.String(), "Rule beta.") {
+		t.Fatalf("unexpected filtered output:\n%s", stdout.String())
+	}
+
+	// Shorthand `relic style --section ...` also filters.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style", "--section", "OrphanSection"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style --section exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "- Rule beta.") || strings.Contains(stdout.String(), "Rule alpha.") {
+		t.Fatalf("unexpected shorthand filtered output:\n%s", stdout.String())
+	}
+
+	// Duplicate guard on `relic replace` and `relic style replace`.
+	beforeBytes, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"replace", "Rule beta.", "Rule alpha."}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected duplicate replace to exit non-zero, stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "already exists") {
+		t.Fatalf("expected duplicate error in stderr, got %q", stderr.String())
+	}
+	afterBytes, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("STYLE.md changed on rejected duplicate replace:\n%s", string(afterBytes))
+	}
+
+	// Forget sole rule under ## OrphanSection via `relic style forget` prunes the empty heading.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style", "forget", "Rule beta."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style forget exit code = %d, stderr = %s", code, stderr.String())
+	}
+	prunedBytes, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(prunedBytes), "## OrphanSection") {
+		t.Fatalf("expected ## OrphanSection to be pruned:\n%s", string(prunedBytes))
+	}
+
+	// Pre-existing identical duplicates can be recovered via `relic forget` and MCP `forget_style_rule`.
+	writeCLIFile(t, stylePath, "# Personal Coding Style\n\n## General\n\n- Rule alpha.\n- Rule alpha.\n- Rule alpha.\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"forget", "Rule alpha."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("CLI forget on identical duplicates failed: code=%d stderr=%s", code, stderr.String())
+	}
+	afterCLIForgot, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(afterCLIForgot), "- Rule alpha.") != 2 {
+		t.Fatalf("expected 2 copies after CLI forget:\n%s", string(afterCLIForgot))
+	}
+
+	// Verify MCP forget_style_rule and replace_style_rule inherit the same guards.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("", "", true)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "forget_style_rule",
+		Arguments: map[string]any{"match": "Rule alpha."},
+	})
+	if err != nil || (res != nil && res.IsError) {
+		t.Fatalf("MCP forget_style_rule on identical duplicates failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	afterMCPForgot, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(afterMCPForgot), "- Rule alpha.") != 1 {
+		t.Fatalf("expected 1 copy after MCP forget:\n%s", string(afterMCPForgot))
+	}
+
+	// Verify budget warnings are displayed on `relic style list`.
+	var bigStyle strings.Builder
+	bigStyle.WriteString("# Personal Coding Style\n\n## General\n\n")
+	for i := 0; i < 42; i++ {
+		fmt.Fprintf(&bigStyle, "- Budget rule %02d.\n", i)
+	}
+	writeCLIFile(t, stylePath, bigStyle.String())
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"style", "list"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("style list budget check failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "warning:") {
+		t.Fatalf("expected budget warning on stderr, got %q", stderr.String())
+	}
+
+	// Verify project style also prunes empty headings via shared style helpers.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "add", "--project", "demo", "--section", "OrphanSection", "Project sole rule."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style add failed: code=%d stderr=%s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "forget", "--project", "demo", "Project sole rule."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("project style forget failed: code=%d stderr=%s", code, stderr.String())
+	}
+	projStyleBytes, err := os.ReadFile(filepath.Join(brainDir, "projects", "demo", "STYLE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(projStyleBytes), "## OrphanSection") {
+		t.Fatalf("expected project ## OrphanSection to be pruned:\n%s", string(projStyleBytes))
+	}
+
+	cancel()
+	<-serverErr
+}
