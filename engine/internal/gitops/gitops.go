@@ -288,10 +288,11 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 		return "", fmt.Errorf("read .git file: %w", err)
 	}
 	firstLine, _, _ := strings.Cut(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	if !strings.HasPrefix(firstLine, "gitdir:") {
+	rawGitDir, ok := strings.CutPrefix(firstLine, "gitdir:")
+	if !ok {
 		return "", fmt.Errorf("invalid .git file: missing gitdir prefix")
 	}
-	rawGitDir := strings.TrimSpace(strings.TrimPrefix(firstLine, "gitdir:"))
+	rawGitDir = strings.TrimSpace(rawGitDir)
 	if rawGitDir == "" {
 		return "", fmt.Errorf("invalid .git file: empty gitdir")
 	}

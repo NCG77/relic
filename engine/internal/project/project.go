@@ -176,8 +176,8 @@ func repoNameFromOrigin(origin string) string {
 		if u, err := url.Parse(raw); err == nil {
 			raw = strings.Trim(u.Path, "/")
 		}
-	} else if idx := strings.Index(raw, ":"); idx >= 0 {
-		raw = strings.Trim(raw[idx+1:], "/")
+	} else if _, after, ok := strings.Cut(raw, ":"); ok {
+		raw = strings.Trim(after, "/")
 	}
 	if raw == "" {
 		return ""
@@ -743,10 +743,11 @@ func writeAtomic(target, content string) error {
 
 func extractDecisionBody(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "- ") {
+	rest, ok := strings.CutPrefix(trimmed, "- ")
+	if !ok {
 		return "", false
 	}
-	body := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+	body := strings.TrimSpace(rest)
 	if len(body) >= 12 && body[0] == '[' && body[11] == ']' {
 		body = strings.TrimSpace(body[12:])
 	}

@@ -71,6 +71,12 @@ func TestParseSource_BranchesSubpathsAndSecurity(t *testing.T) {
 			wantCloneURL: "https://github.com/NCG77/Relic.git",
 			wantRemote:   true,
 		},
+		{
+			name:       "leading @ treated as local path",
+			input:      "@org/repo",
+			wantName:   "repo",
+			wantRemote: false,
+		},
 		{name: "reject empty source", input: "   ", wantErr: true},
 		{name: "reject newline source", input: "NCG77/Relic\n", wantErr: true},
 		{name: "reject unsupported scheme", input: "ftp://github.com/NCG77/Relic", wantErr: true},

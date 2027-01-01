@@ -943,8 +943,7 @@ func flagBaseName(arg, longName, shortName string) string {
 func readFlagValue(args []string, idx int, flagName string) (string, int, error) {
 	arg := args[idx]
 	prefix := flagName + "="
-	if strings.HasPrefix(arg, prefix) {
-		val := strings.TrimPrefix(arg, prefix)
+	if val, ok := strings.CutPrefix(arg, prefix); ok {
 		if strings.TrimSpace(val) == "" {
 			return "", idx, fmt.Errorf("flag %s requires a non-empty value", prefix)
 		}
