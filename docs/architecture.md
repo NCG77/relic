@@ -50,9 +50,10 @@ Brain Repository (GitHub URL / branch / subpath, or local clone)
 
 Wraps the local `git` CLI with:
 - `GIT_TERMINAL_PROMPT=0` so stdio MCP never blocks on prompts.
-- `-c core.hooksPath=`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`.
+- `-c core.hooksPath=`, `-c core.fsmonitor=false`, `-c diff.external=`, `-c core.askPass=`, `-c core.editor=`, `-c core.pager=cat`, `-c protocol.ext.allow=never`, `-c protocol.fd.allow=never`, `-c submodule.recurse=false`.
+- Rejects executable repo-local Git config keys (including `core.sshCommand`, `core.gitproxy`, `credential.helper`, `gpg.program`, `gpg.ssh.defaultKeyCommand`, clean/smudge/process filters, diff textconv/command, remote uploadpack/receivepack, and merge drivers) while preserving global/system configuration.
 - `--no-recurse-submodules`, `--branch=<branch>`, and `--` option terminators on `clone`, `add`, and `diff --cached`.
-- `CloneOrPull` performs shallow single-branch clones and stays pinned unless `forcePull` is true (never silently auto-pulls); `PullWithSummary` fetches, computes commit log + diff stat, and fast-forwards unless `dryRun` is true; `HeadCommit` reports the pinned short SHA; `SwitchBranch` switches local branches (rejecting leading `-`); `ExcludeFile` uses `git rev-parse --git-path info/exclude` for worktree compatibility; `CommitFile` validates clean relative paths and commits only when staged diffs exist.
+- `CloneOrPull` performs shallow single-branch clones and stays pinned unless `forcePull` is true (never silently auto-pulls); `PullWithSummary` fetches, computes commit log + diff stat, and fast-forwards unless `dryRun` is true; `HeadCommit` reports the pinned short SHA; `SwitchBranch` switches local branches (rejecting leading `-`); `ExcludeFile`, `ReadExcludeFile`, and `WriteExcludeFile` validate `.git`, `info`, and `exclude` via `os.Lstat` (rejecting symlinks and unverified external `.git` worktree pointers) and write atomically via a temp file in the validated `info/` directory; `CommitFile` validates clean relative paths and commits only when staged diffs exist.
 
 ### 4. Personal Coding Style Store (`engine/internal/style`)
 
@@ -63,7 +64,7 @@ Wraps the local `git` CLI with:
 
 ### 5. Multi-Agent Syncer (`engine/internal/syncer`)
 
-- `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths.
+- `Sync(brain, opts)` distributes `CombinedInstructions()` and active skill directories (`disable-model-invocation: true` skipped) across **Codex**, **Claude Code**, **Cursor**, and **Antigravity** (`--project` / `--global`), rejecting symlinks inside source skills and destination instruction paths. Non-dry-run `Sync` and `Unsync` calls are serialized via `syncMu`.
 - In `ScopeProject`, `Sync` reads `<brain>/projects/<slug>/` (unless `NoProjectMemory` / `--no-project-memory` is set; slug overridable via `ProjectName` / `--project-name`) and then local `<project>/.relic/memory.md` (when present and non-empty), appending them in that order (separated by `---`) inside the synced instruction block (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/relic.mdc`). Projects with neither are unchanged.
 - Skill folders are staged into a sibling temp directory and atomically swapped into place (`swapDir`), so mid-copy failures or source symlinks never wipe an existing destination directory.
 - Every Relic-created skill directory receives a `.relic-managed` marker (`managed-by: relic`). Existing directories lacking that marker are preserved and reported in `SkippedSkills` unless `Force` (`--force`) is true; symlinked destination dirs are always refused.
@@ -79,7 +80,7 @@ Wraps the local `git` CLI with:
 - Manages per-project handoff state in `<project>/.relic/memory.md` across five ordered Markdown sections (`Current Goal`, `Decisions & Context`, `Completed So Far`, `Next Steps`, `Blockers & Notes`), automatically recording UTC timestamp and current Git branch.
 - Rejects symlinks on `.relic/`, `memory.md`, and `.git/info/exclude`; rejects non-regular files on read; enforces `MaxBytes` (`5 MiB`); and sanitizes bullet items to single lines without `\r`, `\n`, or NUL bytes.
 - Writes atomically via temp file (`0600`) + rename inside `.relic/` (`0700`).
-- `EnsureGitExclude` / `RemoveGitExclude` manage a `# relic:memory:start` / `# relic:memory:end` block in `.git/info/exclude` (resolved via `gitops.ExcludeFile` for worktree support) so local handoff state stays out of team commits unless `--track` is passed.
+- `EnsureGitExclude` / `RemoveGitExclude` manage a `# relic:memory:start` / `# relic:memory:end` block in `.git/info/exclude` (via `gitops.ReadExcludeFile` / `gitops.WriteExcludeFile` for validated, symlink-safe worktree support) so local handoff state stays out of team commits unless `--track` is passed.
 - `Clear` removes `.relic/memory.md` (and `.relic/` only if empty) and removes the exclude block.
 
 ### 6b. Brain-Backed Shared Project Memory (`engine/internal/project`)
@@ -92,13 +93,14 @@ Wraps the local `git` CLI with:
 ### 7. Embedded Starter Blueprint (`engine/internal/starter`)
 
 - Embeds `engine/internal/starter/brain/` via `//go:embed all:brain` so `relic init` works offline and via `go install` / release binaries without requiring a local clone of `NCG77/relic`.
+- `OpenSafeRoot` and `EnsureDirInRoot` (`root.go`) confine `relic init` destination writes (both embedded `starter.CopyTo` and `copyBrainBlueprint`) with `os.Root`, rejecting symlinked components and creating files with `os.O_CREATE|os.O_WRONLY|os.O_EXCL`.
 
 ### 8. Unified CLI & Local Stdio MCP (`engine/cmd/relic`)
 
 - `main.go`, `handoff.go`, `project.go`, and `resolve.go`: CLI subcommands (`init`, `use`, `list`/`ls`, `sync`, `unsync`, `handoff`/`memory`, `project`/`proj`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`, `version`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
   - Read tools (**7**, always registered): `get_style`, `list_skills`, `load_skill`, `load_profile`, `list_projects`, `get_project_context` (support `source?`, `branch?`, `refresh?`), and `get_project_memory` (`project_dir?`).
-  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **12**): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`.
+  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **12**): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`. All 5 write handlers serialize execution via a `sync.Mutex` (`writeMu`).
   - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
 
 ### 9. CI, Security Scanning & Release Automation (`.github/`)
@@ -106,7 +108,7 @@ Wraps the local `git` CLI with:
 - `workflows/ci.yml`: Least-privilege (`contents: read`) cross-platform matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`) running `go vet`, `go test -v -race -count=1 ./...` on Linux/macOS (`go test -v -count=1 ./...` on Windows), `govulncheck` on Linux, `go build`, and `validate ../starter-brain`.
 - `workflows/codeql.yml`: Custom CodeQL workflow (`security-extended` queries) scanning `go` and `actions` on push, PR, and weekly schedule.
 - `dependabot.yml`: Weekly update checks for Go modules (`/engine`) and GitHub Actions (`/`).
-- `workflows/release.yml`: Tag-triggered (`v*`, `contents: write`) cross-compilation for Linux, macOS, and Windows (`amd64`/`arm64`) with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w -X main.version=${VERSION}"`, and SHA-256 `checksums.txt`.
+- `workflows/release.yml`: Tag-triggered (`v*`) with least-privilege top-level `contents: read`. A `verify` gate job runs `go vet ./...`, `go test -race -count=1 ./...`, and builds/validates `../starter-brain` before `build-and-release` (`needs: verify`, `contents: write`) cross-compiles Linux, macOS, and Windows (`amd64`/`arm64`) binaries with `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w -X main.version=${VERSION}"`, and SHA-256 `checksums.txt`.
 
 ## References
 

@@ -146,7 +146,12 @@ When `.relic/memory.md` exists, `relic sync --project` appends it inside the syn
 
 ### 5b. Brain-Backed Shared Project Memory (`relic project`)
 
-Store live, Git-versioned project context inside your Relic brain repo at `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`). The slug is auto-detected from the Git `origin` repo name (or folder basename) and can be overridden with `--project <name>`. Updates auto-commit locally just like `STYLE.md`:
+Store live, Git-versioned project context inside your Relic brain repo at `projects/<project>/` (`STATUS.md`, `PLAN.md`, `DECISIONS.md`, `STYLE.md`). The slug is auto-detected from the Git `origin` repo name (or folder basename) and can be overridden with `--project <name>`. Updates auto-commit locally just like `STYLE.md` (pass `--push` to push immediately).
+
+| Use | Command | Stored In | Best For |
+| :--- | :--- | :--- | :--- |
+| Local quick handoff | `relic handoff` | `<repo>/.relic/memory.md` (git-excluded) | Fast local switching inside one repo |
+| Shared project memory | `relic project` | `<brain>/projects/<slug>/` (Git-versioned) | Ongoing plans, decisions, project style & cross-machine Claude/GPT imports |
 
 ```bash
 relic project init
@@ -155,12 +160,12 @@ relic project decide --agent antigravity "Use PKCE without client secret for CLI
 relic project plan --file roadmap.md
 relic project style add --section "Auth" "Always verify state parameter before exchanging code."
 
-# Export one paste-ready bundle (brain + project) for Claude.ai / ChatGPT web
+# Limit expired? Export one paste-ready bundle (brain + project) for Claude.ai / ChatGPT web
 relic project export --copy
 relic project export --project-only --out handoff.md
 ```
 
-When `projects/<project>/` exists in the active brain, `relic sync --project` auto-injects it after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md` (pass `--no-project-memory` to opt out, or `--project-name <name>` to override the slug). `relic compile` also generates `dist/projects/<project>.md` and lists them under `## Projects` in `dist/llms.txt`.
+When `projects/<project>/` exists in the active brain, `relic sync --project` auto-injects it after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md` (pass `--no-project-memory` to opt out, or `--project-name <name>` to override the slug). `relic compile` also generates `dist/projects/<project>.md` and lists them under `## Projects` in `dist/llms.txt`. See [docs/usage.md](./docs/usage.md#shared-project-memory-relic-project) for the full Antigravity → Claude / ChatGPT handoff workflow.
 
 ### 6. Connect via Local Stdio MCP (Optional)
 
@@ -236,8 +241,8 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 ## Security Notes
 
 - **Transport & URL restrictions**: Remote sources accept only `https://github.com/...` and `git@github.com:...` (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
-- **Git hardening**: Every `git` call runs with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`; `clone` and `fetch` also pass `--no-recurse-submodules`, branch/subpath names are validated, and `clone`, `add`, and `diff --cached` pass `--` option terminators.
-- **Symlink & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
+- **Git hardening**: Every `git` call runs with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`; executable repo-local config keys (including `core.sshCommand`, `credential.helper`, `gpg.program`, `gpg.ssh.defaultKeyCommand`, and clean/smudge filters) are rejected; `clone` and `fetch` pass `--no-recurse-submodules`; branch/subpath names are validated; and `clone`, `add`, and `diff --cached` pass `--` option terminators.
+- **Symlink, exclude & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `relic init` confines destination writes with `os.Root` (`O_CREATE|O_WRONLY|O_EXCL`); `gitops` validates `.git/info/exclude` paths (rejecting symlinked `.git`, `info`, or `exclude` and unverified external `.git` pointers) with atomic writes; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
 - **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and `scripts/` plus executable/script files are skipped unless `--allow-scripts` is passed.
 - **Pinned remotes & read-only MCP default**: Remote brains never silently auto-pull (`relic pull --dry-run` previews commit and diff stat before applying), and `relic mcp` registers only the 7 read-only tools unless `--allow-writes` is explicitly passed (12 tools with `--allow-writes`).
 

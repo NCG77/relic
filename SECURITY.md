@@ -30,7 +30,9 @@ Include as much detail as possible:
 
 Relic is designed to be safe by default when consuming external GitHub skill repositories:
 - Remote sources allow only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
-- Git commands run through a single hardened command builder with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=` and `--no-ext-diff`), `core.askPass=`, `core.editor=`, `core.pager=cat`, disabled `ext`/`fd` protocols, `submodule.recurse=false`, and rejection of executable repo-local Git config entries (`core.sshCommand`, `credential.helper`, clean/smudge filters, etc.).
+- Git commands run through a single hardened command builder with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=` and `--no-ext-diff`), `core.askPass=`, `core.editor=`, `core.pager=cat`, disabled `ext`/`fd` protocols, `submodule.recurse=false`, and rejection of executable repo-local Git config entries (`core.sshCommand`, `core.gitproxy`, `credential.helper`, `gpg.program`, `gpg.ssh.defaultKeyCommand`, clean/smudge filters, etc.).
+- `.git/info/exclude` reads and atomic writes reject symlinked `.git`, `info`, and `exclude` paths as well as unverified external `.git` worktree pointers.
+- `relic init` confines destination writes with `os.Root` (`O_CREATE|O_WRONLY|O_EXCL`) and rejects symlinked parent/target components.
 - `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force`), skips `scripts/` and executables (unless `--allow-scripts`), stages copies atomically, and rejects symlinks.
 - Remote brains stay pinned until you explicitly run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`.
 - `relic mcp` is read-only by default; write tools (`STYLE.md`, `.relic/memory.md`, and `projects/<project>/`) require `--allow-writes`.
