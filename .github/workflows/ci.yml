@@ -54,3 +54,29 @@ jobs:
         run: |
           go build -o "$env:RUNNER_TEMP\relic.exe" ./cmd/relic
           & "$env:RUNNER_TEMP\relic.exe" validate ..\starter-brain
+
+  min-go-compat:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (with -race)
+        run: go test -v -race -count=1 ./...
+
+      - name: Build & validate starter-brain
+        run: |
+          go build -o "$RUNNER_TEMP/relic" ./cmd/relic
+          "$RUNNER_TEMP/relic" validate ../starter-brain
