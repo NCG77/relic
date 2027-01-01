@@ -200,7 +200,7 @@ relic sync --global
 # Opt into overwriting existing unmanaged skill folders (skipped by default)
 relic sync --project --force
 
-# Opt into copying scripts/ and executable files from skills (skipped by default)
+# Opt into copying scripts/, executables, and non-allowlisted skill files (by default only .md, .txt, .json, .yaml, .yml, .toml, .csv, .png, .jpg, .jpeg, .gif, .webp, .svg, and LICENSE are copied)
 relic sync --project --allow-scripts
 
 # Filter specific agents or skill profile
@@ -466,7 +466,7 @@ git push origin v0.1.1
 - Accepts only `https://github.com/...`, `git@github.com:...`, `owner/repo[@branch]` slugs, and local paths (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
 - Git commands run with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, `submodule.recurse=false`, `--no-recurse-submodules` on `clone`/`fetch`, strict branch/subpath checks, disabled `ext`/`fd` protocols, and rejection of executable repo-local config keys (including `gpg.ssh.defaultKeyCommand`).
 - Symlinks are rejected across brain validation, skill syncing, blueprint copying, project memory, `.git/info/exclude` (including unverified external `.git` worktree pointers), and `load_skill`, with `os.Root` write confinement on `relic init` and a `5 MiB` file-size cap on brain and project Markdown files.
-- `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force` is passed) and skips `scripts/` plus executable/script files (unless `--allow-scripts` is passed).
+- `relic sync` refuses to overwrite existing skill folders lacking `.relic-managed` (unless `--force` is passed), copies only allowlisted skill files (`.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, and `LICENSE`) by default, and skips `scripts/`, executable-mode/executable-header files, and non-allowlisted files (unless `--allow-scripts` is passed).
 - `relic unsync` removes only Relic-tracked, `.relic-managed` skill folders recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions).
 - Remote brains stay pinned until you run `relic pull` (with `--dry-run` diff preview) or pass `--refresh`; `relic mcp` is read-only unless `--allow-writes` is passed.
 

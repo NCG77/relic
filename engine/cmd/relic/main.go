@@ -300,6 +300,12 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "  - %s\n", s)
 		}
 	}
+	if len(res.SkippedNonAllowlisted) > 0 {
+		fmt.Fprintln(stderr, "warning: skipped non-allowlisted skill file(s) (only allowlisted doc, data, and image extensions are copied by default; pass --allow-scripts to copy all files):")
+		for _, s := range res.SkippedNonAllowlisted {
+			fmt.Fprintf(stderr, "  - %s\n", s)
+		}
+	}
 	if res.ExcludeFile != "" && len(res.ExcludeEntries) > 0 {
 		if res.DryRun {
 			fmt.Fprintf(stdout, "Would exclude %d path(s) in %s\n", len(res.ExcludeEntries), res.ExcludeFile)

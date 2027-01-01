@@ -460,6 +460,8 @@ func TestE2E_Sync_ConflictPreservationForceAndAllowScripts(t *testing.T) {
 	brainDir := filepath.Join(t.TempDir(), "scripts-brain")
 	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Scripted Brain\n")
 	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Custom skill.\n---\n\n# Relic Custom Content\n")
+	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "README"), "Custom skill README\n")
+	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "references", "schema.sql"), "CREATE TABLE items (id INT);\n")
 	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "scripts", "setup.sh"), "#!/bin/sh\necho hello\n")
 	env.mustRun(t, "", "use", brainDir)
 
@@ -467,28 +469,68 @@ func TestE2E_Sync_ConflictPreservationForceAndAllowScripts(t *testing.T) {
 	unmanagedSkill := filepath.Join(projectDir, ".claude", "skills", "custom", "SKILL.md")
 	e2eWriteFile(t, unmanagedSkill, "# Hand-Written User Skill\n")
 
-	// First sync without --force or --allow-scripts: preserves unmanaged dir and skips script.
+	assertSeparateWarnings := func(stderr string) {
+		t.Helper()
+		scriptHeader := "warning: skipped script/executable file(s) (pass --allow-scripts to copy):"
+		nonAllowHeader := "warning: skipped non-allowlisted skill file(s) (only allowlisted doc, data, and image extensions are copied by default; pass --allow-scripts to copy all files):"
+		scriptIdx := strings.Index(stderr, scriptHeader)
+		nonAllowIdx := strings.Index(stderr, nonAllowHeader)
+		if scriptIdx < 0 {
+			t.Fatalf("expected skipped script warning on stderr:\n%s", stderr)
+		}
+		if nonAllowIdx < 0 {
+			t.Fatalf("expected skipped non-allowlisted warning on stderr:\n%s", stderr)
+		}
+		scriptSection := stderr[scriptIdx:nonAllowIdx]
+		nonAllowSection := stderr[nonAllowIdx:]
+		if !strings.Contains(scriptSection, "  - custom/scripts/\n") {
+			t.Fatalf("expected custom/scripts/ under script warning:\n%s", stderr)
+		}
+		if strings.Contains(scriptSection, "custom/README") || strings.Contains(scriptSection, "custom/references/schema.sql") {
+			t.Fatalf("non-allowlisted files must not appear under script warning:\n%s", stderr)
+		}
+		if !strings.Contains(nonAllowSection, "  - custom/README\n") || !strings.Contains(nonAllowSection, "  - custom/references/schema.sql\n") {
+			t.Fatalf("expected non-allowlisted files under non-allowlisted warning:\n%s", stderr)
+		}
+	}
+
+	// Dry-run without --force or --allow-scripts reports separate warnings without writing files.
+	dryRes := env.mustRun(t, projectDir, "sync", "--project", "--agents", "claude,codex", "--dry-run")
+	if !strings.Contains(dryRes.stderr, "not managed by Relic") {
+		t.Fatalf("expected unmanaged skill warning on dry-run stderr:\n%s", dryRes.stderr)
+	}
+	assertSeparateWarnings(dryRes.stderr)
+	e2eAssertNotExists(t, filepath.Join(projectDir, ".agents", "skills", "custom"))
+
+	// First sync without --force or --allow-scripts: preserves unmanaged dir and skips script + non-allowlisted files.
 	res := env.mustRun(t, projectDir, "sync", "--project", "--agents", "claude,codex")
 	if !strings.Contains(res.stderr, "not managed by Relic") {
 		t.Fatalf("expected unmanaged skill warning on stderr:\n%s", res.stderr)
 	}
-	if !strings.Contains(res.stderr, "skipped script/executable file(s)") || !strings.Contains(res.stderr, "custom/scripts/") {
-		t.Fatalf("expected skipped script warning on stderr:\n%s", res.stderr)
-	}
+	assertSeparateWarnings(res.stderr)
 	e2eAssertFileContains(t, unmanagedSkill, "# Hand-Written User Skill")
 	e2eAssertNotExists(t, filepath.Join(projectDir, ".claude", "skills", "custom", syncer.ManagedMarkerFile))
 	e2eAssertManagedSkill(t, filepath.Join(projectDir, ".agents", "skills", "custom"))
 	e2eAssertNotExists(t, filepath.Join(projectDir, ".agents", "skills", "custom", "scripts", "setup.sh"))
+	e2eAssertNotExists(t, filepath.Join(projectDir, ".agents", "skills", "custom", "README"))
+	e2eAssertNotExists(t, filepath.Join(projectDir, ".agents", "skills", "custom", "references", "schema.sql"))
 
-	// Sync with --force and --allow-scripts: overwrites unmanaged dir and copies script.
+	// Sync with --force and --allow-scripts: overwrites unmanaged dir and copies all skill files.
 	forceRes := env.mustRun(t, projectDir, "sync", "--project", "--agents", "claude,codex", "--force", "--allow-scripts")
 	if strings.Contains(forceRes.stderr, "skipped script/executable file(s)") {
 		t.Fatalf("did not expect skipped script warning with --allow-scripts:\n%s", forceRes.stderr)
 	}
+	if strings.Contains(forceRes.stderr, "skipped non-allowlisted skill file(s)") {
+		t.Fatalf("did not expect skipped non-allowlisted warning with --allow-scripts:\n%s", forceRes.stderr)
+	}
 	e2eAssertFileContains(t, unmanagedSkill, "# Relic Custom Content")
 	e2eAssertManagedSkill(t, filepath.Join(projectDir, ".claude", "skills", "custom"))
 	e2eAssertFileContains(t, filepath.Join(projectDir, ".claude", "skills", "custom", "scripts", "setup.sh"), "echo hello")
+	e2eAssertFileContains(t, filepath.Join(projectDir, ".claude", "skills", "custom", "README"), "Custom skill README")
+	e2eAssertFileContains(t, filepath.Join(projectDir, ".claude", "skills", "custom", "references", "schema.sql"), "CREATE TABLE items")
 	e2eAssertFileContains(t, filepath.Join(projectDir, ".agents", "skills", "custom", "scripts", "setup.sh"), "echo hello")
+	e2eAssertFileContains(t, filepath.Join(projectDir, ".agents", "skills", "custom", "README"), "Custom skill README")
+	e2eAssertFileContains(t, filepath.Join(projectDir, ".agents", "skills", "custom", "references", "schema.sql"), "CREATE TABLE items")
 }
 
 func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {

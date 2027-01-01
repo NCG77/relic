@@ -137,7 +137,7 @@ relic sync --project --exclude --dry-run
 # Explicitly overwrite existing unmanaged skill dirs with the same name
 relic sync --project --force
 
-# Explicitly copy scripts/ and executable/script files from skills (skipped by default)
+# Explicitly copy all skill files including scripts/, executables, and non-allowlisted extensions (by default only .md, .txt, .json, .yaml, .yml, .toml, .csv, .png, .jpg, .jpeg, .gif, .webp, .svg, and LICENSE are copied)
 relic sync --project --allow-scripts
 
 # Override shared project memory slug or disable injection for this sync

@@ -111,14 +111,28 @@ type Options struct {
 
 // Result summarizes all instruction files, skill directories, and skipped entries from Sync.
 type Result struct {
-	InstructionFiles []string
-	SkillDirs        []string
-	SkippedSkills    []string
-	SkippedScripts   []string
-	SkillsSynced     int
-	ExcludeFile      string
-	ExcludeEntries   []string
-	DryRun           bool
+	InstructionFiles      []string
+	SkillDirs             []string
+	SkippedSkills         []string
+	SkippedScripts        []string
+	SkippedNonAllowlisted []string
+	SkillsSynced          int
+	ExcludeFile           string
+	ExcludeEntries        []string
+	DryRun                bool
+}
+
+type skillFileSkipReason int
+
+const (
+	skipNone skillFileSkipReason = iota
+	skipScriptOrExecutable
+	skipNonAllowlisted
+)
+
+type skippedSkillFiles struct {
+	scripts        []string
+	nonAllowlisted []string
 }
 
 // UnsyncResult summarizes all instruction files, skill dirs, skipped unmanaged/modified entries,
@@ -275,7 +289,8 @@ var syncMu sync.Mutex
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
 // Existing skill directories not marked with .relic-managed are preserved unless Force is true.
-// scripts/ folders and executable/script files are skipped unless AllowScripts is true.
+// scripts/ folders and executable-mode or executable-header files are reported in SkippedScripts,
+// and non-allowlisted skill files are reported in SkippedNonAllowlisted, unless AllowScripts is true.
 // When DryRun is true, no files, directories, exclude blocks, or state records are modified.
 func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
@@ -385,7 +400,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				continue
 			}
 
-			var skipped []string
+			var skipped skippedSkillFiles
 			var syncErr error
 			if opts.DryRun {
 				skipped, syncErr = inspectSkillDir(srcDir, s.Name, opts.AllowScripts)
@@ -396,17 +411,20 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 				return nil, fmt.Errorf("sync skill %q to %q: %w", s.Name, dstDir, syncErr)
 			}
 			res.SkillDirs = append(res.SkillDirs, dstDir)
-			res.SkippedScripts = append(res.SkippedScripts, skipped...)
+			res.SkippedScripts = append(res.SkippedScripts, skipped.scripts...)
+			res.SkippedNonAllowlisted = append(res.SkippedNonAllowlisted, skipped.nonAllowlisted...)
 			syncedSkillNames[s.Name] = true
 		}
 	}
 
 	res.SkillsSynced = len(syncedSkillNames)
 	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
+	res.SkippedNonAllowlisted = dedupeStrings(res.SkippedNonAllowlisted)
 	sort.Strings(res.InstructionFiles)
 	sort.Strings(res.SkillDirs)
 	sort.Strings(res.SkippedSkills)
 	sort.Strings(res.SkippedScripts)
+	sort.Strings(res.SkippedNonAllowlisted)
 
 	if opts.DryRun {
 		if opts.Exclude && scope == ScopeProject {
@@ -836,12 +854,12 @@ func removeMarkedBlock(existing, startMarker, endMarker string) (string, bool) {
 	}
 }
 
-func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, error) {
+func inspectSkillDir(srcDir, skillName string, allowScripts bool) (skippedSkillFiles, error) {
 	realSrc, err := filepath.EvalSymlinks(srcDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
+		return skippedSkillFiles{}, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
 	}
-	var skipped []string
+	var skipped skippedSkillFiles
 	err = filepath.WalkDir(realSrc, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -856,7 +874,7 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
 			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
-				skipped = append(skipped, skillName+"/"+relSlash+"/")
+				skipped.scripts = append(skipped.scripts, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
 			return nil
@@ -868,36 +886,39 @@ func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, err
 		if infoErr != nil {
 			return infoErr
 		}
-		blocked, checkErr := isBlockedScriptFile(path, info.Mode())
+		reason, checkErr := classifySkillFile(path, info.Mode())
 		if checkErr != nil {
 			return checkErr
 		}
-		if blocked {
-			skipped = append(skipped, skillName+"/"+relSlash)
+		switch reason {
+		case skipScriptOrExecutable:
+			skipped.scripts = append(skipped.scripts, skillName+"/"+relSlash)
+		case skipNonAllowlisted:
+			skipped.nonAllowlisted = append(skipped.nonAllowlisted, skillName+"/"+relSlash)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return skippedSkillFiles{}, err
 	}
 	return skipped, nil
 }
 
 // syncSkillDir stages the entire skill into a sibling temp directory before swapping it
 // into dstDir so a failure mid-copy (e.g., symlink or read error) never wipes dstDir.
-func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, err error) {
+func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped skippedSkillFiles, err error) {
 	realSrc, err := filepath.EvalSymlinks(srcDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
+		return skippedSkillFiles{}, fmt.Errorf("resolve skill directory %q: %w", srcDir, err)
 	}
 
 	parentDir := filepath.Dir(dstDir)
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create skill root %q: %w", parentDir, err)
+		return skippedSkillFiles{}, fmt.Errorf("create skill root %q: %w", parentDir, err)
 	}
 	stageDir, err := os.MkdirTemp(parentDir, ".relic-stage-*")
 	if err != nil {
-		return nil, fmt.Errorf("create staging dir: %w", err)
+		return skippedSkillFiles{}, fmt.Errorf("create staging dir: %w", err)
 	}
 	cleanStage := true
 	defer func() {
@@ -925,7 +946,7 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 
 		if d.IsDir() {
 			if !allowScripts && strings.EqualFold(d.Name(), "scripts") {
-				skipped = append(skipped, skillName+"/"+relSlash+"/")
+				skipped.scripts = append(skipped.scripts, skillName+"/"+relSlash+"/")
 				return filepath.SkipDir
 			}
 			target := filepath.Join(stageDir, rel)
@@ -944,12 +965,16 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 			if infoErr != nil {
 				return infoErr
 			}
-			blocked, checkErr := isBlockedScriptFile(path, info.Mode())
+			reason, checkErr := classifySkillFile(path, info.Mode())
 			if checkErr != nil {
 				return checkErr
 			}
-			if blocked {
-				skipped = append(skipped, skillName+"/"+relSlash)
+			switch reason {
+			case skipScriptOrExecutable:
+				skipped.scripts = append(skipped.scripts, skillName+"/"+relSlash)
+				return nil
+			case skipNonAllowlisted:
+				skipped.nonAllowlisted = append(skipped.nonAllowlisted, skillName+"/"+relSlash)
 				return nil
 			}
 		}
@@ -961,16 +986,16 @@ func syncSkillDir(srcDir, dstDir string, allowScripts bool) (skipped []string, e
 		return copyFile(path, target)
 	})
 	if err != nil {
-		return nil, err
+		return skippedSkillFiles{}, err
 	}
 
 	markerPath := filepath.Join(stageDir, ManagedMarkerFile)
 	if err := os.WriteFile(markerPath, []byte(managedMarkerContent), 0o644); err != nil {
-		return nil, fmt.Errorf("write managed marker %q: %w", markerPath, err)
+		return skippedSkillFiles{}, fmt.Errorf("write managed marker %q: %w", markerPath, err)
 	}
 
 	if err := swapDir(stageDir, dstDir); err != nil {
-		return nil, err
+		return skippedSkillFiles{}, err
 	}
 	cleanStage = false
 	return skipped, nil
@@ -1007,28 +1032,32 @@ func swapDir(stageDir, dstDir string) error {
 	return nil
 }
 
-func isBlockedScriptFile(path string, mode os.FileMode) (bool, error) {
+func classifySkillFile(path string, mode os.FileMode) (skillFileSkipReason, error) {
 	if mode&0o111 != 0 {
-		return true, nil
-	}
-	base := filepath.Base(path)
-	ext := strings.ToLower(filepath.Ext(base))
-	if !allowedSkillFileExts[ext] && !allowedSkillFileNames[strings.ToLower(base)] {
-		return true, nil
+		return skipScriptOrExecutable, nil
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
-		return false, fmt.Errorf("inspect skill file %q: %w", path, err)
+		return skipNone, fmt.Errorf("inspect skill file %q: %w", path, err)
 	}
 	defer f.Close()
 
 	var header [512]byte
 	n, err := io.ReadFull(f, header[:])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return false, fmt.Errorf("read skill file header %q: %w", path, err)
+		return skipNone, fmt.Errorf("read skill file header %q: %w", path, err)
 	}
-	return hasExecutableHeader(header[:n]), nil
+	if hasExecutableHeader(header[:n]) {
+		return skipScriptOrExecutable, nil
+	}
+
+	base := filepath.Base(path)
+	ext := strings.ToLower(filepath.Ext(base))
+	if !allowedSkillFileExts[ext] && !allowedSkillFileNames[strings.ToLower(base)] {
+		return skipNonAllowlisted, nil
+	}
+	return skipNone, nil
 }
 
 func hasExecutableHeader(header []byte) bool {
