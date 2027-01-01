@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
+	if relicBinDir != "" {
+		_ = os.RemoveAll(relicBinDir)
+	}
 	os.Exit(code)
 }
 

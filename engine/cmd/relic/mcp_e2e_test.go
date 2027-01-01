@@ -28,14 +28,6 @@ var (
 	relicBinErr  error
 )
 
-func TestMain(m *testing.M) {
-	code := m.Run()
-	if relicBinDir != "" {
-		_ = os.RemoveAll(relicBinDir)
-	}
-	os.Exit(code)
-}
-
 func buildRelicBinary(t *testing.T) string {
 	t.Helper()
 	relicBinOnce.Do(func() {
