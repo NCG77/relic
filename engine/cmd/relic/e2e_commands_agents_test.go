@@ -52,6 +52,9 @@ func TestE2E_CommandsAndSubagentsSyncCompileUnsync(t *testing.T) {
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if resolved, err := filepath.EvalSymlinks(projectDir); err == nil {
+		projectDir = resolved
+	}
 	gitInit := exec.Command("git", "init")
 	gitInit.Dir = projectDir
 	if out, err := gitInit.CombinedOutput(); err != nil {
