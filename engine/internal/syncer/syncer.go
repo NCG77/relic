@@ -549,20 +549,16 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
-		excludePath, exErr := gitops.ExcludeFile(targetBase)
-		if exErr != nil {
-			return nil, exErr
+		data, exists, readErr := gitops.ReadExcludeFile(targetBase)
+		if readErr != nil {
+			return nil, readErr
 		}
-		data, readErr := os.ReadFile(excludePath)
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
-		}
-		if readErr == nil {
+		if exists {
 			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
 			if changed {
 				if !opts.DryRun {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
-						return nil, fmt.Errorf("write %q: %w", excludePath, err)
+					if err := gitops.WriteExcludeFile(targetBase, []byte(cleaned)); err != nil {
+						return nil, err
 					}
 				}
 				res.ExcludeCleaned = true
@@ -694,24 +690,20 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 		return excludeFile, nil, nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(excludeFile), 0o755); err != nil {
-		return "", nil, fmt.Errorf("create git exclude dir: %w", err)
-	}
-	if info, statErr := os.Lstat(excludeFile); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", nil, fmt.Errorf("refusing to write through symlink %q", excludeFile)
-	}
 	block := excludeStartMarker + "\n" + strings.Join(patterns, "\n") + "\n" + excludeEndMarker
 
 	existing := ""
-	if data, readErr := os.ReadFile(excludeFile); readErr == nil {
+	data, exists, readErr := gitops.ReadExcludeFile(targetDir)
+	if readErr != nil {
+		return "", nil, readErr
+	}
+	if exists {
 		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	} else if !os.IsNotExist(readErr) {
-		return "", nil, fmt.Errorf("read %q: %w", excludeFile, readErr)
 	}
 
 	updated := upsertMarkedBlock(existing, block, excludeStartMarker, excludeEndMarker)
-	if err := os.WriteFile(excludeFile, []byte(updated), 0o644); err != nil {
-		return "", nil, fmt.Errorf("write %q: %w", excludeFile, err)
+	if err := gitops.WriteExcludeFile(targetDir, []byte(updated)); err != nil {
+		return "", nil, err
 	}
 	return excludeFile, patterns, nil
 }

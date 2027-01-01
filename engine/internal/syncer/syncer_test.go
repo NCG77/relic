@@ -695,6 +695,141 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 }
 
+func TestSyncAndUnsync_GitExcludeSecurityAndWorktree(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain Rules\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	runGit := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		cmdArgs := append([]string{"-C", dir}, args...)
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	t.Run("rejects symlinked .git", func(t *testing.T) {
+		proj := t.TempDir()
+		runGit(t, proj, "init")
+		outsideGit := filepath.Join(t.TempDir(), "real.git")
+		if err := os.Rename(filepath.Join(proj, ".git"), outsideGit); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideGit, filepath.Join(proj, ".git")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, Exclude: true}); err == nil {
+			t.Fatal("expected Sync --exclude to reject symlinked .git")
+		}
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}}); err == nil {
+			t.Fatal("expected Unsync to reject symlinked .git")
+		}
+	})
+
+	t.Run("rejects symlinked .git/info", func(t *testing.T) {
+		proj := t.TempDir()
+		runGit(t, proj, "init")
+		outside := t.TempDir()
+		infoDir := filepath.Join(proj, ".git", "info")
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, infoDir); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, Exclude: true}); err == nil {
+			t.Fatal("expected Sync --exclude to reject symlinked .git/info")
+		}
+		if _, err := os.Stat(filepath.Join(outside, "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("outside exclude must not be created: err=%v", err)
+		}
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}}); err == nil {
+			t.Fatal("expected Unsync to reject symlinked .git/info")
+		}
+	})
+
+	t.Run("rejects symlinked .git/info/exclude on sync and unsync", func(t *testing.T) {
+		proj := t.TempDir()
+		runGit(t, proj, "init")
+		outsideTarget := filepath.Join(t.TempDir(), "target.txt")
+		origContent := "# relic:start\nCLAUDE.md\n# relic:end\n"
+		writeTestFile(t, outsideTarget, origContent)
+		excludePath := filepath.Join(proj, ".git", "info", "exclude")
+		_ = os.Remove(excludePath)
+		if err := os.Symlink(outsideTarget, excludePath); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, Exclude: true}); err == nil {
+			t.Fatal("expected Sync --exclude to reject symlinked .git/info/exclude")
+		}
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}}); err == nil {
+			t.Fatal("expected Unsync to reject symlinked .git/info/exclude")
+		}
+		got, err := os.ReadFile(outsideTarget)
+		if err != nil || string(got) != origContent {
+			t.Fatalf("outside target file was modified: data=%q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("rejects unverified external gitfile", func(t *testing.T) {
+		proj := t.TempDir()
+		runGit(t, proj, "init")
+		outsideGit := filepath.Join(t.TempDir(), "external-gitdir")
+		if err := os.Rename(filepath.Join(proj, ".git"), outsideGit); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(filepath.Join(outsideGit, "info", "exclude"))
+		writeTestFile(t, filepath.Join(proj, ".git"), "gitdir: "+outsideGit+"\n")
+
+		if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, Exclude: true}); err == nil {
+			t.Fatal("expected Sync --exclude to reject unverified external gitfile")
+		}
+		if _, err := os.Stat(filepath.Join(outsideGit, "info", "exclude")); !os.IsNotExist(err) {
+			t.Fatalf("external gitdir info/exclude must not be created: err=%v", err)
+		}
+		if _, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}}); err == nil {
+			t.Fatal("expected Unsync to reject unverified external gitfile")
+		}
+	})
+
+	t.Run("allows legitimate git worktree sync --exclude and unsync", func(t *testing.T) {
+		mainRepo := t.TempDir()
+		runGit(t, mainRepo, "init")
+		runGit(t, mainRepo, "config", "user.email", "test@example.com")
+		runGit(t, mainRepo, "config", "user.name", "Test User")
+		writeTestFile(t, filepath.Join(mainRepo, "README.md"), "# Main\n")
+		runGit(t, mainRepo, "add", "README.md")
+		runGit(t, mainRepo, "commit", "-m", "initial")
+
+		wtDir := filepath.Join(t.TempDir(), "wt")
+		runGit(t, mainRepo, "worktree", "add", wtDir, "-b", "wt-sync")
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: wtDir, Agents: []Agent{AgentClaude}, Exclude: true})
+		if err != nil {
+			t.Fatalf("Sync --exclude on worktree failed: %v", err)
+		}
+		if len(res.ExcludeEntries) == 0 {
+			t.Fatal("expected exclude entries for worktree sync")
+		}
+		excludeData, err := os.ReadFile(filepath.Join(mainRepo, ".git", "info", "exclude"))
+		if err != nil || !strings.Contains(string(excludeData), "CLAUDE.md") {
+			t.Fatalf("expected CLAUDE.md in common info/exclude, got %q err=%v", string(excludeData), err)
+		}
+
+		unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: wtDir, Agents: []Agent{AgentClaude}})
+		if err != nil {
+			t.Fatalf("Unsync on worktree failed: %v", err)
+		}
+		if !unsyncRes.ExcludeCleaned {
+			t.Fatal("expected ExcludeCleaned=true on worktree unsync")
+		}
+	})
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
