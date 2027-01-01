@@ -488,6 +488,92 @@ func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
 	})
 }
 
+func TestGitOps_HealthCleanDirtyAheadMissingUpstreamAndDetached(t *testing.T) {
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	runTestGit(t, "", "clone", remoteDir, repoDir)
+	runTestGit(t, repoDir, "config", "user.email", "test@example.com")
+	runTestGit(t, repoDir, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(repoDir, "STYLE.md"), "# Style\n")
+	runTestGit(t, repoDir, "add", "STYLE.md")
+	runTestGit(t, repoDir, "commit", "-m", "initial")
+	runTestGit(t, repoDir, "push", "-u", "origin", "HEAD")
+
+	// Clean repo synced with upstream.
+	health, err := InspectHealth(repoDir)
+	if err != nil {
+		t.Fatalf("InspectHealth(clean) error: %v", err)
+	}
+	if health.DirtyFiles != 0 || health.AheadCommits != 0 || !health.HasUpstream || health.DetachedHead || !strings.HasPrefix(health.Upstream, "origin/") {
+		t.Fatalf("unexpected clean health: %+v", health)
+	}
+
+	// Dirty repo with modified tracked file and untracked file.
+	writeFile(t, filepath.Join(repoDir, "STYLE.md"), "# Style\n\n- Dirty rule.\n")
+	writeFile(t, filepath.Join(repoDir, "untracked.txt"), "hello\n")
+	dirtyCount, err := DirtyFileCount(repoDir)
+	if err != nil {
+		t.Fatalf("DirtyFileCount() error: %v", err)
+	}
+	if dirtyCount != 2 {
+		t.Fatalf("DirtyFileCount() = %d, want 2", dirtyCount)
+	}
+
+	// Ahead of upstream after local commits.
+	runTestGit(t, repoDir, "add", "STYLE.md", "untracked.txt")
+	runTestGit(t, repoDir, "commit", "-m", "local commit 1")
+	writeFile(t, filepath.Join(repoDir, "STYLE.md"), "# Style\n\n- Dirty rule.\n- Second rule.\n")
+	runTestGit(t, repoDir, "add", "STYLE.md")
+	runTestGit(t, repoDir, "commit", "-m", "local commit 2")
+
+	ahead, upstream, hasUpstream, err := AheadOfUpstream(repoDir)
+	if err != nil {
+		t.Fatalf("AheadOfUpstream() error: %v", err)
+	}
+	if !hasUpstream || ahead != 2 || !strings.HasPrefix(upstream, "origin/") {
+		t.Fatalf("AheadOfUpstream() = (%d, %q, %v), want (2, origin/..., true)", ahead, upstream, hasUpstream)
+	}
+
+	// Detached HEAD.
+	runTestGit(t, repoDir, "checkout", "--detach", "HEAD")
+	detachedHealth, err := InspectHealth(repoDir)
+	if err != nil {
+		t.Fatalf("InspectHealth(detached) error: %v", err)
+	}
+	if !detachedHealth.DetachedHead || detachedHealth.HasUpstream || detachedHealth.AheadCommits != 0 {
+		t.Fatalf("unexpected detached health: %+v", detachedHealth)
+	}
+
+	// Missing upstream branch (local-only repo).
+	localOnly := filepath.Join(t.TempDir(), "local-only")
+	if err := os.MkdirAll(localOnly, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, localOnly, "init")
+	runTestGit(t, localOnly, "config", "user.email", "test@example.com")
+	runTestGit(t, localOnly, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(localOnly, "AGENTS.md"), "# Brain\n")
+	runTestGit(t, localOnly, "add", "AGENTS.md")
+	runTestGit(t, localOnly, "commit", "-m", "local init")
+
+	noUpstreamHealth, err := InspectHealth(localOnly)
+	if err != nil {
+		t.Fatalf("InspectHealth(no upstream) error: %v", err)
+	}
+	if noUpstreamHealth.DirtyFiles != 0 || noUpstreamHealth.HasUpstream || noUpstreamHealth.DetachedHead || noUpstreamHealth.AheadCommits != 0 {
+		t.Fatalf("unexpected no-upstream health: %+v", noUpstreamHealth)
+	}
+
+	// Non-git directory returns error.
+	if _, err := InspectHealth(t.TempDir()); err == nil {
+		t.Fatal("expected InspectHealth on non-git dir to return error")
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

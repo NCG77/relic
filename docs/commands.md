@@ -20,7 +20,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
 | `pull` | `relic pull [--dry-run]` | Fetches, prints commit log + diff stat, and fast-forwards (unless `--dry-run`) |
 | `push` | `relic push` | Pushes local commits in active brain to remote |
-| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, style budget, skills, and projects |
+| `status` | `relic status` | Shows active brain, branch, origin, pinned SHA, local Git health (dirty/unpushed), project/global sync health, validation status, style budget, skills, and projects |
 | `validate` | `relic validate [dir]` | Defaults to active brain if `[dir]` omitted |
 | `compile` | `relic compile [dir] [--out <dir>]` | Defaults to active brain; `-o` alias for `--out` (default: `dist`); emits `brain-full.md`, `llms.txt`, `profiles/*.md`, `projects/*.md` |
 | `mcp` | `relic mcp [--source <url\|path>] [--branch <b>] [--allow-writes]` | `-b` alias for `--branch`; read-only over `stdin`/`stdout` unless `--allow-writes` |
@@ -95,13 +95,15 @@ relic use NCG77/relic@personal --refresh
 ### `relic status` / `relic pull` / `relic push`
 
 ```bash
-relic status           # Inspect active brain path, branch, origin, pinned SHA, style rules & budget, skills, projects
+relic status           # Inspect active brain, local Git health (dirty/unpushed commits), project/global sync state, style rules & budget, skills, projects (offline)
 relic list             # List all registered brains (* marks active; alias: ls)
 relic version          # Print Relic CLI version (-v, --version)
 relic pull --dry-run   # Fetch & print incoming commits + diff stat without applying
 relic pull             # Fetch, print incoming commits + diff stat, and fast-forward
 relic push             # Push local STYLE.md commits to origin
 ```
+
+`relic status` runs strictly offline (zero network calls) and prints active brain metadata, local Git working-tree and unpushed commit health (with a `relic push` hint when ahead of upstream), and current project/global sync coverage from `sync-state.json` (synced instruction file counts, skill directory counts, `--exclude` state, missing synced paths, and other tracked targets). If brain validation fails, `relic status` still prints the metadata, Git health, and sync state before reporting validation errors with a `relic validate` hint and exiting with code `1`.
 
 ---
 
