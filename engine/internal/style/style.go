@@ -313,8 +313,8 @@ func ListRules(styleMD string) []Rule {
 	var rules []Rule
 	for _, line := range strings.Split(normalized, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") {
-			section = strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
+		if heading, ok := strings.CutPrefix(trimmed, "## "); ok {
+			section = strings.TrimSpace(heading)
 			continue
 		}
 		if text, ok := extractBulletText(line); ok {
@@ -348,14 +348,13 @@ func CheckBudget(styleMD string) []string {
 
 func extractBulletText(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	switch {
-	case strings.HasPrefix(trimmed, "- "):
-		return strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), true
-	case strings.HasPrefix(trimmed, "* "):
-		return strings.TrimSpace(strings.TrimPrefix(trimmed, "* ")), true
-	default:
-		return "", false
+	if text, ok := strings.CutPrefix(trimmed, "- "); ok {
+		return strings.TrimSpace(text), true
 	}
+	if text, ok := strings.CutPrefix(trimmed, "* "); ok {
+		return strings.TrimSpace(text), true
+	}
+	return "", false
 }
 
 func insertRuleIntoSection(doc, section, rule string) string {
@@ -378,9 +377,8 @@ func insertRulesIntoSection(doc, section string, rules []string, header string) 
 	sectionIdx := -1
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "## ") {
-			heading := strings.TrimSpace(strings.TrimPrefix(t, "## "))
-			if strings.EqualFold(heading, section) {
+		if heading, ok := strings.CutPrefix(t, "## "); ok {
+			if strings.EqualFold(strings.TrimSpace(heading), section) {
 				sectionIdx = i
 				break
 			}

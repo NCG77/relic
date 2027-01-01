@@ -292,8 +292,7 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 		return nil, err
 	}
 
-	if strings.HasPrefix(trimmed, "git@github.com:") {
-		repoPath := strings.TrimPrefix(trimmed, "git@github.com:")
+	if repoPath, ok := strings.CutPrefix(trimmed, "git@github.com:"); ok {
 		return parseGitHubRepoPath(trimmed, repoPath, branchOverride, "")
 	}
 
@@ -326,9 +325,9 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 	if githubSlugPattern.MatchString(trimmed) && !strings.HasPrefix(trimmed, "./") && !strings.HasPrefix(trimmed, "../") {
 		slugOnly := trimmed
 		inlineBranch := ""
-		if at := strings.IndexByte(trimmed, '@'); at > 0 {
-			slugOnly = trimmed[:at]
-			inlineBranch = trimmed[at+1:]
+		if before, after, ok := strings.Cut(trimmed, "@"); ok && before != "" {
+			slugOnly = before
+			inlineBranch = after
 		}
 		if _, err := os.Stat(trimmed); os.IsNotExist(err) {
 			effectiveBranch := inlineBranch

@@ -58,6 +58,16 @@ func TestDetectSlug_GitOriginAndFallback(t *testing.T) {
 		}
 	}
 
+	emptyOrigins := []string{"", "   ", "git@github.com:", "git@github.com:///"}
+	for _, origin := range emptyOrigins {
+		if got := repoNameFromOrigin(origin); got != "" {
+			t.Errorf("repoNameFromOrigin(%q) = %q, want empty", origin, got)
+		}
+	}
+	if got := repoNameFromOrigin(":my-repo.git"); got != "my-repo" {
+		t.Errorf("repoNameFromOrigin(%q) = %q, want %q", ":my-repo.git", got, "my-repo")
+	}
+
 	repoDir := filepath.Join(t.TempDir(), "Fallback_Dir")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)

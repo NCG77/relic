@@ -379,8 +379,8 @@ func extractTitleAndSummary(agentsMD string) (string, string) {
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "# ") {
-			title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+		if rest, ok := strings.CutPrefix(trimmed, "# "); ok {
+			title = strings.TrimSpace(rest)
 			titleIdx = i
 			break
 		}
