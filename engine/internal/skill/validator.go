@@ -59,13 +59,15 @@ func (e ValidationError) Error() string {
 	return e.Message
 }
 
-// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, and optional projects/.
+// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, optional rules/, and optional projects/.
 type Brain struct {
 	Dir          string
 	AgentsPath   string
 	AgentsMD     string
 	StylePath    string
 	StyleMD      string
+	RulesDir     string
+	Rules        []*Rule
 	ProjectsDir  string
 	ProjectNames []string
 	Skills       []*Skill
@@ -426,12 +428,156 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 		return brain.Skills[i].Name < brain.Skills[j].Name
 	})
 
+	brain.RulesDir = filepath.Join(dir, "rules")
+	rules, ruleErrs := validateRulesDir(brain.RulesDir)
+	brain.Rules = rules
+	errs = append(errs, ruleErrs...)
+
 	brain.ProjectsDir = filepath.Join(dir, "projects")
 	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)
 	brain.ProjectNames = projNames
 	errs = append(errs, projErrs...)
 
 	return brain, errs, nil
+}
+
+func validateRulesDir(rulesDir string) ([]*Rule, []ValidationError) {
+	info, err := os.Lstat(rulesDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, []ValidationError{{
+			File:    rulesDir,
+			Field:   "rules",
+			Message: fmt.Sprintf("cannot stat rules directory: %v", err),
+		}}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, []ValidationError{{
+			File:    rulesDir,
+			Field:   "rules",
+			Message: "rules directory must not be a symlink",
+		}}
+	}
+	if !info.IsDir() {
+		return nil, []ValidationError{{
+			File:    rulesDir,
+			Field:   "rules",
+			Message: "rules path must be a directory",
+		}}
+	}
+
+	entries, err := os.ReadDir(rulesDir)
+	if err != nil {
+		return nil, []ValidationError{{
+			File:    rulesDir,
+			Field:   "rules",
+			Message: fmt.Sprintf("cannot read rules directory: %v", err),
+		}}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	var rules []*Rule
+	var errs []ValidationError
+	seenNames := make(map[string]string)
+
+	for _, entry := range entries {
+		entryPath := filepath.Join(rulesDir, entry.Name())
+		entryInfo, statErr := os.Lstat(entryPath)
+		if statErr != nil {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "rules",
+				Message: fmt.Sprintf("cannot stat rule entry: %v", statErr),
+			})
+			continue
+		}
+		if entryInfo.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "rules",
+				Message: "rule entry must not be a symlink",
+			})
+			continue
+		}
+		if entryInfo.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.EqualFold(filepath.Ext(name), ".md") {
+			continue
+		}
+		if !strings.HasSuffix(name, ".md") {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "name",
+				Message: fmt.Sprintf("rule file %q must use lowercase .md extension", name),
+			})
+			continue
+		}
+		if entryInfo.Size() > MaxMarkdownBytes {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "rules",
+				Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", name, MaxMarkdownBytes),
+			})
+			continue
+		}
+
+		data, readErr := os.ReadFile(entryPath)
+		if readErr != nil {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "rules",
+				Message: fmt.Sprintf("cannot read %s: %v", name, readErr),
+			})
+			continue
+		}
+		raw := string(data)
+		if containsRelicMarker(raw) {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "rules",
+				Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", name, relicStartMarker, relicEndMarker),
+			})
+			continue
+		}
+
+		ruleSlug := strings.TrimSuffix(name, ".md")
+		parsed, parseErr := ParseRule(raw, ruleSlug, entryPath)
+		if parseErr != nil {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "frontmatter",
+				Message: parseErr.Error(),
+			})
+			continue
+		}
+
+		ruleErrs := ValidateRule(parsed)
+		errs = append(errs, ruleErrs...)
+
+		if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
+			errs = append(errs, ValidationError{
+				File:    entryPath,
+				Field:   "name",
+				Message: fmt.Sprintf("duplicate rule name %q (already defined in %s)", parsed.Name, prevFile),
+			})
+		} else if parsed.Name != "" {
+			seenNames[parsed.Name] = entryPath
+		}
+
+		rules = append(rules, parsed)
+	}
+
+	sort.Slice(rules, func(i, j int) bool {
+		return rules[i].Name < rules[j].Name
+	})
+
+	return rules, errs
 }
 
 func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {

@@ -110,12 +110,12 @@ By default, `relic sync` writes a `.relic-managed` marker into every skill folde
 
 | Agent | `--project` Targets | `--global` Targets |
 | :--- | :--- | :--- |
-| **Codex / Universal** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
-| **Claude Code** | `CLAUDE.md`, `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
-| **Cursor** | `.cursor/rules/relic.mdc` (`alwaysApply: true`), `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
-| **Antigravity** | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
+| **Codex / Universal** | `AGENTS.md`, `<subdir>/AGENTS.md` (when `rules/*.md` sets `subdir`), `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
+| **Claude Code** | `CLAUDE.md`, `.claude/rules/relic-<name>.md` (from `rules/*.md`), `.claude/skills/<name>/` | `~/.claude/CLAUDE.md`, `~/.claude/skills/<name>/` |
+| **Cursor** | `.cursor/rules/relic.mdc` (`alwaysApply: true`), `.cursor/rules/relic-<name>.mdc` (from `rules/*.md`), `.cursor/skills/<name>/` | `~/.cursor/skills/<name>/` |
+| **Antigravity** | `AGENTS.md`, `<subdir>/AGENTS.md` (when `rules/*.md` sets `subdir`), `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
-Relic wraps injected rules in `<!-- relic:start -->` / `<!-- relic:end -->` markers so existing instructions in `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are preserved.
+Relic wraps injected rules in `<!-- relic:start -->` / `<!-- relic:end -->` markers so existing instructions in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and nested `<subdir>/AGENTS.md` files are preserved. Optional `rules/<name>.md` files support YAML frontmatter (`description`, `globs`/`paths`, `alwaysApply`, `subdir`, `profiles`) for glob-scoped and monorepo subproject rules.
 
 ### 4. Manage Your Coding Style (`STYLE.md`)
 

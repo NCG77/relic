@@ -115,6 +115,8 @@ type Result struct {
 	SkillDirs        []string
 	SkippedSkills    []string
 	SkippedScripts   []string
+	SkippedRules     []string
+	PrunedFiles      []string
 	SkillsSynced     int
 	ExcludeFile      string
 	ExcludeEntries   []string
@@ -362,6 +364,17 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		res.InstructionFiles = append(res.InstructionFiles, target.path)
 	}
 
+	agents := opts.Agents
+	if len(agents) == 0 {
+		agents = DefaultAgents
+	}
+	if scope == ScopeProject {
+		targetDir := strings.TrimPrefix(stateKey, "project:")
+		if err := syncScopedRules(brain, opts, targetDir, agents, res, newFileHashes); err != nil {
+			return nil, err
+		}
+	}
+
 	for _, root := range skillRoots {
 		for _, s := range skills {
 			if err := validateSkillNameForPath(s.Name); err != nil {
@@ -402,11 +415,33 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	}
 
 	res.SkillsSynced = len(syncedSkillNames)
+	res.InstructionFiles = dedupeStrings(res.InstructionFiles)
 	res.SkippedScripts = dedupeStrings(res.SkippedScripts)
+
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev := syncState.Targets[stateKey]
+
+	var removedFromState map[string]bool
+	if scope == ScopeProject {
+		targetDir := strings.TrimPrefix(stateKey, "project:")
+		pruned, skippedPrune, removedMap, pruneErr := pruneStaleRules(targetDir, agents, prev, res.InstructionFiles, opts.DryRun)
+		if pruneErr != nil {
+			return nil, pruneErr
+		}
+		res.PrunedFiles = append(res.PrunedFiles, pruned...)
+		res.SkippedRules = append(res.SkippedRules, skippedPrune...)
+		removedFromState = removedMap
+	}
+
 	sort.Strings(res.InstructionFiles)
 	sort.Strings(res.SkillDirs)
 	sort.Strings(res.SkippedSkills)
 	sort.Strings(res.SkippedScripts)
+	sort.Strings(res.SkippedRules)
+	sort.Strings(res.PrunedFiles)
 
 	if opts.DryRun {
 		if opts.Exclude && scope == ScopeProject {
@@ -423,16 +458,19 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	syncState, stateErr := config.LoadSyncState()
-	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	keptPrevInstr := make([]string, 0, len(prev.InstructionFiles))
+	for _, f := range prev.InstructionFiles {
+		if !removedFromState[filepath.Clean(f)] {
+			keptPrevInstr = append(keptPrevInstr, f)
+		}
 	}
-	prev := syncState.Targets[stateKey]
-	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
+	mergedInstr := dedupeStrings(append(keptPrevInstr, res.InstructionFiles...))
 	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
 	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
 	for k, v := range prev.FileHashes {
-		mergedHashes[k] = v
+		if !removedFromState[filepath.Clean(k)] {
+			mergedHashes[k] = v
+		}
 	}
 	for k, v := range newFileHashes {
 		mergedHashes[k] = v
@@ -490,29 +528,39 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	candidateFiles = append(candidateFiles, record.InstructionFiles...)
 	candidateFiles = dedupeStrings(candidateFiles)
 
+	targetBase := strings.TrimPrefix(strings.TrimPrefix(stateKey, "project:"), "global:")
+
 	for _, filePath := range candidateFiles {
-		info, statErr := os.Lstat(filePath)
+		cleanFile := filepath.Clean(filePath)
+		if !config.IsWithinDir(targetBase, cleanFile) {
+			continue
+		}
+		info, statErr := os.Lstat(cleanFile)
 		if statErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		rawBytes, readErr := os.ReadFile(filePath)
+		rawBytes, readErr := os.ReadFile(cleanFile)
 		if readErr != nil {
-			return nil, fmt.Errorf("read %q: %w", filePath, readErr)
+			return nil, fmt.Errorf("read %q: %w", cleanFile, readErr)
 		}
 
-		if strings.HasSuffix(filepath.ToSlash(filePath), ".cursor/rules/relic.mdc") {
-			expectedHash := record.FileHashes[filepath.Clean(filePath)]
+		if isManagedRuleFile(cleanFile) {
+			expectedHash := record.FileHashes[cleanFile]
 			actualHash := sha256Hex(rawBytes)
-			if expectedHash == "" || actualHash != expectedHash {
-				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (modified or missing hash record)", filePath))
+			if expectedHash == "" {
+				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (missing hash record)", cleanFile))
+				continue
+			}
+			if actualHash != expectedHash {
+				res.SkippedFiles = append(res.SkippedFiles, fmt.Sprintf("%s (modified: hash mismatch)", cleanFile))
 				continue
 			}
 			if !opts.DryRun {
-				if err := os.Remove(filePath); err != nil {
-					return nil, fmt.Errorf("remove %q: %w", filePath, err)
+				if err := os.Remove(cleanFile); err != nil {
+					return nil, fmt.Errorf("remove %q: %w", cleanFile, err)
 				}
 			}
-			res.RemovedFiles = append(res.RemovedFiles, filePath)
+			res.RemovedFiles = append(res.RemovedFiles, cleanFile)
 			continue
 		}
 
@@ -523,22 +571,21 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		}
 		if strings.TrimSpace(cleaned) == "" {
 			if !opts.DryRun {
-				if err := os.Remove(filePath); err != nil {
-					return nil, fmt.Errorf("remove %q: %w", filePath, err)
+				if err := os.Remove(cleanFile); err != nil {
+					return nil, fmt.Errorf("remove %q: %w", cleanFile, err)
 				}
 			}
-			res.RemovedFiles = append(res.RemovedFiles, filePath)
+			res.RemovedFiles = append(res.RemovedFiles, cleanFile)
 		} else {
 			if !opts.DryRun {
-				if err := os.WriteFile(filePath, []byte(cleaned), 0o644); err != nil {
-					return nil, fmt.Errorf("write %q: %w", filePath, err)
+				if err := os.WriteFile(cleanFile, []byte(cleaned), 0o644); err != nil {
+					return nil, fmt.Errorf("write %q: %w", cleanFile, err)
 				}
 			}
-			res.CleanedFiles = append(res.CleanedFiles, filePath)
+			res.CleanedFiles = append(res.CleanedFiles, cleanFile)
 		}
 	}
 
-	targetBase := strings.TrimPrefix(strings.TrimPrefix(stateKey, "project:"), "global:")
 	for _, skillDir := range dedupeStrings(record.SkillDirs) {
 		cleanDir := filepath.Clean(skillDir)
 		if !config.IsWithinDir(targetBase, cleanDir) || cleanDir == filepath.Clean(targetBase) {

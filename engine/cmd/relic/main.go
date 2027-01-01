@@ -288,6 +288,21 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	for _, d := range res.SkillDirs {
 		fmt.Fprintf(stdout, "  - %s\n", d)
 	}
+	if len(res.PrunedFiles) > 0 {
+		pruneVerb := "pruned"
+		if res.DryRun {
+			pruneVerb = "prune"
+		}
+		for _, p := range res.PrunedFiles {
+			fmt.Fprintf(stdout, "  - %s %s\n", pruneVerb, p)
+		}
+	}
+	if len(res.SkippedRules) > 0 {
+		fmt.Fprintln(stderr, "warning: skipped scoped rule target(s):")
+		for _, r := range res.SkippedRules {
+			fmt.Fprintf(stderr, "  - %s\n", r)
+		}
+	}
 	if len(res.SkippedSkills) > 0 {
 		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
 		for _, s := range res.SkippedSkills {
@@ -786,6 +801,16 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  - %s\n", s.Name)
 		}
 	}
+	if len(brain.Rules) > 0 {
+		fmt.Fprintf(stdout, "Scoped rules (%d):\n", len(brain.Rules))
+		for _, r := range brain.Rules {
+			if len(r.Profiles) > 0 {
+				fmt.Fprintf(stdout, "  - %s [%s]\n", r.Name, strings.Join(r.Profiles, ", "))
+			} else {
+				fmt.Fprintf(stdout, "  - %s\n", r.Name)
+			}
+		}
+	}
 	if len(brain.ProjectNames) > 0 {
 		fmt.Fprintf(stdout, "Projects (%d):\n", len(brain.ProjectNames))
 		for _, p := range brain.ProjectNames {
@@ -836,7 +861,11 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
+	if len(brain.Rules) > 0 {
+		fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d scoped rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.Rules), len(brain.ProjectNames))
+	} else {
+		fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
+	}
 	printBudgetWarnings(stderr, brain.StyleMD)
 	return 0
 }
