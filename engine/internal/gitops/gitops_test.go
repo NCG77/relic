@@ -486,6 +486,178 @@ func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
 			t.Fatalf("ReadExcludeFile() = (%q, %v, %v), want (.relic/memory.md\\n, true, nil)", string(data), exists, err)
 		}
 	})
+
+	t.Run("handles missing info/exclude", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+
+		if err := os.Remove(filepath.Join(repo, ".git", "info", "exclude")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+
+		data, exists, err := ReadExcludeFile(repo)
+		if err != nil || exists || data != nil {
+			t.Fatalf("ReadExcludeFile() with missing exclude = (%q, %v, %v), want (nil, false, nil)", string(data), exists, err)
+		}
+
+		if err := os.RemoveAll(filepath.Join(repo, ".git", "info")); err != nil {
+			t.Fatal(err)
+		}
+
+		data, exists, err = ReadExcludeFile(repo)
+		if err != nil || exists || data != nil {
+			t.Fatalf("ReadExcludeFile() with missing info dir = (%q, %v, %v), want (nil, false, nil)", string(data), exists, err)
+		}
+
+		if err := WriteExcludeFile(repo, []byte("*.local\n")); err != nil {
+			t.Fatalf("WriteExcludeFile() failed to recreate missing info/exclude: %v", err)
+		}
+		data, exists, err = ReadExcludeFile(repo)
+		if err != nil || !exists || string(data) != "*.local\n" {
+			t.Fatalf("ReadExcludeFile() after write = (%q, %v, %v), want (*.local\\n, true, nil)", string(data), exists, err)
+		}
+	})
+
+	t.Run("rejects non-directory .git/info", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		infoPath := filepath.Join(repo, ".git", "info")
+		if err := os.RemoveAll(infoPath); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, infoPath, "not a directory\n")
+
+		if _, err := ExcludeFile(repo); err == nil || !strings.Contains(err.Error(), "git info path is not a directory") {
+			t.Fatalf("ExcludeFile() error = %v, want git info path is not a directory", err)
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil || !strings.Contains(err.Error(), "git info path is not a directory") {
+			t.Fatalf("ReadExcludeFile() error = %v, want git info path is not a directory", err)
+		}
+		if err := WriteExcludeFile(repo, []byte("blocked\n")); err == nil || !strings.Contains(err.Error(), "git info path is not a directory") {
+			t.Fatalf("WriteExcludeFile() error = %v, want git info path is not a directory", err)
+		}
+	})
+
+	t.Run("rejects non-regular .git/info/exclude", func(t *testing.T) {
+		repo := t.TempDir()
+		runTestGit(t, repo, "init")
+		excludePath := filepath.Join(repo, ".git", "info", "exclude")
+		_ = os.Remove(excludePath)
+		if err := os.Mkdir(excludePath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := ExcludeFile(repo); err == nil || !strings.Contains(err.Error(), "refusing to use non-regular git exclude file") {
+			t.Fatalf("ExcludeFile() error = %v, want non-regular git exclude file error", err)
+		}
+		if _, _, err := ReadExcludeFile(repo); err == nil || !strings.Contains(err.Error(), "refusing to use non-regular git exclude file") {
+			t.Fatalf("ReadExcludeFile() error = %v, want non-regular git exclude file error", err)
+		}
+		if err := WriteExcludeFile(repo, []byte("blocked\n")); err == nil || !strings.Contains(err.Error(), "refusing to use non-regular git exclude file") {
+			t.Fatalf("WriteExcludeFile() error = %v, want non-regular git exclude file error", err)
+		}
+	})
+
+	t.Run("rejects invalid worktree commondir ref files", func(t *testing.T) {
+		setupWorktree := func(t *testing.T) (wtDir, wtGitDir, realWtRoot, dotGit string, dotGitInfo os.FileInfo) {
+			t.Helper()
+			mainRepo := t.TempDir()
+			runTestGit(t, mainRepo, "init")
+			runTestGit(t, mainRepo, "config", "user.email", "test@example.com")
+			runTestGit(t, mainRepo, "config", "user.name", "Test User")
+			writeFile(t, filepath.Join(mainRepo, "README.md"), "# Main\n")
+			runTestGit(t, mainRepo, "add", "README.md")
+			runTestGit(t, mainRepo, "commit", "-m", "initial")
+
+			wtDir = filepath.Join(t.TempDir(), "wt")
+			runTestGit(t, mainRepo, "worktree", "add", wtDir, "-b", "wt-branch")
+
+			var err error
+			realWtRoot, err = filepath.EvalSymlinks(wtDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			realWtRoot = filepath.Clean(realWtRoot)
+			dotGit = filepath.Join(realWtRoot, ".git")
+			dotGitInfo, err = os.Lstat(dotGit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawDotGit, err := os.ReadFile(dotGit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wtGitDir = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(rawDotGit)), "gitdir:"))
+			return wtDir, wtGitDir, realWtRoot, dotGit, dotGitInfo
+		}
+
+		t.Run("symlinked commondir", func(t *testing.T) {
+			wtDir, wtGitDir, realWtRoot, dotGit, dotGitInfo := setupWorktree(t)
+			commonRef := filepath.Join(wtGitDir, "commondir")
+			outsideTarget := filepath.Join(t.TempDir(), "commondir-target")
+			writeFile(t, outsideTarget, "../..\n")
+			if err := os.Remove(commonRef); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideTarget, commonRef); err != nil {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+
+			if _, err := resolveVerifiedWorktreeCommonDir(realWtRoot, dotGit, dotGitInfo); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("resolveVerifiedWorktreeCommonDir() error = %v, want unverified external gitdir error", err)
+			}
+			if _, err := ExcludeFile(wtDir); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("ExcludeFile() error = %v, want unverified external gitdir error", err)
+			}
+			if _, _, err := ReadExcludeFile(wtDir); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("ReadExcludeFile() error = %v, want unverified external gitdir error", err)
+			}
+			if err := WriteExcludeFile(wtDir, []byte("blocked\n")); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("WriteExcludeFile() error = %v, want unverified external gitdir error", err)
+			}
+		})
+
+		t.Run("missing commondir", func(t *testing.T) {
+			_, wtGitDir, realWtRoot, dotGit, dotGitInfo := setupWorktree(t)
+			if err := os.Remove(filepath.Join(wtGitDir, "commondir")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := resolveVerifiedWorktreeCommonDir(realWtRoot, dotGit, dotGitInfo); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("resolveVerifiedWorktreeCommonDir() error = %v, want unverified external gitdir error", err)
+			}
+		})
+
+		t.Run("empty commondir", func(t *testing.T) {
+			_, wtGitDir, realWtRoot, dotGit, dotGitInfo := setupWorktree(t)
+			writeFile(t, filepath.Join(wtGitDir, "commondir"), "   \r\n")
+			if _, err := resolveVerifiedWorktreeCommonDir(realWtRoot, dotGit, dotGitInfo); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("resolveVerifiedWorktreeCommonDir() error = %v, want unverified external gitdir error", err)
+			}
+		})
+
+		t.Run("directory commondir", func(t *testing.T) {
+			_, wtGitDir, realWtRoot, dotGit, dotGitInfo := setupWorktree(t)
+			commonRef := filepath.Join(wtGitDir, "commondir")
+			if err := os.Remove(commonRef); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(commonRef, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := resolveVerifiedWorktreeCommonDir(realWtRoot, dotGit, dotGitInfo); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("resolveVerifiedWorktreeCommonDir() error = %v, want unverified external gitdir error", err)
+			}
+		})
+
+		t.Run("oversized commondir", func(t *testing.T) {
+			_, wtGitDir, realWtRoot, dotGit, dotGitInfo := setupWorktree(t)
+			oversized := strings.Repeat("a", maxGitFileBytes+1)
+			writeFile(t, filepath.Join(wtGitDir, "commondir"), oversized)
+			if _, err := resolveVerifiedWorktreeCommonDir(realWtRoot, dotGit, dotGitInfo); err == nil || !strings.Contains(err.Error(), "refusing to use unverified external gitdir") {
+				t.Fatalf("resolveVerifiedWorktreeCommonDir() error = %v, want unverified external gitdir error", err)
+			}
+		})
+	})
 }
 
 func writeFile(t *testing.T, path, content string) {
