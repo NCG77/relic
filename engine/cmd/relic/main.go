@@ -277,10 +277,19 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	agentNote := formatAgentList(res.Agents)
+	if len(opts.Agents) == 0 {
+		if res.AutoDetected {
+			agentNote += " (auto-detected)"
+		} else {
+			agentNote += " (no agents detected; fallback to all)"
+		}
+	}
+
 	if res.DryRun {
-		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s, agents: %s):\n", entry.Name, res.SkillsSynced, opts.Scope, agentNote)
 	} else {
-		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s, agents: %s)\n", entry.Name, res.SkillsSynced, opts.Scope, agentNote)
 	}
 	for _, f := range res.InstructionFiles {
 		fmt.Fprintf(stdout, "  - %s\n", f)
@@ -394,10 +403,17 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func formatAgentList(agents []syncer.Agent) string {
+	names := make([]string, len(agents))
+	for i, a := range agents {
+		names[i] = string(a)
+	}
+	return strings.Join(names, ", ")
+}
+
 func parseSyncArgs(args []string) (syncer.Options, string, string, bool, bool, error) {
 	opts := syncer.Options{
-		Scope:  syncer.ScopeProject,
-		Agents: syncer.DefaultAgents,
+		Scope: syncer.ScopeProject,
 	}
 	var sourceOverride, branch string
 	var forceRefresh bool

@@ -50,6 +50,8 @@ type e2eEnv struct {
 	homeDir   string
 	relicHome string
 	workDir   string
+	binDir    string
+	pathEnv   string
 }
 
 type e2eResult struct {
@@ -65,13 +67,41 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 		homeDir:   filepath.Join(root, "home"),
 		relicHome: filepath.Join(root, "relic-home"),
 		workDir:   filepath.Join(root, "workspace"),
+		binDir:    filepath.Join(root, "bin"),
 	}
-	for _, dir := range []string{env.homeDir, env.relicHome, env.workDir} {
+	for _, dir := range []string{env.homeDir, env.relicHome, env.workDir, env.binDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
+	env.pathEnv = env.binDir
+	if gitPath, err := exec.LookPath("git"); err == nil {
+		if runtime.GOOS == "windows" {
+			env.pathEnv = env.binDir + string(os.PathListSeparator) + filepath.Dir(gitPath)
+		} else {
+			linkPath := filepath.Join(env.binDir, "git")
+			if linkErr := os.Symlink(gitPath, linkPath); linkErr != nil {
+				env.pathEnv = env.binDir + string(os.PathListSeparator) + filepath.Dir(gitPath)
+			}
+		}
+	}
 	return env
+}
+
+func (e *e2eEnv) installFakeBinary(t *testing.T, name string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(e.binDir, name+".cmd")
+		if err := os.WriteFile(p, []byte("@echo off\r\nexit /b 0\r\n"), 0o755); err != nil {
+			t.Fatalf("write fake binary %s: %v", p, err)
+		}
+		return p
+	}
+	p := filepath.Join(e.binDir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake binary %s: %v", p, err)
+	}
+	return p
 }
 
 func (e *e2eEnv) subprocessEnv() []string {
@@ -80,6 +110,7 @@ func (e *e2eEnv) subprocessEnv() []string {
 		"USERPROFILE":     true,
 		"HOMEDRIVE":       true,
 		"HOMEPATH":        true,
+		"PATH":            true,
 		"RELIC_HOME":      true,
 		"XDG_CONFIG_HOME": true,
 		"GIT_DIR":         true,
@@ -88,7 +119,7 @@ func (e *e2eEnv) subprocessEnv() []string {
 	}
 
 	base := os.Environ()
-	out := make([]string, 0, len(base)+4)
+	out := make([]string, 0, len(base)+5)
 	for _, kv := range base {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -102,6 +133,7 @@ func (e *e2eEnv) subprocessEnv() []string {
 	out = append(out,
 		"HOME="+e.homeDir,
 		"USERPROFILE="+e.homeDir,
+		"PATH="+e.pathEnv,
 		"RELIC_HOME="+e.relicHome,
 		"GIT_TERMINAL_PROMPT=0",
 	)
@@ -318,7 +350,7 @@ func TestE2E_SyncAndUnsync_GlobalScope(t *testing.T) {
 			userSettings := filepath.Join(env.homeDir, ".claude", "settings.json")
 			e2eWriteFile(t, userSettings, `{"theme":"dark"}`+"\n")
 
-			syncRes := env.mustRun(t, env.workDir, "sync", flag)
+			syncRes := env.mustRun(t, env.workDir, "sync", flag, "--agents", "all")
 			if !strings.Contains(syncRes.stdout, "scope: global") {
 				t.Fatalf("expected global scope in stdout:\n%s", syncRes.stdout)
 			}
@@ -508,7 +540,7 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 	agentsMD := filepath.Join(projectDir, "AGENTS.md")
 	e2eWriteFile(t, agentsMD, "# Project Local Instructions\n\nKeep this user section.\n")
 
-	env.mustRun(t, projectDir, "sync", "--project", "--exclude")
+	env.mustRun(t, projectDir, "sync", "--project", "--agents", "all", "--exclude")
 
 	// Confirm hybrid AGENTS.md contains both user content and Relic block.
 	e2eAssertFileContains(t, agentsMD, "Keep this user section.")
@@ -786,5 +818,129 @@ func TestE2E_DryRunHelpAndErrorExitCodes(t *testing.T) {
 		if badProjRes.exitCode != 1 {
 			t.Fatalf("sync with invalid --project-name exited %d, want 1 (stderr=%q)", badProjRes.exitCode, badProjRes.stderr)
 		}
+	})
+}
+
+func TestE2E_Sync_AutoDetectAgents(t *testing.T) {
+	t.Parallel()
+
+	setupBrain := func(t *testing.T, env *e2eEnv) {
+		t.Helper()
+		brainDir := filepath.Join(t.TempDir(), "autodetect-brain")
+		e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# AutoDetect Brain\n")
+		e2eWriteFile(t, filepath.Join(brainDir, "skills", "sample", "SKILL.md"), "---\nname: sample\ndescription: Sample.\n---\n\n# Sample\n")
+		env.mustRun(t, "", "use", brainDir)
+	}
+
+	t.Run("home_dir_detection_dry_run_override_and_unsync_after_uninstall", func(t *testing.T) {
+		t.Parallel()
+
+		env := newE2EEnv(t)
+		setupBrain(t, env)
+
+		// Install only ~/.claude in isolated HOME.
+		claudeHome := filepath.Join(env.homeDir, ".claude")
+		if err := os.MkdirAll(claudeHome, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		projectDir := filepath.Join(env.workDir, "proj-home-detect")
+		if err := os.MkdirAll(projectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run reports auto-detected claude without writing files.
+		dryRes := env.mustRun(t, projectDir, "sync", "--project", "--dry-run")
+		if !strings.Contains(dryRes.stdout, "agents: claude (auto-detected)") {
+			t.Fatalf("expected auto-detected claude in dry-run stdout:\n%s", dryRes.stdout)
+		}
+		e2eAssertNotExists(t, filepath.Join(projectDir, "CLAUDE.md"))
+
+		// Real sync writes only Claude targets.
+		syncRes := env.mustRun(t, projectDir, "sync", "--project")
+		if !strings.Contains(syncRes.stdout, "agents: claude (auto-detected)") {
+			t.Fatalf("expected auto-detected claude in sync stdout:\n%s", syncRes.stdout)
+		}
+		e2eAssertExists(t, filepath.Join(projectDir, "CLAUDE.md"))
+		e2eAssertManagedSkill(t, filepath.Join(projectDir, ".claude", "skills", "sample"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
+
+		// Explicit --agents all overrides auto-detection.
+		allRes := env.mustRun(t, projectDir, "sync", "--project", "--agents", "all")
+		if !strings.Contains(allRes.stdout, "agents: claude, cursor, codex, antigravity)") {
+			t.Fatalf("expected explicit all agents in stdout:\n%s", allRes.stdout)
+		}
+		e2eAssertExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
+
+		// Remove ~/.claude (simulate uninstall) and confirm unsync still cleans everything.
+		if err := os.RemoveAll(claudeHome); err != nil {
+			t.Fatal(err)
+		}
+		env.mustRun(t, projectDir, "unsync", "--project")
+		e2eAssertNotExists(t, filepath.Join(projectDir, "CLAUDE.md"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, ".claude", "skills", "sample"))
+	})
+
+	t.Run("path_binary_and_project_marker_detection", func(t *testing.T) {
+		t.Parallel()
+
+		env := newE2EEnv(t)
+		setupBrain(t, env)
+		env.installFakeBinary(t, "codex")
+
+		projectDir := filepath.Join(env.workDir, "proj-path-marker")
+		if err := os.MkdirAll(filepath.Join(projectDir, ".cursor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := env.mustRun(t, projectDir, "sync", "--project")
+		if !strings.Contains(res.stdout, "agents: cursor, codex (auto-detected)") {
+			t.Fatalf("expected cursor, codex auto-detected in stdout:\n%s", res.stdout)
+		}
+		e2eAssertExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
+		e2eAssertExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, "CLAUDE.md"))
+	})
+
+	t.Run("empty_environment_falls_back_to_all_agents", func(t *testing.T) {
+		t.Parallel()
+
+		env := newE2EEnv(t)
+		setupBrain(t, env)
+
+		projectDir := filepath.Join(env.workDir, "proj-fallback")
+		if err := os.MkdirAll(projectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := env.mustRun(t, projectDir, "sync", "--project")
+		if !strings.Contains(res.stdout, "agents: claude, cursor, codex, antigravity (no agents detected; fallback to all)") {
+			t.Fatalf("expected fallback notice in stdout:\n%s", res.stdout)
+		}
+		e2eAssertExists(t, filepath.Join(projectDir, "CLAUDE.md"))
+		e2eAssertExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
+	})
+
+	t.Run("handoff_sync_uses_auto_detection", func(t *testing.T) {
+		t.Parallel()
+
+		env := newE2EEnv(t)
+		setupBrain(t, env)
+		if err := os.MkdirAll(filepath.Join(env.homeDir, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		projectDir := filepath.Join(env.workDir, "proj-handoff")
+		e2eInitGitRepo(t, projectDir)
+
+		env.mustRun(t, projectDir, "handoff", "save", "--goal", "Ship auto-detect", "--sync")
+		e2eAssertFileContains(t, filepath.Join(projectDir, "CLAUDE.md"), "Ship auto-detect")
+		e2eAssertNotExists(t, filepath.Join(projectDir, "AGENTS.md"))
+		e2eAssertNotExists(t, filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"))
 	})
 }
