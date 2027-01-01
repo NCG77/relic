@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -772,6 +773,12 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	if head := gitops.HeadCommit(entry.LocalPath); head != "" {
 		fmt.Fprintf(stdout, "Pinned at:    %s\n", head)
+	}
+	if gitops.IsGitRepo(entry.LocalPath) {
+		var cfgErr *gitops.UnsafeRepoConfigError
+		if errors.As(gitops.CheckRepoLocalConfig(entry.LocalPath), &cfgErr) {
+			fmt.Fprintf(stdout, "Git policy:   mutating git commands restricted (%v)\n", cfgErr)
+		}
 	}
 	if entry.IsRemote && !entry.LastPulledAt.IsZero() {
 		fmt.Fprintf(stdout, "Last pulled:  %s (manual refresh only via `relic pull`)\n", entry.LastPulledAt.Format(time.RFC3339))

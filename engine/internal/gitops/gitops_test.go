@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -287,13 +288,56 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 			}
 			runTestGit(t, repo, "config", key, payload)
 
-			if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
-				t.Fatalf("RepoRoot() with %s: expected unsafe config error, got %v", key, err)
+			// Read-only pure-Go inspection must succeed without executing local config commands.
+			if !IsGitRepo(repo) {
+				t.Fatalf("IsGitRepo() with %s: expected true", key)
 			}
+			if _, err := RepoRoot(repo); err != nil {
+				t.Fatalf("RepoRoot() with %s: expected pure-Go success, got %v", key, err)
+			}
+			if br := CurrentBranch(repo); br == "" {
+				t.Fatalf("CurrentBranch() with %s: expected non-empty branch", key)
+			}
+			if sha := HeadCommit(repo); sha == "" {
+				t.Fatalf("HeadCommit() with %s: expected non-empty head commit", key)
+			}
+			if _, err := ExcludeFile(repo); err != nil {
+				t.Fatalf("ExcludeFile() with %s: expected pure-Go success, got %v", key, err)
+			}
+
+			// Policy check and executing Git subprocesses must still reject unsafe repo-local config
+			// with the typed UnsafeRepoConfigError and remediation guidance.
+			assertBlocked := func(op string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s with %s: expected unsafe config error, got nil", op, key)
+				}
+				var cfgErr *UnsafeRepoConfigError
+				if !errors.As(err, &cfgErr) {
+					t.Fatalf("%s with %s: expected *UnsafeRepoConfigError, got %T (%v)", op, key, err, err)
+				}
+				if !strings.EqualFold(cfgErr.Key, key) {
+					t.Fatalf("%s with %s: cfgErr.Key = %q, want %q", op, key, cfgErr.Key, key)
+				}
+				if !strings.Contains(err.Error(), "unsafe repo-local git config key") ||
+					!strings.Contains(err.Error(), "--global") ||
+					!strings.Contains(err.Error(), "--unset") {
+					t.Fatalf("%s with %s: expected remediation guidance in error, got %q", op, key, err.Error())
+				}
+			}
+
+			assertBlocked("CheckRepoLocalConfig()", CheckRepoLocalConfig(repo))
 			writeFile(t, filepath.Join(repo, "STYLE.md"), "# Style\n\n- Updated.\n")
-			if committed, err := CommitFiles(repo, []string{"STYLE.md"}, "update"); err == nil || committed || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
-				t.Fatalf("CommitFiles() with %s: expected unsafe config error, got committed=%v err=%v", key, committed, err)
+			committed, err := CommitFiles(repo, []string{"STYLE.md"}, "update")
+			if committed {
+				t.Fatalf("CommitFiles() with %s: expected committed=false", key)
 			}
+			assertBlocked("CommitFiles()", err)
+			assertBlocked("Push()", Push(repo))
+			assertBlocked("SwitchBranch()", SwitchBranch(repo, "main"))
+			_, pullErr := PullWithSummary(repo, true)
+			assertBlocked("PullWithSummary()", pullErr)
+
 			if _, statErr := os.Stat(marker); statErr == nil {
 				t.Fatalf("unsafe config %s executed: marker %s exists", key, marker)
 			}
@@ -317,6 +361,9 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 
 		if _, err := RepoRoot(repo); err != nil {
 			t.Fatalf("RepoRoot() unexpectedly rejected global config: %v", err)
+		}
+		if err := CheckRepoLocalConfig(repo); err != nil {
+			t.Fatalf("CheckRepoLocalConfig() unexpectedly rejected global config: %v", err)
 		}
 	})
 }
@@ -484,6 +531,213 @@ func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
 		data, exists, err := ReadExcludeFile(wtDir)
 		if err != nil || !exists || string(data) != ".relic/memory.md\n" {
 			t.Fatalf("ReadExcludeFile() = (%q, %v, %v), want (.relic/memory.md\\n, true, nil)", string(data), exists, err)
+		}
+	})
+}
+
+func TestPureGoInspection_MetadataPackedRefsAndEdgeCases(t *testing.T) {
+	repo := t.TempDir()
+	runTestGit(t, repo, "init", "-b", "feature/pure-go")
+	runTestGit(t, repo, "config", "user.email", "test@example.com")
+	runTestGit(t, repo, "config", "user.name", "Test User")
+	runTestGit(t, repo, "remote", "add", "origin", "https://github.com/example/relic-test.git")
+
+	// Unborn branch: CurrentBranch works, HeadCommit is empty.
+	if got := CurrentBranch(repo); got != "feature/pure-go" {
+		t.Fatalf("unborn CurrentBranch() = %q, want feature/pure-go", got)
+	}
+	if got := HeadCommit(repo); got != "" {
+		t.Fatalf("unborn HeadCommit() = %q, want empty", got)
+	}
+	if got := OriginURL(repo); got != "https://github.com/example/relic-test.git" {
+		t.Fatalf("OriginURL() = %q, want https://github.com/example/relic-test.git", got)
+	}
+
+	// Inside .git directory itself is not inside a working tree.
+	if IsGitRepo(filepath.Join(repo, ".git")) {
+		t.Fatal("expected IsGitRepo(.git) = false")
+	}
+
+	// Commit and verify loose ref + subdirectory discovery.
+	subDir := filepath.Join(repo, "pkg", "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(subDir, "file.txt"), "hello\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "init")
+
+	realRepo, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRoot, err := RepoRoot(subDir)
+	if err != nil || filepath.Clean(gotRoot) != filepath.Clean(realRepo) {
+		t.Fatalf("RepoRoot(subDir) = (%q, %v), want %q", gotRoot, err, realRepo)
+	}
+	looseSHA := HeadCommit(subDir)
+	if len(looseSHA) != 7 {
+		t.Fatalf("HeadCommit(subDir) = %q, want 7-char short SHA", looseSHA)
+	}
+
+	// Pack refs so loose ref file is removed, and verify packed-refs resolution.
+	runTestGit(t, repo, "pack-refs", "--all")
+	if _, err := os.Stat(filepath.Join(repo, ".git", "refs", "heads", "feature", "pure-go")); !os.IsNotExist(err) {
+		t.Fatalf("expected loose ref to be removed by pack-refs, stat err=%v", err)
+	}
+	if packedSHA := HeadCommit(subDir); packedSHA != looseSHA {
+		t.Fatalf("HeadCommit() from packed-refs = %q, want %q", packedSHA, looseSHA)
+	}
+
+	// Reftable-style invalid HEAD must fall back gracefully without breaking exclude updates.
+	writeFile(t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/.invalid\n")
+	if !IsGitRepo(repo) {
+		t.Fatal("expected IsGitRepo=true on reftable-style HEAD")
+	}
+	if got := CurrentBranch(repo); got != "" {
+		t.Fatalf("expected empty CurrentBranch on .invalid HEAD, got %q", got)
+	}
+	if got := HeadCommit(repo); got != "" {
+		t.Fatalf("expected empty HeadCommit on .invalid HEAD, got %q", got)
+	}
+	if err := WriteExcludeFile(repo, []byte("AGENTS.md\n")); err != nil {
+		t.Fatalf("WriteExcludeFile() failed on .invalid HEAD: %v", err)
+	}
+}
+
+func TestExcludeFile_Submodules(t *testing.T) {
+	// Create a bare remote for the submodule.
+	subRemote := filepath.Join(t.TempDir(), "sub-remote.git")
+	runTestGit(t, "", "init", "--bare", subRemote)
+
+	subSeed := filepath.Join(t.TempDir(), "sub-seed")
+	runTestGit(t, "", "clone", subRemote, subSeed)
+	runTestGit(t, subSeed, "config", "user.email", "test@example.com")
+	runTestGit(t, subSeed, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(subSeed, "lib.txt"), "submodule\n")
+	runTestGit(t, subSeed, "add", "lib.txt")
+	runTestGit(t, subSeed, "commit", "-m", "sub init")
+	runTestGit(t, subSeed, "push", "-u", "origin", "HEAD")
+
+	// Create superproject and add the submodule.
+	superRepo := filepath.Join(t.TempDir(), "super")
+	runTestGit(t, "", "init", superRepo)
+	runTestGit(t, superRepo, "config", "user.email", "test@example.com")
+	runTestGit(t, superRepo, "config", "user.name", "Test User")
+	writeFile(t, filepath.Join(superRepo, "README.md"), "# Super\n")
+	runTestGit(t, superRepo, "add", "README.md")
+	runTestGit(t, superRepo, "commit", "-m", "super init")
+	runTestGit(t, superRepo, "-c", "protocol.file.allow=always", "submodule", "add", subRemote, "libs/sub")
+	runTestGit(t, superRepo, "commit", "-m", "add submodule")
+
+	subDir := filepath.Join(superRepo, "libs", "sub")
+	subNested := filepath.Join(subDir, "src")
+	if err := os.MkdirAll(subNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realSuper, err := filepath.EvalSymlinks(superRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realSub, err := filepath.EvalSymlinks(subDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !IsGitRepo(subDir) || !IsGitRepo(subNested) {
+		t.Fatal("expected IsGitRepo=true inside submodule")
+	}
+	gotRoot, err := RepoRoot(subNested)
+	if err != nil || filepath.Clean(gotRoot) != filepath.Clean(realSub) {
+		t.Fatalf("RepoRoot(subNested) = (%q, %v), want %q", gotRoot, err, realSub)
+	}
+	if got := CurrentBranch(subDir); got == "" {
+		t.Fatal("expected non-empty CurrentBranch in submodule")
+	}
+	if got := HeadCommit(subDir); got == "" {
+		t.Fatal("expected non-empty HeadCommit in submodule")
+	}
+	if got := OriginURL(subDir); got == "" {
+		t.Fatal("expected non-empty OriginURL in submodule")
+	}
+
+	wantExclude := filepath.Join(realSuper, ".git", "modules", "libs", "sub", "info", "exclude")
+	excludePath, err := ExcludeFile(subDir)
+	if err != nil {
+		t.Fatalf("ExcludeFile(subDir) error: %v", err)
+	}
+	if filepath.Clean(excludePath) != filepath.Clean(wantExclude) {
+		t.Fatalf("ExcludeFile(subDir) = %q, want %q", excludePath, wantExclude)
+	}
+
+	if err := WriteExcludeFile(subDir, []byte("AGENTS.md\n.relic/memory.md\n")); err != nil {
+		t.Fatalf("WriteExcludeFile(subDir) error: %v", err)
+	}
+	data, exists, err := ReadExcludeFile(subDir)
+	if err != nil || !exists || string(data) != "AGENTS.md\n.relic/memory.md\n" {
+		t.Fatalf("ReadExcludeFile(subDir) = (%q, %v, %v)", string(data), exists, err)
+	}
+
+	// Superproject's own exclude file must remain untouched.
+	superData, _, err := ReadExcludeFile(superRepo)
+	if err != nil {
+		t.Fatalf("ReadExcludeFile(superRepo) error: %v", err)
+	}
+	if strings.Contains(string(superData), ".relic/memory.md") {
+		t.Fatalf("superproject exclude was unexpectedly modified: %q", string(superData))
+	}
+
+	t.Run("rejects submodule with mismatched core.worktree", func(t *testing.T) {
+		fakeSuper := t.TempDir()
+		runTestGit(t, fakeSuper, "init")
+		modGitDir := filepath.Join(fakeSuper, ".git", "modules", "fake")
+		if err := os.MkdirAll(modGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		otherDir := filepath.Join(fakeSuper, "other")
+		if err := os.MkdirAll(otherDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(modGitDir, "config"), "[core]\n\tworktree = ../../../other\n")
+		fakeSub := filepath.Join(fakeSuper, "fake")
+		if err := os.MkdirAll(fakeSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(fakeSub, ".git"), "gitdir: ../.git/modules/fake\n")
+
+		if _, err := ExcludeFile(fakeSub); err == nil {
+			t.Fatal("expected ExcludeFile() to reject submodule with mismatched core.worktree")
+		}
+	})
+
+	t.Run("rejects submodule with symlinked modules component", func(t *testing.T) {
+		fakeSuper := t.TempDir()
+		runTestGit(t, fakeSuper, "init")
+		outsideMod := filepath.Join(t.TempDir(), "outside-mod")
+		if err := os.MkdirAll(outsideMod, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeSub := filepath.Join(fakeSuper, "sub")
+		if err := os.MkdirAll(fakeSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realFakeSub, err := filepath.EvalSymlinks(fakeSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(outsideMod, "config"), "[core]\n\tworktree = "+realFakeSub+"\n")
+		modulesDir := filepath.Join(fakeSuper, ".git", "modules")
+		if err := os.MkdirAll(modulesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideMod, filepath.Join(modulesDir, "sub")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		writeFile(t, filepath.Join(fakeSub, ".git"), "gitdir: ../.git/modules/sub\n")
+
+		if _, err := ExcludeFile(fakeSub); err == nil {
+			t.Fatal("expected ExcludeFile() to reject symlinked submodule gitdir")
 		}
 	})
 }

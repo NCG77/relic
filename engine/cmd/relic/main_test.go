@@ -1233,3 +1233,272 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_BlockedLocalGitConfig_SyncHandoffStatusPushAndProject(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	// Create a bare remote and a local brain repo with blocked local core.sshCommand.
+	brainRemote := filepath.Join(t.TempDir(), "brain-remote.git")
+	if out, err := exec.Command("git", "init", "--bare", brainRemote).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	brainDir := filepath.Join(t.TempDir(), "my-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr = %s", code, stderr.String())
+	}
+	initGitRepo(t, brainDir)
+	for _, args := range [][]string{
+		{"remote", "add", "origin", brainRemote},
+		{"push", "-u", "origin", "HEAD"},
+	} {
+		cmdArgs := append([]string{"-C", brainDir}, args...)
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	markerDir := t.TempDir()
+	brainMarker := filepath.Join(markerDir, "brain-ssh.marker")
+	projSSHMarker := filepath.Join(markerDir, "proj-ssh.marker")
+	projLFSMarker := filepath.Join(markerDir, "proj-lfs.marker")
+	markerCmd := func(marker string) string {
+		return "sh -c 'printf EXECUTED > \"" + filepath.ToSlash(marker) + "\"'"
+	}
+
+	if out, err := exec.Command("git", "-C", brainDir, "config", "core.sshCommand", markerCmd(brainMarker)).CombinedOutput(); err != nil {
+		t.Fatalf("git config brain core.sshCommand failed: %v\n%s", err, string(out))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use exit code = %d, stderr = %s", code, stderr.String())
+	}
+
+	// 1. relic status must display Branch, Git origin, Pinned at, and policy restriction note.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status exit code = %d, stderr = %s", code, stderr.String())
+	}
+	statusOut := stdout.String()
+	for _, want := range []string{"Branch:", "Git origin:", "Pinned at:", "Git policy:", "core.sshcommand"} {
+		if !strings.Contains(strings.ToLower(statusOut), strings.ToLower(want)) {
+			t.Fatalf("expected %q in relic status output, got:\n%s", want, statusOut)
+		}
+	}
+
+	// 2. relic push must exit 1 with typed config policy error and remediation steps (not "is not a git repository").
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"push"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected relic push to fail on blocked local config, stdout=%q", stdout.String())
+	}
+	pushErr := stderr.String()
+	if strings.Contains(pushErr, "is not a git repository") {
+		t.Fatalf("relic push printed false non-repository error: %s", pushErr)
+	}
+	for _, want := range []string{"unsafe repo-local git config key", "core.sshcommand", "--global", "--unset"} {
+		if !strings.Contains(strings.ToLower(pushErr), strings.ToLower(want)) {
+			t.Fatalf("expected %q in relic push stderr, got: %s", want, pushErr)
+		}
+	}
+
+	// 3. relic project style add --push must exit 1 with typed config policy error and remediation steps.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"project", "style", "add", "--project", "demo", "--push", "Keep handlers small."}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected relic project style add --push to fail on blocked local config, stdout=%q", stdout.String())
+	}
+	projPushErr := stderr.String()
+	if strings.Contains(projPushErr, "is not a git repository") {
+		t.Fatalf("relic project --push printed false non-repository error: %s", projPushErr)
+	}
+	for _, want := range []string{"unsafe repo-local git config key", "core.sshcommand", "--global", "--unset"} {
+		if !strings.Contains(strings.ToLower(projPushErr), strings.ToLower(want)) {
+			t.Fatalf("expected %q in relic project --push stderr, got: %s", want, projPushErr)
+		}
+	}
+
+	// 4. relic use <brainDir> --branch main must fail with config policy error instead of silently skipping.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir, "--branch", "main"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected relic use --branch to fail on blocked local config, stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "unsafe repo-local git config key") {
+		t.Fatalf("expected config policy error on relic use --branch, got: %s", stderr.String())
+	}
+
+	// 5. Project repo with local core.sshCommand and filter.lfs.clean:
+	// sync --project --exclude, handoff save, and unsync --project must all succeed cleanly.
+	projectDir := t.TempDir()
+	writeCLIFile(t, filepath.Join(projectDir, "README.md"), "# Project\n")
+	initGitRepo(t, projectDir)
+	for _, kv := range [][2]string{
+		{"core.sshCommand", markerCmd(projSSHMarker)},
+		{"filter.lfs.clean", markerCmd(projLFSMarker)},
+	} {
+		if out, err := exec.Command("git", "-C", projectDir, "config", kv[0], kv[1]).CombinedOutput(); err != nil {
+			t.Fatalf("git config %s failed: %v\n%s", kv[0], err, string(out))
+		}
+	}
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --project --exclude exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Excluded ") {
+		t.Fatalf("expected exclude confirmation in sync output, got: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--goal", "Verify blocked config"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save exit code = %d, stderr = %s", code, stderr.String())
+	}
+	memData, err := os.ReadFile(filepath.Join(projectDir, ".relic", "memory.md"))
+	if err != nil {
+		t.Fatalf("read .relic/memory.md: %v", err)
+	}
+	if !strings.Contains(string(memData), "Branch:") {
+		t.Fatalf("expected Branch metadata in .relic/memory.md, got:\n%s", string(memData))
+	}
+
+	// git status must be completely clean (no leaked Relic files or memory.md).
+	statusBytes, err := exec.Command("git", "-C", projectDir, "status", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status failed: %v\n%s", err, string(statusBytes))
+	}
+	if strings.TrimSpace(string(statusBytes)) != "" {
+		t.Fatalf("expected clean git status after sync --exclude and handoff save, got:\n%s", string(statusBytes))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unsync", "--project"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unsync --project exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "cleaned Relic entries") {
+		t.Fatalf("expected exclude cleanup message from unsync, got: %s", stdout.String())
+	}
+
+	// Zero repo-local executable Git config commands must have executed.
+	for _, marker := range []string{brainMarker, projSSHMarker, projLFSMarker} {
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatalf("repo-local config command unexpectedly executed: marker %s exists", marker)
+		}
+	}
+}
+
+func TestCLI_Submodule_SyncExcludeAndHandoff(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainDir := filepath.Join(t.TempDir(), "my-brain")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init exit code = %d, stderr = %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use exit code = %d, stderr = %s", code, stderr.String())
+	}
+
+	// Set up a superproject with a real Git submodule.
+	subRemote := filepath.Join(t.TempDir(), "sub-remote.git")
+	if out, err := exec.Command("git", "init", "--bare", subRemote).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+	subSeed := filepath.Join(t.TempDir(), "sub-seed")
+	if out, err := exec.Command("git", "clone", subRemote, subSeed).CombinedOutput(); err != nil {
+		t.Fatalf("git clone failed: %v\n%s", err, string(out))
+	}
+	for _, args := range [][]string{
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test User"},
+	} {
+		cmdArgs := append([]string{"-C", subSeed}, args...)
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	writeCLIFile(t, filepath.Join(subSeed, "README.md"), "# Submodule\n")
+	for _, args := range [][]string{
+		{"add", "README.md"},
+		{"commit", "-m", "sub init"},
+		{"push", "-u", "origin", "HEAD"},
+	} {
+		cmdArgs := append([]string{"-C", subSeed}, args...)
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	superRepo := filepath.Join(t.TempDir(), "super")
+	writeCLIFile(t, filepath.Join(superRepo, "README.md"), "# Super\n")
+	initGitRepo(t, superRepo)
+	for _, args := range [][]string{
+		{"-c", "protocol.file.allow=always", "submodule", "add", subRemote, "vendor/sub"},
+		{"commit", "-m", "add submodule"},
+	} {
+		cmdArgs := append([]string{"-C", superRepo}, args...)
+		if out, err := exec.Command("git", cmdArgs...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	subDir := filepath.Join(superRepo, "vendor", "sub")
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(subDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--exclude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --project --exclude in submodule exit code = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Excluded ") {
+		t.Fatalf("expected exclude confirmation in submodule, got: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"handoff", "save", "--goal", "Submodule handoff"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("handoff save in submodule exit code = %d, stderr = %s", code, stderr.String())
+	}
+
+	subExcludePath := filepath.Join(superRepo, ".git", "modules", "vendor", "sub", "info", "exclude")
+	excludeData, err := os.ReadFile(subExcludePath)
+	if err != nil {
+		t.Fatalf("expected submodule exclude file at %s: %v", subExcludePath, err)
+	}
+	if !strings.Contains(string(excludeData), ".relic/memory.md") || !strings.Contains(string(excludeData), "AGENTS.md") {
+		t.Fatalf("submodule exclude missing expected entries:\n%s", string(excludeData))
+	}
+
+	statusBytes, err := exec.Command("git", "-C", subDir, "status", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status in submodule failed: %v\n%s", err, string(statusBytes))
+	}
+	if strings.TrimSpace(string(statusBytes)) != "" {
+		t.Fatalf("expected clean git status in submodule, got:\n%s", string(statusBytes))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"unsync", "--project"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unsync --project in submodule exit code = %d, stderr = %s", code, stderr.String())
+	}
+}

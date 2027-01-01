@@ -2,12 +2,37 @@ package gitops
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 )
+
+// UnsafeRepoConfigError is returned when a repository's local or worktree Git
+// configuration defines an executable config key that Relic refuses to run.
+type UnsafeRepoConfigError struct {
+	Key   string
+	Scope string
+}
+
+func (e *UnsafeRepoConfigError) Error() string {
+	scope := strings.TrimSpace(e.Scope)
+	if scope == "" {
+		scope = "local"
+	}
+	unsetFlag := "--local"
+	if scope == "worktree" {
+		unsetFlag = "--worktree"
+	}
+	return fmt.Sprintf(
+		"unsafe repo-local git config key %q (in %s config) is not allowed; move this setting to your global ~/.gitconfig (`git config --global %s <value>`) or unset it locally (`git config %s --unset %s`)",
+		e.Key, scope, e.Key, unsetFlag, e.Key,
+	)
+}
+
+var errNotGitRepo = errors.New("not a git repository")
 
 var safeGitConfigArgs = []string{
 	"-c", "core.hooksPath=",
@@ -88,10 +113,17 @@ func validateRepoLocalConfig(dir string) error {
 			continue
 		}
 		if isUnsafeRepoLocalConfigKey(key) {
-			return fmt.Errorf("unsafe repo-local git config key %q is not allowed", key)
+			return &UnsafeRepoConfigError{Key: key, Scope: scope}
 		}
 	}
 	return nil
+}
+
+// CheckRepoLocalConfig checks whether dir's repo-local or worktree Git config
+// contains any blocked executable config keys, returning an *UnsafeRepoConfigError
+// if one is found.
+func CheckRepoLocalConfig(dir string) error {
+	return validateRepoLocalConfig(dir)
 }
 
 func runGit(dir string, args ...string) (string, error) {
@@ -126,15 +158,35 @@ type PullResult struct {
 	DiffStat  string
 }
 
-// IsGitRepo reports whether dir is inside a Git working tree.
+// IsGitRepo reports whether dir is inside a Git working tree using pure-Go
+// filesystem inspection without executing git.
 func IsGitRepo(dir string) bool {
-	out, err := runGit(dir, "rev-parse", "--is-inside-work-tree")
-	return err == nil && out == "true"
+	_, dotGit, info, err := findDotGit(dir)
+	if err != nil {
+		return false
+	}
+	if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+	if info.Mode().IsRegular() && info.Size() <= maxGitFileBytes {
+		raw, readErr := os.ReadFile(dotGit)
+		if readErr != nil {
+			return false
+		}
+		firstLine, _, _ := strings.Cut(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		return strings.HasPrefix(firstLine, "gitdir:") && strings.TrimSpace(strings.TrimPrefix(firstLine, "gitdir:")) != ""
+	}
+	return false
 }
 
-// RepoRoot returns the top-level working tree directory for dir.
+// RepoRoot returns the top-level working tree directory for dir using pure-Go
+// filesystem inspection without executing git.
 func RepoRoot(dir string) (string, error) {
-	return runGit(dir, "rev-parse", "--show-toplevel")
+	layout, err := resolveValidatedRepoLayout(dir)
+	if err != nil {
+		return "", err
+	}
+	return layout.root, nil
 }
 
 const maxGitFileBytes = 1 << 20
@@ -227,73 +279,120 @@ func WriteExcludeFile(dir string, content []byte) error {
 	return nil
 }
 
-func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath string, err error) {
-	repoRoot, err := RepoRoot(dir)
-	if err != nil {
-		return "", "", "", err
-	}
-	realRepoRoot, err := filepath.EvalSymlinks(repoRoot)
-	if err != nil {
-		return "", "", "", fmt.Errorf("resolve repository root: %w", err)
-	}
-	realRepoRoot = filepath.Clean(realRepoRoot)
+type repoLayout struct {
+	root          string
+	gitDir        string
+	commonGitDir  string
+	excludeGitDir string
+}
 
-	dotGit := filepath.Join(realRepoRoot, ".git")
-	dotGitInfo, err := os.Lstat(dotGit)
+func findDotGit(dir string) (realRoot, dotGit string, dotGitInfo os.FileInfo, err error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", "", nil, errNotGitRepo
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return "", "", "", fmt.Errorf("inspect .git entry: %w", err)
+		return "", "", nil, fmt.Errorf("resolve path: %w", err)
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", "", nil, err
+	}
+	realDir = filepath.Clean(realDir)
+	dirInfo, err := os.Stat(realDir)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !dirInfo.IsDir() {
+		return "", "", nil, errNotGitRepo
+	}
+
+	cur := realDir
+	for {
+		candidate := filepath.Join(cur, ".git")
+		info, lstatErr := os.Lstat(candidate)
+		if lstatErr == nil {
+			if realDir == candidate || strings.HasPrefix(realDir, candidate+string(os.PathSeparator)) {
+				return "", "", nil, errNotGitRepo
+			}
+			return cur, candidate, info, nil
+		}
+		if !os.IsNotExist(lstatErr) {
+			return "", "", nil, fmt.Errorf("inspect .git entry: %w", lstatErr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", nil, errNotGitRepo
+		}
+		cur = parent
+	}
+}
+
+func resolveValidatedRepoLayout(dir string) (repoLayout, error) {
+	realRepoRoot, dotGit, dotGitInfo, err := findDotGit(dir)
+	if err != nil {
+		return repoLayout{}, err
 	}
 	if dotGitInfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", "", fmt.Errorf("refusing to use symlinked .git path")
+		return repoLayout{}, fmt.Errorf("refusing to use symlinked .git path")
 	}
 
-	var commonGitDir string
 	switch {
 	case dotGitInfo.IsDir():
 		realDotGit, evalErr := filepath.EvalSymlinks(dotGit)
 		if evalErr != nil {
-			return "", "", "", fmt.Errorf("resolve .git directory: %w", evalErr)
+			return repoLayout{}, fmt.Errorf("resolve .git directory: %w", evalErr)
 		}
 		if filepath.Clean(realDotGit) != dotGit {
-			return "", "", "", fmt.Errorf("refusing to use .git directory outside repository root")
+			return repoLayout{}, fmt.Errorf("refusing to use .git directory outside repository root")
 		}
-		commonGitDir = dotGit
+		return repoLayout{
+			root:          realRepoRoot,
+			gitDir:        dotGit,
+			commonGitDir:  dotGit,
+			excludeGitDir: dotGit,
+		}, nil
 	case dotGitInfo.Mode().IsRegular():
-		commonGitDir, err = resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit, dotGitInfo)
-		if err != nil {
-			return "", "", "", err
-		}
+		return resolveVerifiedGitFile(realRepoRoot, dotGit, dotGitInfo)
 	default:
-		return "", "", "", fmt.Errorf("unsupported .git entry type")
+		return repoLayout{}, fmt.Errorf("unsupported .git entry type")
+	}
+}
+
+func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath string, err error) {
+	layout, err := resolveValidatedRepoLayout(dir)
+	if err != nil {
+		return "", "", "", err
 	}
 
-	infoDir = filepath.Join(commonGitDir, "info")
+	excludeGitDir := layout.excludeGitDir
+	infoDir = filepath.Join(excludeGitDir, "info")
 	excludePath = filepath.Join(infoDir, "exclude")
 
-	if err := validateInfoDirIfPresent(commonGitDir, infoDir); err != nil {
+	if err := validateInfoDirIfPresent(excludeGitDir, infoDir); err != nil {
 		return "", "", "", err
 	}
 	if err := validateExcludeLeaf(infoDir, excludePath); err != nil {
 		return "", "", "", err
 	}
-	return commonGitDir, infoDir, excludePath, nil
+	return excludeGitDir, infoDir, excludePath, nil
 }
 
-func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os.FileInfo) (string, error) {
+func resolveVerifiedGitFile(realRepoRoot, dotGit string, dotGitInfo os.FileInfo) (repoLayout, error) {
 	if dotGitInfo.Size() > maxGitFileBytes {
-		return "", fmt.Errorf("invalid .git file: exceeds maximum size")
+		return repoLayout{}, fmt.Errorf("invalid .git file: exceeds maximum size")
 	}
 	raw, err := os.ReadFile(dotGit)
 	if err != nil {
-		return "", fmt.Errorf("read .git file: %w", err)
+		return repoLayout{}, fmt.Errorf("read .git file: %w", err)
 	}
 	firstLine, _, _ := strings.Cut(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	if !strings.HasPrefix(firstLine, "gitdir:") {
-		return "", fmt.Errorf("invalid .git file: missing gitdir prefix")
+		return repoLayout{}, fmt.Errorf("invalid .git file: missing gitdir prefix")
 	}
 	rawGitDir := strings.TrimSpace(strings.TrimPrefix(firstLine, "gitdir:"))
 	if rawGitDir == "" {
-		return "", fmt.Errorf("invalid .git file: empty gitdir")
+		return repoLayout{}, fmt.Errorf("invalid .git file: empty gitdir")
 	}
 
 	gitDir := rawGitDir
@@ -304,53 +403,44 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 
 	gitDirInfo, err := os.Lstat(gitDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect worktree gitdir: %w", err)
+		return repoLayout{}, fmt.Errorf("inspect gitdir: %w", err)
 	}
 	if gitDirInfo.Mode()&os.ModeSymlink != 0 || !gitDirInfo.IsDir() {
-		return "", fmt.Errorf("refusing to use invalid or symlinked gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use invalid or symlinked gitdir")
 	}
 
+	if _, statErr := os.Lstat(filepath.Join(gitDir, "commondir")); statErr == nil {
+		return resolveVerifiedWorktreeLayout(realRepoRoot, dotGit, gitDir)
+	}
+	return resolveVerifiedSubmoduleLayout(realRepoRoot, gitDir)
+}
+
+func resolveVerifiedWorktreeLayout(realRepoRoot, dotGit, gitDir string) (repoLayout, error) {
 	// Verify that <gitdir>/gitdir exists as a regular non-symlink file and points back to <realRepoRoot>/.git.
-	backRefPath := filepath.Join(gitDir, "gitdir")
-	backRefInfo, err := os.Lstat(backRefPath)
+	backRefRaw, err := readSafeGitFile(filepath.Join(gitDir, "gitdir"))
 	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	if backRefInfo.Mode()&os.ModeSymlink != 0 || !backRefInfo.Mode().IsRegular() || backRefInfo.Size() > maxGitFileBytes {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	backRefRaw, err := os.ReadFile(backRefPath)
-	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 	backRef := strings.TrimSpace(strings.ReplaceAll(string(backRefRaw), "\r\n", "\n"))
 	if backRef == "" {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 	if !filepath.IsAbs(backRef) {
 		backRef = filepath.Join(gitDir, backRef)
 	}
 	resolvedBackRef, err := filepath.EvalSymlinks(filepath.Clean(backRef))
 	if err != nil || filepath.Clean(resolvedBackRef) != dotGit {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 
 	// Resolve common git dir via <gitdir>/commondir and verify no symlinked components.
-	commonRefPath := filepath.Join(gitDir, "commondir")
-	commonRefInfo, err := os.Lstat(commonRefPath)
+	commonRefRaw, err := readSafeGitFile(filepath.Join(gitDir, "commondir"))
 	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	if commonRefInfo.Mode()&os.ModeSymlink != 0 || !commonRefInfo.Mode().IsRegular() || commonRefInfo.Size() > maxGitFileBytes {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	commonRefRaw, err := os.ReadFile(commonRefPath)
-	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 	rawCommonDir := strings.TrimSpace(strings.ReplaceAll(string(commonRefRaw), "\r\n", "\n"))
 	if rawCommonDir == "" {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 	commonDir := rawCommonDir
 	if !filepath.IsAbs(commonDir) {
@@ -360,31 +450,31 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 
 	commonDirInfo, err := os.Lstat(commonDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect worktree common gitdir: %w", err)
+		return repoLayout{}, fmt.Errorf("inspect worktree common gitdir: %w", err)
 	}
 	if commonDirInfo.Mode()&os.ModeSymlink != 0 || !commonDirInfo.IsDir() {
-		return "", fmt.Errorf("refusing to use symlinked or invalid common gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use symlinked or invalid common gitdir")
 	}
 
 	realCommonDir, err := filepath.EvalSymlinks(commonDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve worktree common gitdir: %w", err)
+		return repoLayout{}, fmt.Errorf("resolve worktree common gitdir: %w", err)
 	}
 	realCommonDir = filepath.Clean(realCommonDir)
 
 	realGitDir, err := filepath.EvalSymlinks(gitDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve worktree gitdir: %w", err)
+		return repoLayout{}, fmt.Errorf("resolve worktree gitdir: %w", err)
 	}
 	realGitDir = filepath.Clean(realGitDir)
 
 	rel, err := filepath.Rel(realCommonDir, realGitDir)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 	relParts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(relParts) < 2 || relParts[0] != "worktrees" {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
 	}
 
 	// Verify no symlink exists on any path component between commonDir and gitDir.
@@ -393,14 +483,158 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 		cur = filepath.Join(cur, part)
 		info, lstatErr := os.Lstat(cur)
 		if lstatErr != nil {
-			return "", fmt.Errorf("inspect worktree gitdir component: %w", lstatErr)
+			return repoLayout{}, fmt.Errorf("inspect worktree gitdir component: %w", lstatErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", fmt.Errorf("refusing to use symlinked worktree gitdir path")
+			return repoLayout{}, fmt.Errorf("refusing to use symlinked worktree gitdir path")
 		}
 	}
 
-	return realCommonDir, nil
+	return repoLayout{
+		root:          realRepoRoot,
+		gitDir:        realGitDir,
+		commonGitDir:  realCommonDir,
+		excludeGitDir: realCommonDir,
+	}, nil
+}
+
+func resolveVerifiedSubmoduleLayout(realRepoRoot, gitDir string) (repoLayout, error) {
+	// Locate the enclosing superproject .git directory for <super>/.git/modules/...
+	// (or <super>/.git/worktrees/<wt>/modules/...).
+	superDotGit := ""
+	cur := filepath.Dir(gitDir)
+	for {
+		if filepath.Base(cur) == ".git" {
+			superDotGit = cur
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if superDotGit == "" {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+
+	superInfo, err := os.Lstat(superDotGit)
+	if err != nil || superInfo.Mode()&os.ModeSymlink != 0 || !superInfo.IsDir() {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+
+	realSuperDotGit, err := filepath.EvalSymlinks(superDotGit)
+	if err != nil {
+		return repoLayout{}, fmt.Errorf("resolve superproject gitdir: %w", err)
+	}
+	realSuperDotGit = filepath.Clean(realSuperDotGit)
+
+	realGitDir, err := filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		return repoLayout{}, fmt.Errorf("resolve submodule gitdir: %w", err)
+	}
+	realGitDir = filepath.Clean(realGitDir)
+
+	rel, err := filepath.Rel(realSuperDotGit, realGitDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	relParts := strings.Split(filepath.ToSlash(rel), "/")
+	isStandardModule := len(relParts) >= 2 && relParts[0] == "modules"
+	isWorktreeModule := len(relParts) >= 4 && relParts[0] == "worktrees" && relParts[2] == "modules"
+	if !isStandardModule && !isWorktreeModule {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+
+	// Verify no symlink exists on any path component between superDotGit and gitDir.
+	walkCur := superDotGit
+	for _, part := range relParts {
+		walkCur = filepath.Join(walkCur, part)
+		info, lstatErr := os.Lstat(walkCur)
+		if lstatErr != nil {
+			return repoLayout{}, fmt.Errorf("inspect submodule gitdir component: %w", lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return repoLayout{}, fmt.Errorf("refusing to use symlinked submodule gitdir path")
+		}
+	}
+
+	// Verify <gitDir>/config exists as a regular non-symlink file and its core.worktree
+	// resolves back to realRepoRoot.
+	cfgRaw, err := readSafeGitFile(filepath.Join(realGitDir, "config"))
+	if err != nil {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	worktreeVal, ok := parseGitConfigValue(string(cfgRaw), "core", "", "worktree")
+	if !ok || strings.TrimSpace(worktreeVal) == "" {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	worktreePath := worktreeVal
+	if !filepath.IsAbs(worktreePath) {
+		worktreePath = filepath.Join(realGitDir, worktreePath)
+	}
+	resolvedWorktree, err := filepath.EvalSymlinks(filepath.Clean(worktreePath))
+	if err != nil || filepath.Clean(resolvedWorktree) != realRepoRoot {
+		return repoLayout{}, fmt.Errorf("refusing to use unverified external gitdir")
+	}
+
+	return repoLayout{
+		root:          realRepoRoot,
+		gitDir:        realGitDir,
+		commonGitDir:  realGitDir,
+		excludeGitDir: realGitDir,
+	}, nil
+}
+
+func readSafeGitFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to read symlinked git metadata file")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular git metadata file")
+	}
+	if info.Size() > maxGitFileBytes {
+		return nil, fmt.Errorf("git metadata file exceeds maximum size")
+	}
+	return os.ReadFile(path)
+}
+
+func readSafeGitRelFile(baseDir, slashRelPath string) ([]byte, bool, error) {
+	if slashRelPath == "" || strings.HasPrefix(slashRelPath, "/") || strings.ContainsRune(slashRelPath, '\x00') {
+		return nil, false, fmt.Errorf("invalid relative git path")
+	}
+	parts := strings.Split(slashRelPath, "/")
+	cur := filepath.Clean(baseDir)
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, '\\') {
+			return nil, false, fmt.Errorf("invalid relative git path")
+		}
+		cur = filepath.Join(cur, part)
+		if i < len(parts)-1 {
+			info, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return nil, false, nil
+				}
+				return nil, false, err
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, false, fmt.Errorf("refusing to traverse symlinked or non-directory git path")
+			}
+		}
+	}
+	data, err := readSafeGitFile(cur)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return data, true, nil
 }
 
 func validateInfoDirIfPresent(gitDir, infoDir string) error {
@@ -476,29 +710,296 @@ func validateExcludeLeaf(infoDir, excludePath string) error {
 	return nil
 }
 
-// OriginURL returns the remote origin URL of dir, or an empty string if unset.
+// OriginURL returns the remote origin URL of dir using pure-Go Git config parsing,
+// or an empty string if unset or unavailable.
 func OriginURL(dir string) string {
-	out, err := runGit(dir, "remote", "get-url", "origin")
+	layout, err := resolveValidatedRepoLayout(dir)
 	if err != nil {
 		return ""
 	}
-	return out
+	cfgRaw, err := readSafeGitFile(filepath.Join(layout.commonGitDir, "config"))
+	if err != nil {
+		return ""
+	}
+	val, ok := parseGitConfigValue(string(cfgRaw), "remote", "origin", "url")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(val)
 }
 
-// CurrentBranch returns the active branch name of dir, or an empty string if detached/unknown.
+// CurrentBranch returns the active branch name of dir using pure-Go HEAD inspection,
+// or an empty string if detached, unborn/reftable-invalid, or unavailable.
 func CurrentBranch(dir string) string {
-	out, err := runGit(dir, "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil || out == "HEAD" {
-		return ""
-	}
-	return out
-}
-
-// HeadCommit returns the short SHA of HEAD in dir, or an empty string if unavailable.
-func HeadCommit(dir string) string {
-	out, err := runGit(dir, "rev-parse", "--short", "HEAD")
+	layout, err := resolveValidatedRepoLayout(dir)
 	if err != nil {
 		return ""
+	}
+	headRaw, err := readSafeGitFile(filepath.Join(layout.gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(strings.ReplaceAll(string(headRaw), "\r\n", "\n"))
+	if !strings.HasPrefix(head, "ref:") {
+		return ""
+	}
+	refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	if !strings.HasPrefix(refName, "refs/heads/") {
+		return ""
+	}
+	branch := strings.TrimPrefix(refName, "refs/heads/")
+	if branch == "" || branch == ".invalid" {
+		return ""
+	}
+	return branch
+}
+
+// HeadCommit returns the short SHA of HEAD in dir using pure-Go ref inspection,
+// or an empty string if unavailable.
+func HeadCommit(dir string) string {
+	layout, err := resolveValidatedRepoLayout(dir)
+	if err != nil {
+		return ""
+	}
+	headRaw, err := readSafeGitFile(filepath.Join(layout.gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(strings.ReplaceAll(string(headRaw), "\r\n", "\n"))
+	if isHexSHA(head) {
+		return shortSHA(head)
+	}
+	if !strings.HasPrefix(head, "ref:") {
+		return ""
+	}
+	refName := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	sha := resolveRefSHA(layout, refName, 0)
+	if sha == "" {
+		return ""
+	}
+	return shortSHA(sha)
+}
+
+func resolveRefSHA(layout repoLayout, refName string, depth int) string {
+	if depth > 5 || refName == "" || strings.HasSuffix(refName, "/.invalid") {
+		return ""
+	}
+	searchDirs := []string{layout.commonGitDir}
+	if layout.gitDir != layout.commonGitDir {
+		searchDirs = []string{layout.gitDir, layout.commonGitDir}
+	}
+	for _, base := range searchDirs {
+		data, exists, err := readSafeGitRelFile(base, refName)
+		if err != nil || !exists {
+			continue
+		}
+		val := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
+		if isHexSHA(val) {
+			return val
+		}
+		if strings.HasPrefix(val, "ref:") {
+			nextRef := strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
+			return resolveRefSHA(layout, nextRef, depth+1)
+		}
+	}
+
+	packedRaw, err := readSafeGitFile(filepath.Join(layout.commonGitDir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(string(packedRaw), "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		sha, name, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(name) == refName && isHexSHA(sha) {
+			return sha
+		}
+	}
+	return ""
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseGitConfigValue parses a Git INI-format config file and returns the last
+// matching value for (section, subsection, key). Section and key names are
+// matched case-insensitively; subsection names are matched case-sensitively.
+func parseGitConfigValue(content, targetSection, targetSubsection, targetKey string) (string, bool) {
+	wantSection := strings.ToLower(targetSection)
+	wantKey := strings.ToLower(targetKey)
+
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	curSection := ""
+	curSubsection := ""
+	var result string
+	found := false
+
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimLeft(lines[i], " \t")
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if line[0] == '[' {
+			sec, sub, ok := parseGitConfigSectionHeader(line)
+			if ok {
+				curSection = strings.ToLower(sec)
+				curSubsection = sub
+			}
+			continue
+		}
+
+		// Handle backslash line continuations for key = value entries.
+		rawEntry := line
+		for hasTrailingContinuation(rawEntry) && i+1 < len(lines) {
+			rawEntry = rawEntry[:len(rawEntry)-1] + lines[i+1]
+			i++
+		}
+
+		eqIdx := strings.IndexByte(rawEntry, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(rawEntry[:eqIdx]))
+		if curSection != wantSection || curSubsection != targetSubsection || key != wantKey {
+			continue
+		}
+		result = parseGitConfigRawValue(rawEntry[eqIdx+1:])
+		found = true
+	}
+	return result, found
+}
+
+func parseGitConfigSectionHeader(line string) (section, subsection string, ok bool) {
+	closeIdx := -1
+	inQuote := false
+	escaped := false
+	for i := 1; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if c == ']' && !inQuote {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx <= 1 {
+		return "", "", false
+	}
+	header := strings.TrimSpace(line[1:closeIdx])
+	if qStart := strings.IndexByte(header, '"'); qStart >= 0 {
+		sec := strings.TrimSpace(header[:qStart])
+		rest := header[qStart+1:]
+		var sub strings.Builder
+		esc := false
+		closed := false
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			if esc {
+				sub.WriteByte(c)
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+				continue
+			}
+			if c == '"' {
+				closed = true
+				break
+			}
+			sub.WriteByte(c)
+		}
+		if !closed || sec == "" {
+			return "", "", false
+		}
+		return sec, sub.String(), true
+	}
+	if dot := strings.IndexByte(header, '.'); dot > 0 {
+		return header[:dot], header[dot+1:], true
+	}
+	return header, "", header != ""
+}
+
+func hasTrailingContinuation(s string) bool {
+	count := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		count++
+	}
+	return count%2 == 1
+}
+
+func parseGitConfigRawValue(raw string) string {
+	var b strings.Builder
+	inQuote := false
+	escaped := false
+	trimmed := strings.TrimLeft(raw, " \t")
+	trailingWS := 0
+
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if escaped {
+			switch c {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			default:
+				b.WriteByte(c)
+			}
+			escaped = false
+			trailingWS = 0
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			trailingWS = 0
+			continue
+		}
+		if c == '"' {
+			inQuote = !inQuote
+			trailingWS = 0
+			continue
+		}
+		if !inQuote && (c == '#' || c == ';') {
+			break
+		}
+		b.WriteByte(c)
+		if !inQuote && (c == ' ' || c == '\t') {
+			trailingWS++
+		} else {
+			trailingWS = 0
+		}
+	}
+	out := b.String()
+	if trailingWS > 0 && trailingWS <= len(out) {
+		out = out[:len(out)-trailingWS]
 	}
 	return out
 }
@@ -618,11 +1119,11 @@ func CommitFiles(repoDir string, relPaths []string, message string) (committed b
 		}
 		cleanRels = append(cleanRels, cleanRel)
 	}
-	if err := validateRepoLocalConfig(repoDir); err != nil {
-		return false, err
-	}
 	if !IsGitRepo(repoDir) {
 		return false, nil
+	}
+	if err := validateRepoLocalConfig(repoDir); err != nil {
+		return false, err
 	}
 	addArgs := append([]string{"add", "--"}, cleanRels...)
 	if _, err := runGit(repoDir, addArgs...); err != nil {
