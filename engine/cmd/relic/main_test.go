@@ -1354,7 +1354,11 @@ func TestCLI_ValidateStrictFrontmatterSymlinksSinglePassAndProjectBudgets(t *tes
 		if calls != 1 {
 			t.Fatalf("ValidateBrainDir called %d times, want 1", calls)
 		}
-		wantHeader := fmt.Sprintf("Validation failed for %s (", brainDir)
+		resolvedBrainDir, err := filepath.EvalSymlinks(brainDir)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q) failed: %v", brainDir, err)
+		}
+		wantHeader := fmt.Sprintf("Validation failed for %s (", filepath.Clean(resolvedBrainDir))
 		if !strings.Contains(stderr.String(), wantHeader) || !strings.Contains(stderr.String(), "error(s)):") {
 			t.Fatalf("expected standard validation header %q, got:\n%s", wantHeader, stderr.String())
 		}
