@@ -276,3 +276,22 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		t.Fatal("expected error on corrupt sync-state.json")
 	}
 }
+
+func TestSkillSourceCachePath(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	parsed, err := ParseSource("acme/skills@main", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachePath, err := SkillSourceCachePath(parsed)
+	if err != nil {
+		t.Fatalf("SkillSourceCachePath error: %v", err)
+	}
+	wantPrefix := filepath.Join(relicHome, "skill-sources") + string(os.PathSeparator)
+	if !strings.HasPrefix(cachePath, wantPrefix) {
+		t.Fatalf("cachePath = %q, want prefix %q", cachePath, wantPrefix)
+	}
+}
+

@@ -227,6 +227,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |
 | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Manage brain-backed shared project memory at `projects/<project>/` (alias: `proj`) |
+| `relic skill [init\|list\|add\|update\|remove] [...]` | Scaffold, install, list, update, and remove individual skills with `skills-lock.json` tracking (alias: `skills`) |
 | `relic learn [--section <name>] "<rule>"` | Append a rule to `STYLE.md` and commit locally (`-s`, default `General`) |
 | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | Replace a matching rule in `STYLE.md` and commit locally (`-s` moves to section) |
 | `relic forget "<rule-or-match>"` | Remove a matching rule from `STYLE.md` and commit locally |

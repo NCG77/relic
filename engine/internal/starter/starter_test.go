@@ -1,4 +1,4 @@
-package starter
+package starter_test
 
 import (
 	"io/fs"
@@ -8,11 +8,12 @@ import (
 	"testing"
 
 	"github.com/NCG77/relic/engine/internal/skill"
+	"github.com/NCG77/relic/engine/internal/starter"
 )
 
 func TestCopyTo_ProducesValidBrain(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "my-brain")
-	created, err := CopyTo(dest)
+	created, err := starter.CopyTo(dest)
 	if err != nil {
 		t.Fatalf("CopyTo() error: %v", err)
 	}
@@ -29,7 +30,7 @@ func TestCopyTo_ProducesValidBrain(t *testing.T) {
 	}
 
 	// Second call must not overwrite existing files.
-	createdAgain, err := CopyTo(dest)
+	createdAgain, err := starter.CopyTo(dest)
 	if err != nil {
 		t.Fatalf("second CopyTo() error: %v", err)
 	}
@@ -45,7 +46,7 @@ func TestEmbeddedMatchesRootStarterBrain(t *testing.T) {
 	}
 
 	dest := t.TempDir()
-	created, err := CopyTo(dest)
+	created, err := starter.CopyTo(dest)
 	if err != nil {
 		t.Fatalf("CopyTo() error: %v", err)
 	}
@@ -102,7 +103,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		symlinkOrSkip(t, outsideDir, destLink)
 
 		for _, arg := range []string{destLink, destLink + string(os.PathSeparator)} {
-			if _, err := CopyTo(arg); err == nil || !strings.Contains(err.Error(), "symlink") {
+			if _, err := starter.CopyTo(arg); err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("CopyTo(%q) error = %v, want symlink error", arg, err)
 			}
 		}
@@ -114,7 +115,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		destLink := filepath.Join(t.TempDir(), "brain-link")
 		symlinkOrSkip(t, danglingTarget, destLink)
 
-		if _, err := CopyTo(destLink); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := starter.CopyTo(destLink); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("CopyTo() error = %v, want symlink error", err)
 		}
 		if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
@@ -136,7 +137,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chdir(origWD) })
 
-		if _, err := CopyTo(filepath.Join("nested", "sub", "brain")); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := starter.CopyTo(filepath.Join("nested", "sub", "brain")); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("CopyTo() error = %v, want symlink error", err)
 		}
 		assertNoFiles(t, outsideDir)
@@ -147,7 +148,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		destDir := filepath.Join(t.TempDir(), "target")
 		symlinkOrSkip(t, outsideDir, filepath.Join(destDir, "skills"))
 
-		if _, err := CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := starter.CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("CopyTo() error = %v, want symlink error", err)
 		}
 		assertNoFiles(t, outsideDir)
@@ -158,7 +159,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		destDir := filepath.Join(t.TempDir(), "target")
 		symlinkOrSkip(t, outsideDir, filepath.Join(destDir, "skills", "change-summary"))
 
-		if _, err := CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := starter.CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("CopyTo() error = %v, want symlink error", err)
 		}
 		assertNoFiles(t, outsideDir)
@@ -172,7 +173,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		destDir := filepath.Join(t.TempDir(), "target")
 		symlinkOrSkip(t, outsideFile, filepath.Join(destDir, "AGENTS.md"))
 
-		if _, err := CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if _, err := starter.CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("CopyTo() error = %v, want symlink error", err)
 		}
 		got, err := os.ReadFile(outsideFile)
@@ -192,7 +193,7 @@ func TestCopyTo_RejectsDestinationSymlinks(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(destDir, "skills"), []byte("not a dir"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		if _, err := starter.CopyTo(destDir); err == nil || !strings.Contains(err.Error(), "not a directory") {
 			t.Fatalf("CopyTo() error = %v, want not a directory error", err)
 		}
 	})

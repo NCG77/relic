@@ -101,6 +101,35 @@ func SyncStatePath() (string, error) {
 	return filepath.Join(home, "sync-state.json"), nil
 }
 
+// SkillSourcesDir returns the cache directory (~/.relic/skill-sources) for remote skill repositories.
+func SkillSourcesDir() (string, error) {
+	home, err := RelicHome()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "skill-sources"), nil
+}
+
+// SkillSourceCachePath returns the local cache path under ~/.relic/skill-sources/ for a remote ParsedSource.
+func SkillSourceCachePath(parsed *ParsedSource) (string, error) {
+	if parsed == nil {
+		return "", errors.New("parsed source cannot be nil")
+	}
+	if !parsed.IsRemote {
+		return parsed.LocalPath, nil
+	}
+	base, err := SkillSourcesDir()
+	if err != nil {
+		return "", err
+	}
+	brainsDir := filepath.Join(filepath.Dir(base), "brains")
+	rel, err := filepath.Rel(brainsDir, parsed.LocalPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("cannot derive skill source cache path from %q", parsed.LocalPath)
+	}
+	return filepath.Join(base, rel), nil
+}
+
 // Load reads config.json, returning an initialized empty Config if it does not exist yet.
 func Load() (*Config, error) {
 	path, err := ConfigPath()

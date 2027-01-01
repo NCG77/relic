@@ -605,6 +605,19 @@ func CommitFile(repoDir, relPath, message string) (committed bool, err error) {
 	return CommitFiles(repoDir, []string{relPath}, message)
 }
 
+// IsTracked reports whether relPath (file or directory) has at least one tracked entry in repoDir's Git index.
+func IsTracked(repoDir, relPath string) bool {
+	cleanRel := filepath.Clean(relPath)
+	if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	if !IsGitRepo(repoDir) {
+		return false
+	}
+	out, err := runGit(repoDir, "ls-files", "--", cleanRel)
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
 // CommitFiles stages relPaths in repoDir and creates a single local commit only when staged diffs exist.
 func CommitFiles(repoDir string, relPaths []string, message string) (committed bool, err error) {
 	if len(relPaths) == 0 {

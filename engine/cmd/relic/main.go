@@ -52,6 +52,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runHandoff(args[1:], stdout, stderr)
 	case "project", "proj":
 		return runProject(args[1:], stdout, stderr)
+	case "skill", "skills":
+		return runSkill(args[1:], stdout, stderr)
 	case "learn":
 		return runLearn(args[1:], stdout, stderr)
 	case "forget":
@@ -975,6 +977,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
+	fmt.Fprintln(w, "  relic skill [init | list | add | update | remove] [flags]")
 	fmt.Fprintln(w, `  relic learn [--section <name>] "<rule>"`)
 	fmt.Fprintln(w, `  relic forget "<rule-or-match>"`)
 	fmt.Fprintln(w, `  relic replace [--section <name>] "<old-match>" "<new-rule>"`)
