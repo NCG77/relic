@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -501,6 +502,91 @@ func HeadCommit(dir string) string {
 		return ""
 	}
 	return out
+}
+
+// RepoHealth summarizes offline local Git state for a repository.
+type RepoHealth struct {
+	DirtyFiles   int
+	AheadCommits int
+	Upstream     string
+	HasUpstream  bool
+	DetachedHead bool
+}
+
+// DirtyFileCount returns the number of uncommitted entries reported by `git status --porcelain`.
+func DirtyFileCount(dir string) (int, error) {
+	out, err := runGit(dir, "status", "--porcelain")
+	if err != nil {
+		return 0, err
+	}
+	if out == "" {
+		return 0, nil
+	}
+	count := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// AheadOfUpstream returns the number of local commits ahead of the configured upstream branch,
+// along with the upstream ref name and whether an upstream branch is configured.
+// Detached HEAD, unborn HEAD, and branches without an upstream return (0, "", false, nil).
+func AheadOfUpstream(dir string) (ahead int, upstream string, hasUpstream bool, err error) {
+	branch, err := runGit(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		if IsGitRepo(dir) {
+			// Unborn HEAD (e.g. freshly initialized repo with no commits yet).
+			return 0, "", false, nil
+		}
+		return 0, "", false, err
+	}
+	if branch == "HEAD" {
+		return 0, "", false, nil
+	}
+	upstreamRef, err := runGit(dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	if err != nil {
+		return 0, "", false, nil
+	}
+	countStr, err := runGit(dir, "rev-list", "--count", "@{u}..HEAD")
+	if err != nil {
+		return 0, upstreamRef, true, err
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(countStr))
+	if err != nil {
+		return 0, upstreamRef, true, fmt.Errorf("parse ahead commit count %q: %w", countStr, err)
+	}
+	return count, upstreamRef, true, nil
+}
+
+// InspectHealth gathers offline local Git working-tree and upstream commit health for dir.
+func InspectHealth(dir string) (*RepoHealth, error) {
+	dirty, err := DirtyFileCount(dir)
+	if err != nil {
+		return nil, err
+	}
+	health := &RepoHealth{
+		DirtyFiles: dirty,
+	}
+	branch, branchErr := runGit(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if branchErr != nil {
+		// Unborn HEAD has no commits or upstream yet.
+		return health, nil
+	}
+	if branch == "HEAD" {
+		health.DetachedHead = true
+		return health, nil
+	}
+	ahead, upstream, hasUpstream, err := AheadOfUpstream(dir)
+	if err != nil {
+		return nil, err
+	}
+	health.AheadCommits = ahead
+	health.Upstream = upstream
+	health.HasUpstream = hasUpstream
+	return health, nil
 }
 
 // CloneOrPull clones repoURL into destDir (with optional branch) when missing.

@@ -750,10 +750,19 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	entry, brain, err := resolveBrain("", "", false)
+	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
+	}
+	entry, err := config.ActiveEntry(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	brainDir, resolveErr := config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
+	if resolveErr == nil {
+		entry.BrainDir = brainDir
 	}
 
 	fmt.Fprintf(stdout, "Active brain: %s\n", entry.Name)
@@ -776,6 +785,30 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	if entry.IsRemote && !entry.LastPulledAt.IsZero() {
 		fmt.Fprintf(stdout, "Last pulled:  %s (manual refresh only via `relic pull`)\n", entry.LastPulledAt.Format(time.RFC3339))
 	}
+
+	if gitops.IsGitRepo(entry.LocalPath) {
+		printGitHealth(stdout, entry.LocalPath)
+	}
+	printSyncHealth(stdout)
+
+	if resolveErr != nil {
+		fmt.Fprintf(stderr, "Validation failed:\n  - %v\nRun `relic validate` for full details.\n", resolveErr)
+		return 1
+	}
+	brain, valErrs, err := skill.ValidateBrainDir(entry.EffectiveBrainDir())
+	if err != nil {
+		fmt.Fprintf(stderr, "Validation failed for %s:\n  - %v\nRun `relic validate` for full details.\n", entry.EffectiveBrainDir(), err)
+		return 1
+	}
+	if len(valErrs) > 0 {
+		fmt.Fprintf(stderr, "Validation failed for %s (%d error(s)):\n", entry.EffectiveBrainDir(), len(valErrs))
+		for _, ve := range valErrs {
+			fmt.Fprintf(stderr, "  - %s\n", ve.Error())
+		}
+		fmt.Fprintln(stderr, "Run `relic validate` for full details.")
+		return 1
+	}
+
 	fmt.Fprintf(stdout, "Style rules:  %d (%s)\n", style.CountRules(brain.StyleMD), brain.StylePath)
 	printBudgetWarnings(stdout, brain.StyleMD)
 	fmt.Fprintf(stdout, "Skills (%d):\n", len(brain.Skills))
@@ -793,6 +826,127 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func printGitHealth(stdout io.Writer, repoDir string) {
+	health, err := gitops.InspectHealth(repoDir)
+	if err != nil {
+		fmt.Fprintf(stdout, "Git health:   warning: %v\n", err)
+		return
+	}
+	if health.DirtyFiles == 0 {
+		fmt.Fprintln(stdout, "Git status:   clean")
+	} else {
+		fmt.Fprintf(stdout, "Git status:   dirty (%d uncommitted %s)\n", health.DirtyFiles, pluralize(health.DirtyFiles, "change", "changes"))
+	}
+	switch {
+	case health.DetachedHead:
+		fmt.Fprintln(stdout, "Git sync:     detached HEAD (no upstream tracking)")
+	case !health.HasUpstream:
+		fmt.Fprintln(stdout, "Git sync:     no upstream branch configured")
+	case health.AheadCommits == 0:
+		fmt.Fprintf(stdout, "Git sync:     up to date with %s\n", health.Upstream)
+	default:
+		fmt.Fprintf(stdout, "Git sync:     %d unpushed %s ahead of %s (run `relic push`)\n", health.AheadCommits, pluralize(health.AheadCommits, "commit", "commits"), health.Upstream)
+	}
+}
+
+func printSyncHealth(stdout io.Writer) {
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		fmt.Fprintf(stdout, "Sync state:   warning: %v\n", err)
+		return
+	}
+
+	var projectKey, globalKey string
+	if cwd, wdErr := os.Getwd(); wdErr == nil {
+		if absCwd, absErr := filepath.Abs(cwd); absErr == nil {
+			projectKey = "project:" + filepath.Clean(absCwd)
+		}
+	}
+	if home, homeErr := os.UserHomeDir(); homeErr == nil {
+		if absHome, absErr := filepath.Abs(home); absErr == nil {
+			globalKey = "global:" + filepath.Clean(absHome)
+		}
+	}
+
+	if projectKey != "" {
+		if rec, ok := syncState.Targets[projectKey]; ok {
+			printSyncTargetStatus(stdout, "Project sync:", rec, true)
+		} else {
+			fmt.Fprintln(stdout, "Project sync: not synced (run `relic sync --project`)")
+		}
+	}
+	if globalKey != "" {
+		if rec, ok := syncState.Targets[globalKey]; ok {
+			printSyncTargetStatus(stdout, "Global sync: ", rec, false)
+		} else {
+			fmt.Fprintln(stdout, "Global sync:  not synced")
+		}
+	}
+
+	otherCount := 0
+	for key := range syncState.Targets {
+		if key == projectKey || key == globalKey {
+			continue
+		}
+		otherCount++
+	}
+	if otherCount > 0 {
+		fmt.Fprintf(stdout, "Other synced: %d other tracked %s\n", otherCount, pluralize(otherCount, "target", "targets"))
+	}
+}
+
+func printSyncTargetStatus(stdout io.Writer, label string, rec config.SyncRecord, showExclude bool) {
+	missing := findMissingSyncPaths(rec)
+	parts := []string{
+		fmt.Sprintf("%d instruction %s", len(rec.InstructionFiles), pluralize(len(rec.InstructionFiles), "file", "files")),
+		fmt.Sprintf("%d skill %s", len(rec.SkillDirs), pluralize(len(rec.SkillDirs), "dir", "dirs")),
+	}
+	if showExclude {
+		if rec.Excluded {
+			parts = append(parts, "--exclude enabled")
+		} else {
+			parts = append(parts, "--exclude off")
+		}
+	} else if rec.Excluded {
+		parts = append(parts, "--exclude enabled")
+	}
+	if len(missing) > 0 {
+		parts = append(parts, fmt.Sprintf("%d missing %s", len(missing), pluralize(len(missing), "path", "paths")))
+	}
+	fmt.Fprintf(stdout, "%s synced (%s)\n", label, strings.Join(parts, ", "))
+	for _, p := range missing {
+		fmt.Fprintf(stdout, "  missing: %s\n", p)
+	}
+}
+
+func findMissingSyncPaths(rec config.SyncRecord) []string {
+	seen := make(map[string]bool)
+	var missing []string
+	check := func(paths []string) {
+		for _, p := range paths {
+			clean := filepath.Clean(p)
+			if seen[clean] {
+				continue
+			}
+			seen[clean] = true
+			if _, err := os.Stat(clean); err != nil {
+				missing = append(missing, clean)
+			}
+		}
+	}
+	check(rec.InstructionFiles)
+	check(rec.SkillDirs)
+	sort.Strings(missing)
+	return missing
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {

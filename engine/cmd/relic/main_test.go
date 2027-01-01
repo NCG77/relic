@@ -1233,3 +1233,237 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_StatusGitAndSyncHealth(t *testing.T) {
+	relicHome := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	// Set up a bare remote and a brain repo with upstream configured.
+	remoteDir := filepath.Join(t.TempDir(), "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, string(out))
+	}
+
+	brainDir := filepath.Join(t.TempDir(), "my-brain")
+	runTestGit(t, "", "clone", remoteDir, brainDir)
+	runTestGit(t, brainDir, "config", "user.email", "test@example.com")
+	runTestGit(t, brainDir, "config", "user.name", "Test User")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"init", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init failed: %s", stderr.String())
+	}
+	runTestGit(t, brainDir, "add", ".")
+	runTestGit(t, brainDir, "commit", "-m", "initial brain")
+	runTestGit(t, brainDir, "push", "-u", "origin", "HEAD")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", brainDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use failed: %s", stderr.String())
+	}
+
+	projectDir := t.TempDir()
+	if realProjectDir, err := filepath.EvalSymlinks(projectDir); err == nil {
+		projectDir = realProjectDir
+	}
+	runTestGit(t, projectDir, "init")
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(projectDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1. Clean repo, up to date with upstream, unsynced project.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(clean) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		"Active brain: my-brain",
+		"Git status:   clean",
+		"Git sync:     up to date with origin/",
+		"Project sync: not synced",
+		"Global sync:  not synced",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status(clean) missing %q in:\n%s", want, out)
+		}
+	}
+
+	// 2. After `relic learn`, status reports unpushed commit with `relic push` hint.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"learn", "Keep functions focused."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("learn failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(ahead) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "1 unpushed commit ahead of origin/") || !strings.Contains(stdout.String(), "relic push") {
+		t.Fatalf("status(ahead) expected unpushed commit + relic push hint:\n%s", stdout.String())
+	}
+
+	// 3. Uncommitted edit in brain repo reports dirty working tree.
+	writeCLIFile(t, filepath.Join(brainDir, "scratch.md"), "uncommitted\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(dirty) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Git status:   dirty (1 uncommitted change)") {
+		t.Fatalf("status(dirty) expected dirty working tree:\n%s", stdout.String())
+	}
+	_ = os.Remove(filepath.Join(brainDir, "scratch.md"))
+
+	// 4. Synced project with --exclude, global sync, other tracked target, and missing synced file.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--exclude", "--agents", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --project --exclude failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--global", "--agents", "claude"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --global failed: %s", stderr.String())
+	}
+	// Add an extra tracked target in sync-state.json to verify other-target count.
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatalf("LoadSyncState() error: %v", err)
+	}
+	syncState.Targets["project:/tmp/other-tracked-project"] = config.SyncRecord{
+		InstructionFiles: []string{"/tmp/other-tracked-project/CLAUDE.md"},
+	}
+	if err := config.SaveSyncState(syncState); err != nil {
+		t.Fatalf("SaveSyncState() error: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(synced) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	out = stdout.String()
+	for _, want := range []string{
+		"Project sync: synced (1 instruction file, 3 skill dirs, --exclude enabled)",
+		"Global sync:  synced (1 instruction file, 3 skill dirs)",
+		"Other synced: 1 other tracked target",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status(synced) missing %q in:\n%s", want, out)
+		}
+	}
+
+	// Delete one synced instruction file to trigger missing path reporting.
+	missingFile := filepath.Join(projectDir, "CLAUDE.md")
+	if err := os.Remove(missingFile); err != nil {
+		t.Fatalf("remove synced CLAUDE.md: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(missing file) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "1 missing path") || !strings.Contains(stdout.String(), "missing: "+filepath.Clean(missingFile)) {
+		t.Fatalf("status(missing file) expected missing path report:\n%s", stdout.String())
+	}
+
+	// 5. Validation error still prints metadata, Git health, and sync state before exiting 1.
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "broken", "SKILL.md"), "invalid frontmatter\n")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("status(validation error) exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{
+		"Active brain: my-brain",
+		"Local path:",
+		"Pinned at:",
+		"Git status:   dirty (1 uncommitted change)",
+		"Git sync:     1 unpushed commit ahead of origin/",
+		"Project sync: synced (",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("status(validation error) stdout missing %q:\n%s", want, stdout.String())
+		}
+	}
+	if !strings.Contains(stderr.String(), "Validation failed") || !strings.Contains(stderr.String(), "relic validate") {
+		t.Fatalf("status(validation error) stderr missing validation details/hint:\n%s", stderr.String())
+	}
+	_ = os.RemoveAll(filepath.Join(brainDir, "skills", "broken"))
+
+	// 6. Detached HEAD and unreadable sync-state.json are handled gracefully.
+	runTestGit(t, brainDir, "checkout", "--detach", "HEAD")
+	syncStatePath, err := config.SyncStatePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCLIFile(t, syncStatePath, "{corrupt json")
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(detached + corrupt sync-state) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Git sync:     detached HEAD (no upstream tracking)") {
+		t.Fatalf("expected detached HEAD message:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Sync state:   warning:") {
+		t.Fatalf("expected sync-state warning:\n%s", stdout.String())
+	}
+	_ = os.Remove(syncStatePath)
+
+	// 7. Missing upstream branch in a local-only Git brain.
+	localGitBrain := filepath.Join(t.TempDir(), "local-git-brain")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", localGitBrain}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init local-git-brain failed: %s", stderr.String())
+	}
+	initGitRepo(t, localGitBrain)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", localGitBrain}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use local-git-brain failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(no upstream) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Git sync:     no upstream branch configured") {
+		t.Fatalf("expected missing upstream message:\n%s", stdout.String())
+	}
+
+	// 8. Non-Git brain directory skips Git health lines and reports unsynced cwd.
+	nonGitBrain := filepath.Join(t.TempDir(), "plain-brain")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", nonGitBrain}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init plain-brain failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", nonGitBrain}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use plain-brain failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"status"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("status(non-git) failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Git status:") || strings.Contains(stdout.String(), "Git sync:") {
+		t.Fatalf("non-git brain should omit Git health lines:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Project sync: not synced") {
+		t.Fatalf("expected unsynced project line:\n%s", stdout.String())
+	}
+}
