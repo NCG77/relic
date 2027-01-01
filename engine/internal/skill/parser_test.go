@@ -3,6 +3,7 @@ package skill
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -121,5 +122,77 @@ func TestParseFile(t *testing.T) {
 	}
 	if got.Body != "# My Skill" {
 		t.Errorf("Body = %q, want %q", got.Body, "# My Skill")
+	}
+}
+
+func TestParse_UnknownFieldsRejected(t *testing.T) {
+	tests := []struct {
+		name      string
+		content   string
+		wantField string
+	}{
+		{
+			name:      "misspelled profiles key",
+			content:   "---\nname: foo\ndescription: Bar.\nprofile: [core]\n---\n\n# Body\n",
+			wantField: "profile",
+		},
+		{
+			name:      "misspelled disable-model-invocation key",
+			content:   "---\nname: foo\ndescription: Bar.\ndisable_model_invocation: true\n---\n\n# Body\n",
+			wantField: "disable_model_invocation",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.content, "foo", "skills/foo/SKILL.md")
+			if err == nil {
+				t.Fatalf("expected parse error for unknown field %q, got nil", tc.wantField)
+			}
+			if !strings.Contains(err.Error(), tc.wantField) {
+				t.Fatalf("expected error to mention %q, got: %v", tc.wantField, err)
+			}
+		})
+	}
+}
+
+func TestParse_EmptyFrontmatter(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "completely empty frontmatter",
+			content: "---\n---\n\n# Body\n",
+		},
+		{
+			name:    "whitespace and comment only frontmatter",
+			content: "---\n# just a comment\n   \n---\n\n# Body\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Parse(tc.content, "empty-fm", "skills/empty-fm/SKILL.md")
+			if err != nil {
+				t.Fatalf("Parse() unexpected error for empty frontmatter: %v", err)
+			}
+			if got.Name != "" || got.Description != "" {
+				t.Fatalf("expected empty frontmatter fields, got Name=%q Description=%q", got.Name, got.Description)
+			}
+			errs := ValidateSkill(got)
+			var hasName, hasDesc bool
+			for _, ve := range errs {
+				if ve.Field == "name" {
+					hasName = true
+				}
+				if ve.Field == "description" {
+					hasDesc = true
+				}
+			}
+			if !hasName || !hasDesc {
+				t.Fatalf("expected missing name and description validation errors, got: %v", errs)
+			}
+		})
 	}
 }

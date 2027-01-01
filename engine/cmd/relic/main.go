@@ -12,6 +12,7 @@ import (
 	"github.com/NCG77/relic/engine/internal/compiler"
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/starter"
 	"github.com/NCG77/relic/engine/internal/style"
@@ -627,8 +628,33 @@ func commitStyleChange(entry *config.BrainEntry, brain *skill.Brain, commitMsg, 
 }
 
 func printBudgetWarnings(w io.Writer, styleMD string) {
+	printLabeledBudgetWarnings(w, "", styleMD)
+}
+
+func printLabeledBudgetWarnings(w io.Writer, label, styleMD string) {
 	for _, warning := range style.CheckBudget(styleMD) {
-		fmt.Fprintf(w, "warning: %s\n", warning)
+		if label != "" {
+			fmt.Fprintf(w, "warning: %s: %s\n", label, warning)
+		} else {
+			fmt.Fprintf(w, "warning: %s\n", warning)
+		}
+	}
+}
+
+func printProjectBudgetWarnings(w io.Writer, brain *skill.Brain) {
+	if brain == nil {
+		return
+	}
+	for _, slug := range brain.ProjectNames {
+		ctx, exists, err := project.Read(brain.Dir, slug)
+		if err != nil {
+			fmt.Fprintf(w, "warning: projects/%s/STYLE.md: %v\n", slug, err)
+			continue
+		}
+		if !exists || strings.TrimSpace(ctx.Style) == "" {
+			continue
+		}
+		printLabeledBudgetWarnings(w, fmt.Sprintf("projects/%s/STYLE.md", slug), ctx.Style)
 	}
 }
 
@@ -814,15 +840,15 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		}
 		dir = resolved
 	} else {
-		entry, _, err := resolveBrain("", "", false)
+		resolved, err := resolveActiveBrainDir()
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		dir = entry.EffectiveBrainDir()
+		dir = resolved
 	}
 
-	brain, valErrs, err := skill.ValidateBrainDir(dir)
+	brain, valErrs, err := validateBrainDir(dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -838,6 +864,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
 	printBudgetWarnings(stderr, brain.StyleMD)
+	printProjectBudgetWarnings(stderr, brain)
 	return 0
 }
 
