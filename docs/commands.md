@@ -15,6 +15,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
+| `skill` | `relic skill [init\|list\|add\|update\|remove] [...]` | Alias: `skills`; manages `skills/<name>/` and `<brain>/skills-lock.json` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
 | `replace` | `relic replace [--section <name>] "<old-match>" "<new-rule>"` | `-s` moves updated rule to `<name>`; omit to replace in place |
 | `forget` | `relic forget "<rule-or-match>"` | Exact or unique substring match |
@@ -228,6 +229,33 @@ relic project export [--project <name>] [--dir <path>] [--project-only] [--out <
 
 - **`relic sync --project`**: Automatically injects `<brain>/projects/<project>/` after `AGENTS.md` + `STYLE.md` and before local `.relic/memory.md` (opt out with `--no-project-memory`, override slug with `--project-name <name>`).
 - **`relic compile`**: Emits `dist/projects/<project>.md` (full brain + project handoff bundle) and indexes them under `## Projects` in `dist/llms.txt`.
+
+---
+
+## Skill Management (`relic skill` / `relic skills`)
+
+Scaffold, install, list, update, and remove individual skills inside the active brain (`skills/<name>/SKILL.md`), with upstream provenance tracked in `<brain>/skills-lock.json`. All mutations auto-commit locally in Git brains (pass `--push` to push immediately).
+
+```bash
+# Scaffold a new local skill under skills/<name>/SKILL.md
+relic skill init <name> [--description <text>] [--profile <slug>] [--license <id>] [--push]
+
+# List discovered skills with profiles, descriptions, and lockfile provenance (alias: ls)
+relic skill list
+
+# Install one or more skills from a GitHub repo, tree subpath, or local directory
+relic skill add <source> [--skill <name>...] [--branch <branch>] [--force] [--push]
+
+# Preview or apply upstream updates for tracked skills (protects locally edited skills unless --force)
+relic skill update [<name> | --all] [--dry-run] [--force] [--push]
+
+# Remove a skill directory and clean its skills-lock.json entry (alias: rm)
+relic skill remove <name> [--push]
+```
+
+- **Supported source layouts**: Root `SKILL.md`, `skills/<name>/SKILL.md`, or an explicit GitHub `/tree/<branch>/<subpath>` URL. Remote clones are cached under `~/.relic/skill-sources/` (`0700` permissions) and `.git` metadata is never copied into the brain.
+- **`skills-lock.json` fields**: Records `version`, and per-skill `source`, `clone_url`, `branch`, `subpath`, `commit_sha`, `content_hash` (`sha256:...`), and `installed_at`.
+- **Security**: Enforces GitHub-only remote transports (`https://github.com`, `git@github.com:`, or local paths), `os.Root` path confinement, symlink rejection, and Agent Skills Spec validation before modifying the brain. `relic sync` continues to skip `scripts/` and executables by default.
 
 ---
 

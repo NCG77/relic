@@ -381,6 +381,51 @@ relic project show --file decisions
 
 ---
 
+## Manage Individual Skills (`relic skill`)
+
+Use `relic skill` (alias `relic skills`) to scaffold local skills or adopt community skills into your active brain without manually editing YAML frontmatter or copying folders. Installed skills are tracked in `<brain>/skills-lock.json`.
+
+```bash
+# 1. Scaffold a new local skill in the active brain
+relic skill init review-helper \
+  --description "Structured PR diff reviewer" \
+  --profile review \
+  --license MIT
+
+# 2. Install one skill from a GitHub repository (or local path)
+relic skill add owner/community-skills --skill sql-lint
+
+# Install from an explicit GitHub branch and subpath
+relic skill add https://github.com/owner/repo/tree/main/skills/sql-lint
+
+# 3. Inspect all skills and their provenance
+relic skill list
+
+# 4. Preview upstream updates without modifying files, then apply
+relic skill update --all --dry-run
+relic skill update --all
+
+# Overwrite a locally modified tracked skill explicitly
+relic skill update sql-lint --force
+
+# 5. Remove a skill and clean its skills-lock.json entry
+relic skill remove sql-lint
+```
+
+### How `skills-lock.json` Works
+
+When you install a skill with `relic skill add`, Relic validates its `SKILL.md` frontmatter and files, copies it into `<brain>/skills/<name>/` (excluding any `.git` metadata), and records deterministic provenance in `<brain>/skills-lock.json`:
+
+- `version`: Lockfile schema version (`1`).
+- `source` / `clone_url` / `branch` / `subpath`: Upstream location of the skill.
+- `commit_sha`: Upstream commit SHA at install or update time.
+- `content_hash`: Deterministic SHA-256 digest of the installed skill directory, used by `relic skill update` to detect local edits and refuse overwrites unless `--force` is passed.
+- `installed_at`: UTC RFC3339 timestamp of the last install or update.
+
+Remote skill repositories are cached under `~/.relic/skill-sources/` (`0700` permissions). `relic validate`, `relic sync`, and `relic compile` work unchanged on brains containing `skills-lock.json`, and `relic sync` keeps its default-deny filtering for `scripts/` and executable files.
+
+---
+
 ## Step 5: Save & Evolve Your Coding Style (`STYLE.md`)
 
 From the terminal (or by telling your AI *"remember I prefer early returns"* when MCP is connected with `--allow-writes`):
