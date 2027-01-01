@@ -173,6 +173,8 @@ func TestIsBlockedScriptFile_ReturnsErrorOnReadFailure(t *testing.T) {
 
 func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
+	stubLookPath(t, nil)
+	homeDir := t.TempDir()
 
 	brain := loadTestBrain(t, map[string]string{
 		"AGENTS.md": "# Brain\n",
@@ -181,7 +183,7 @@ func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
 	})
 
 	projectDir := t.TempDir()
-	drySync, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true})
+	drySync, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir, DryRun: true})
 	if err != nil {
 		t.Fatalf("Sync(DryRun) error: %v", err)
 	}
@@ -195,7 +197,7 @@ func TestSyncAndUnsync_DryRunMakesNoChanges(t *testing.T) {
 		t.Fatal("dry-run sync must not create .agents/")
 	}
 
-	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir}); err != nil {
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir}); err != nil {
 		t.Fatal(err)
 	}
 	dryUnsync, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, DryRun: true})
@@ -284,6 +286,7 @@ func TestSync_AtomicStagePreservesExistingOnSourceSymlinkFailure(t *testing.T) {
 
 func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
+	stubLookPath(t, nil)
 
 	brain := loadTestBrain(t, map[string]string{
 		"AGENTS.md": "# Brain Rules\n\nWrite tests.\n",
@@ -304,6 +307,7 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 		res, err := Sync(brain, Options{
 			Scope:     ScopeProject,
 			TargetDir: projectDir,
+			HomeDir:   t.TempDir(),
 			Profile:   "coding",
 			Exclude:   true,
 		})
@@ -393,6 +397,7 @@ func TestSync_ExcludeUnsyncAndGlobalPaths(t *testing.T) {
 		res, err := Sync(brain, Options{
 			Scope:     ScopeProject,
 			TargetDir: linkRepo,
+			HomeDir:   t.TempDir(),
 			Profile:   "coding",
 			Exclude:   true,
 		})
@@ -838,4 +843,212 @@ func writeTestFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func stubLookPath(t *testing.T, found map[string]bool) {
+	t.Helper()
+	prev := lookPathFunc
+	lookPathFunc = func(name string) (string, error) {
+		if found[name] {
+			return "/usr/local/bin/" + name, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	t.Cleanup(func() { lookPathFunc = prev })
+}
+
+func TestDetectAgents(t *testing.T) {
+	noBinaries := func(string) (string, error) { return "", exec.ErrNotFound }
+
+	t.Run("empty environment returns nil", func(t *testing.T) {
+		got := detectAgents(t.TempDir(), t.TempDir(), noBinaries)
+		if len(got) != 0 {
+			t.Fatalf("detectAgents() = %v, want empty", got)
+		}
+	})
+
+	t.Run("single agent home directory detection", func(t *testing.T) {
+		cases := []struct {
+			dir  string
+			want Agent
+		}{
+			{".claude", AgentClaude},
+			{".cursor", AgentCursor},
+			{".codex", AgentCodex},
+			{".gemini", AgentAntigravity},
+		}
+		for _, tc := range cases {
+			home := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(home, tc.dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			got := detectAgents(home, "", noBinaries)
+			want := []Agent{tc.want}
+			if !slices.Equal(got, want) {
+				t.Fatalf("home %s: detectAgents() = %v, want %v", tc.dir, got, want)
+			}
+		}
+	})
+
+	t.Run("multi-agent home directory detection preserves DefaultAgents order", func(t *testing.T) {
+		home := t.TempDir()
+		for _, d := range []string{".gemini", ".claude", ".codex"} {
+			if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := detectAgents(home, "", noBinaries)
+		want := []Agent{AgentClaude, AgentCodex, AgentAntigravity}
+		if !slices.Equal(got, want) {
+			t.Fatalf("detectAgents() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("PATH binary detection", func(t *testing.T) {
+		lookup := func(name string) (string, error) {
+			if name == "cursor" || name == "gemini" {
+				return "/usr/local/bin/" + name, nil
+			}
+			return "", exec.ErrNotFound
+		}
+		got := detectAgents(t.TempDir(), t.TempDir(), lookup)
+		want := []Agent{AgentCursor, AgentAntigravity}
+		if !slices.Equal(got, want) {
+			t.Fatalf("detectAgents() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("project marker detection and shared AGENTS.md disambiguation", func(t *testing.T) {
+		// CLAUDE.md + .cursor -> claude, cursor
+		proj1 := t.TempDir()
+		writeTestFile(t, filepath.Join(proj1, "CLAUDE.md"), "# Claude\n")
+		if err := os.MkdirAll(filepath.Join(proj1, ".cursor"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := detectAgents(t.TempDir(), proj1, noBinaries), []Agent{AgentClaude, AgentCursor}; !slices.Equal(got, want) {
+			t.Fatalf("proj1 detectAgents() = %v, want %v", got, want)
+		}
+
+		// AGENTS.md alone (no codex/gemini in home or PATH) -> codex, antigravity
+		proj2 := t.TempDir()
+		writeTestFile(t, filepath.Join(proj2, "AGENTS.md"), "# Agents\n")
+		if got, want := detectAgents(t.TempDir(), proj2, noBinaries), []Agent{AgentCodex, AgentAntigravity}; !slices.Equal(got, want) {
+			t.Fatalf("proj2 detectAgents() = %v, want %v", got, want)
+		}
+
+		// .agents/ with ~/.codex present -> disambiguates to codex only
+		homeCodex := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(homeCodex, ".codex"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		proj3 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(proj3, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := detectAgents(homeCodex, proj3, noBinaries), []Agent{AgentCodex}; !slices.Equal(got, want) {
+			t.Fatalf("proj3 with ~/.codex detectAgents() = %v, want %v", got, want)
+		}
+
+		// AGENTS.md with gemini binary on PATH -> disambiguates to antigravity only
+		onlyGemini := func(name string) (string, error) {
+			if name == "gemini" {
+				return "/usr/local/bin/gemini", nil
+			}
+			return "", exec.ErrNotFound
+		}
+		if got, want := detectAgents(t.TempDir(), proj2, onlyGemini), []Agent{AgentAntigravity}; !slices.Equal(got, want) {
+			t.Fatalf("proj2 with gemini binary detectAgents() = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestSync_AutoDetectFallbackExplicitAllAndUnsyncAfterUninstall(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+	stubLookPath(t, nil)
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Auto-Detect Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	t.Run("auto-detects single agent from home dir and skips others", func(t *testing.T) {
+		homeDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(homeDir, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		projectDir := t.TempDir()
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if !res.AutoDetected || !slices.Equal(res.Agents, []Agent{AgentClaude}) {
+			t.Fatalf("unexpected result: AutoDetected=%v Agents=%v", res.AutoDetected, res.Agents)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); err != nil {
+			t.Fatalf("expected CLAUDE.md to be created: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); !os.IsNotExist(err) {
+			t.Fatal("AGENTS.md should not be created when only claude is detected")
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")); !os.IsNotExist(err) {
+			t.Fatal("relic.mdc should not be created when only claude is detected")
+		}
+
+		// Simulate uninstalling claude (~/.claude removed) and verify Unsync still cleans up.
+		if err := os.RemoveAll(filepath.Join(homeDir, ".claude")); err != nil {
+			t.Fatal(err)
+		}
+		unsyncRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir})
+		if err != nil {
+			t.Fatalf("Unsync() error: %v", err)
+		}
+		if len(unsyncRes.RemovedFiles) != 1 || len(unsyncRes.RemovedDirs) != 1 {
+			t.Fatalf("expected Unsync to remove CLAUDE.md and synced skill dir, got: %+v", unsyncRes)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "CLAUDE.md")); !os.IsNotExist(err) {
+			t.Fatal("expected CLAUDE.md to be removed by Unsync after agent uninstall")
+		}
+	})
+
+	t.Run("falls back to DefaultAgents when no agents are detected", func(t *testing.T) {
+		homeDir := t.TempDir()
+		projectDir := t.TempDir()
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if res.AutoDetected || !slices.Equal(res.Agents, DefaultAgents) {
+			t.Fatalf("expected fallback to DefaultAgents, got AutoDetected=%v Agents=%v", res.AutoDetected, res.Agents)
+		}
+		for _, p := range []string{
+			filepath.Join(projectDir, "CLAUDE.md"),
+			filepath.Join(projectDir, "AGENTS.md"),
+			filepath.Join(projectDir, ".cursor", "rules", "relic.mdc"),
+		} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected fallback file %q to exist: %v", p, err)
+			}
+		}
+	})
+
+	t.Run("explicit DefaultAgents override sets AutoDetected=false", func(t *testing.T) {
+		homeDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(homeDir, ".claude"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		projectDir := t.TempDir()
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, HomeDir: homeDir, Agents: DefaultAgents})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if res.AutoDetected || !slices.Equal(res.Agents, DefaultAgents) {
+			t.Fatalf("expected explicit DefaultAgents with AutoDetected=false, got AutoDetected=%v Agents=%v", res.AutoDetected, res.Agents)
+		}
+		if _, err := os.Stat(filepath.Join(projectDir, "AGENTS.md")); err != nil {
+			t.Fatalf("expected explicit all to create AGENTS.md: %v", err)
+		}
+	})
 }

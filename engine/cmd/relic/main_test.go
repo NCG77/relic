@@ -840,6 +840,9 @@ func TestRelativeStylePath_SymlinkedRepo(t *testing.T) {
 
 func TestCLI_HandoffLifecycleAndSyncInjection(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
+	emptyHome := t.TempDir()
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
 
 	brainDir := filepath.Join(t.TempDir(), "brain")
 	projDir := filepath.Join(t.TempDir(), "proj")

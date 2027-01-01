@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -111,6 +112,8 @@ type Options struct {
 
 // Result summarizes all instruction files, skill directories, and skipped entries from Sync.
 type Result struct {
+	Agents           []Agent
+	AutoDetected     bool
 	InstructionFiles []string
 	SkillDirs        []string
 	SkippedSkills    []string
@@ -163,23 +166,89 @@ func ParseAgents(raw string) ([]Agent, error) {
 	return out, nil
 }
 
+var lookPathFunc = exec.LookPath
+
+// DetectAgents inspects the user's home directory, optional project directory, and PATH
+// to determine which supported coding agents are installed or configured.
+// Detected targets are returned in DefaultAgents order.
+func DetectAgents(homeDir, projectDir string) []Agent {
+	return detectAgents(homeDir, projectDir, lookPathFunc)
+}
+
+func detectAgents(homeDir, projectDir string, lookPath func(string) (string, error)) []Agent {
+	detected := make(map[Agent]bool, len(DefaultAgents))
+
+	if strings.TrimSpace(homeDir) != "" {
+		if pathExists(filepath.Join(homeDir, ".claude")) {
+			detected[AgentClaude] = true
+		}
+		if pathExists(filepath.Join(homeDir, ".cursor")) {
+			detected[AgentCursor] = true
+		}
+		if pathExists(filepath.Join(homeDir, ".codex")) {
+			detected[AgentCodex] = true
+		}
+		if pathExists(filepath.Join(homeDir, ".gemini")) {
+			detected[AgentAntigravity] = true
+		}
+	}
+
+	if lookPath != nil {
+		if _, err := lookPath("claude"); err == nil {
+			detected[AgentClaude] = true
+		}
+		if _, err := lookPath("cursor"); err == nil {
+			detected[AgentCursor] = true
+		}
+		if _, err := lookPath("codex"); err == nil {
+			detected[AgentCodex] = true
+		}
+		if _, err := lookPath("gemini"); err == nil {
+			detected[AgentAntigravity] = true
+		}
+	}
+
+	if strings.TrimSpace(projectDir) != "" {
+		if pathExists(filepath.Join(projectDir, "CLAUDE.md")) || pathExists(filepath.Join(projectDir, ".claude")) {
+			detected[AgentClaude] = true
+		}
+		if pathExists(filepath.Join(projectDir, ".cursor")) {
+			detected[AgentCursor] = true
+		}
+		if pathExists(filepath.Join(projectDir, "AGENTS.md")) || pathExists(filepath.Join(projectDir, ".agents")) {
+			if !detected[AgentCodex] && !detected[AgentAntigravity] {
+				detected[AgentCodex] = true
+				detected[AgentAntigravity] = true
+			}
+		}
+	}
+
+	var out []Agent
+	for _, agent := range DefaultAgents {
+		if detected[agent] {
+			out = append(out, agent)
+		}
+	}
+	return out
+}
+
+func pathExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 type instructionTarget struct {
 	path   string
 	format string
 }
 
-func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string, instrTargets []instructionTarget, skillRoots []string, err error) {
+func resolveTargets(opts Options, skipPath string, autoDetect bool) (scope Scope, stateKey string, agents []Agent, autoDetected bool, instrTargets []instructionTarget, skillRoots []string, err error) {
 	scope = opts.Scope
 	if scope == "" {
 		scope = ScopeProject
 	}
 	if scope != ScopeProject && scope != ScopeGlobal {
-		return "", "", nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
-	}
-
-	agents := opts.Agents
-	if len(agents) == 0 {
-		agents = DefaultAgents
+		return "", "", nil, false, nil, nil, fmt.Errorf("unsupported sync scope %q", scope)
 	}
 
 	targetDir := opts.TargetDir
@@ -187,13 +256,13 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		if strings.TrimSpace(targetDir) == "" {
 			cwd, wdErr := os.Getwd()
 			if wdErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get working directory: %w", wdErr)
+				return "", "", nil, false, nil, nil, fmt.Errorf("get working directory: %w", wdErr)
 			}
 			targetDir = cwd
 		}
 		abs, absErr := filepath.Abs(targetDir)
 		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
+			return "", "", nil, false, nil, nil, fmt.Errorf("resolve target directory: %w", absErr)
 		}
 		targetDir = filepath.Clean(abs)
 		stateKey = "project:" + targetDir
@@ -204,16 +273,39 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		if strings.TrimSpace(homeDir) == "" {
 			h, hErr := os.UserHomeDir()
 			if hErr != nil {
-				return "", "", nil, nil, fmt.Errorf("get home directory: %w", hErr)
+				return "", "", nil, false, nil, nil, fmt.Errorf("get home directory: %w", hErr)
 			}
 			homeDir = h
 		}
 		abs, absErr := filepath.Abs(homeDir)
 		if absErr != nil {
-			return "", "", nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
+			return "", "", nil, false, nil, nil, fmt.Errorf("resolve home directory: %w", absErr)
 		}
 		homeDir = filepath.Clean(abs)
 		stateKey = "global:" + homeDir
+	}
+
+	if len(opts.Agents) > 0 {
+		agents = slices.Clone(opts.Agents)
+	} else if autoDetect {
+		detectHomeDir := homeDir
+		if strings.TrimSpace(detectHomeDir) == "" {
+			if h, hErr := os.UserHomeDir(); hErr == nil {
+				detectHomeDir = h
+			}
+		}
+		detectProjectDir := ""
+		if scope == ScopeProject {
+			detectProjectDir = targetDir
+		}
+		if detected := DetectAgents(detectHomeDir, detectProjectDir); len(detected) > 0 {
+			agents = detected
+			autoDetected = true
+		} else {
+			agents = slices.Clone(DefaultAgents)
+		}
+	} else {
+		agents = slices.Clone(DefaultAgents)
 	}
 
 	seenInstr := make(map[string]bool)
@@ -268,7 +360,7 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 		}
 	}
 
-	return scope, stateKey, instrTargets, skillRoots, nil
+	return scope, stateKey, agents, autoDetected, instrTargets, skillRoots, nil
 }
 
 var syncMu sync.Mutex
@@ -286,7 +378,7 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		defer syncMu.Unlock()
 	}
 
-	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
+	scope, stateKey, agents, autoDetected, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -340,7 +432,11 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	res := &Result{DryRun: opts.DryRun}
+	res := &Result{
+		Agents:       agents,
+		AutoDetected: autoDetected,
+		DryRun:       opts.DryRun,
+	}
 	syncedSkillNames := make(map[string]bool)
 	newFileHashes := make(map[string]string)
 
@@ -471,7 +567,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 		defer syncMu.Unlock()
 	}
 
-	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
+	scope, stateKey, _, _, instrTargets, _, err := resolveTargets(opts, "", false)
 	if err != nil {
 		return nil, err
 	}

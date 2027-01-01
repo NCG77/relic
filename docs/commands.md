@@ -11,7 +11,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
-| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
+| `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` auto-detects installed agents (fallback: all; override with `--agents all`) |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
@@ -111,19 +111,20 @@ relic push             # Push local STYLE.md commits to origin
 Writes merged `AGENTS.md` + `STYLE.md` + active `skills/` (skipping `disable-model-invocation: true` skills) to coding agent directories.
 
 ```bash
-# Sync into current project (Claude Code, Cursor, Codex, Antigravity)
+# Sync into current project (auto-detects installed agents; falls back to all four if none found)
 relic sync --project
 
 # Stealth mode for team/work repos: hides synced paths in .git/info/exclude (does not edit .gitignore)
 relic sync --project --exclude
 
-# Sync globally into user home agent folders
+# Sync globally into user home agent folders (auto-detects installed agents)
 relic sync --global
 relic sync -g
 
-# Target specific agents (claude, cursor, codex, antigravity, gemini, all)
+# Target specific agents or explicitly sync all four (claude, cursor, codex, antigravity, gemini, all)
 relic sync --project --agents claude,cursor
 relic sync --project --agents gemini
+relic sync --project --agents all
 
 # Sync only skills belonging to a profile
 relic sync --project --exclude --profile ui
@@ -204,7 +205,7 @@ relic handoff clear [--dir <path>]
 - **Sections & aliases** (`--section` / `-s`, case-insensitive): `goal` (`current goal`, `current_goal`), `decision` (`decisions`, `context`), `done` (`completed`), `next` (`next steps`, `next_steps`, `todo`, default), `blocker` (`blockers`, `notes`). Custom heading names are kept as-is.
 - **Line sanitization**: Bullet items must be single-line without `\r`, `\n`, or NUL bytes (leading `- ` / `* ` markers are stripped). Goal text rejects NUL bytes.
 - **`--track`**: Opts out of `.git/info/exclude` (and removes any existing Relic memory exclude block).
-- **`--sync`**: Immediately runs `relic sync --project` on `--dir` for all default agents, embedding `.relic/memory.md` inside the synced instruction block.
+- **`--sync`**: Immediately runs `relic sync --project` on `--dir` for auto-detected agents (falling back to all four if none are detected), embedding `.relic/memory.md` inside the synced instruction block.
 - **Automatic sync injection**: When `<project>/.relic/memory.md` exists, `relic sync --project` appends it inside `<!-- relic:start --> ... <!-- relic:end -->` in `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/relic.mdc`. Projects without it are unchanged.
 
 ---
