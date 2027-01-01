@@ -530,7 +530,11 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 	if !strings.Contains(res.stdout, "cleaned "+agentsMD) && !strings.Contains(res.stdout, "cleaned ") {
 		t.Fatalf("expected cleaned hybrid AGENTS.md in stdout:\n%s", res.stdout)
 	}
-	if !strings.Contains(res.stdout, "cleaned "+cursorRule) {
+	resolvedCursorRule := cursorRule
+	if eval, err := filepath.EvalSymlinks(cursorRule); err == nil {
+		resolvedCursorRule = eval
+	}
+	if !strings.Contains(res.stdout, "cleaned "+cursorRule) && !strings.Contains(res.stdout, "cleaned "+resolvedCursorRule) {
 		t.Fatalf("expected cleaned hybrid relic.mdc in stdout:\n%s", res.stdout)
 	}
 	if !strings.Contains(res.stderr, "preserved unmanaged skill directorie(s):") {
