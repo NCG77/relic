@@ -280,13 +280,44 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("--branch rejected without --allow-writes", func(t *testing.T) {
+	t.Run("--branch matching active branch succeeds without --allow-writes", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
-		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source="+repoBrain, "--branch", "feature-x")
+		session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--source="+repoBrain, "-b", "main")
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style"})
-		assertMCPToolError(t, res, err, "--allow-writes")
+		if err != nil || res.IsError || !strings.Contains(firstMCPText(res), "MAIN_BRANCH_RULE") {
+			t.Fatalf("--branch main get_style failed: err=%v text=%q", err, firstMCPText(res))
+		}
+		if gotBranch := runTestGitOutput(t, repoBrain, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("branch mutated in read-only mode: got %q, want main", gotBranch)
+		}
+	})
+
+	t.Run("mismatched --branch fails fast at startup without --allow-writes", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		cmd := newRelicCmd(ctx, bin, relicHome, "mcp", "--source="+repoBrain, "--branch", "feature-x")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit code 1, got err=%v (stderr=%q)", err, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("expected zero bytes on stdout, got %q", stdout.String())
+		}
+		msg := stderr.String()
+		if !strings.Contains(msg, "git -C") || !strings.Contains(msg, "switch feature-x") || !strings.Contains(msg, "relic use") {
+			t.Fatalf("expected git switch / relic use guidance on stderr, got %q", msg)
+		}
+		if strings.Contains(msg, "--allow-writes") {
+			t.Fatalf("read-only startup error should not steer to --allow-writes, got %q", msg)
+		}
 		if gotBranch := runTestGitOutput(t, repoBrain, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
 			t.Fatalf("branch mutated in read-only mode: got %q, want main", gotBranch)
 		}
