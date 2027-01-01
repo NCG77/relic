@@ -29,7 +29,7 @@ func TestMCP_ConcurrentWritesAndReads(t *testing.T) {
 	projDir := t.TempDir()
 	runTestGit(t, projDir, "init")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
@@ -74,10 +74,8 @@ func TestMCP_ConcurrentWritesAndReads(t *testing.T) {
 
 	// Concurrent save_style_rule calls.
 	for i := range styleWriters {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			rule := fmt.Sprintf("Concurrent style rule %02d must be preserved.", idx)
+		wg.Go(func() {
+			rule := fmt.Sprintf("Concurrent style rule %02d must be preserved.", i)
 			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 				Name: "save_style_rule",
 				Arguments: map[string]any{
@@ -87,19 +85,17 @@ func TestMCP_ConcurrentWritesAndReads(t *testing.T) {
 			})
 			text := firstMCPText(res)
 			if callErr != nil || (res != nil && res.IsError) {
-				recordErr("save_style_rule[%d] failed: err=%v text=%q", idx, callErr, text)
+				recordErr("save_style_rule[%d] failed: err=%v text=%q", i, callErr, text)
 				return
 			}
 			if strings.Contains(text, "git commit warning") {
-				recordErr("save_style_rule[%d] hit git commit warning: %q", idx, text)
+				recordErr("save_style_rule[%d] hit git commit warning: %q", i, text)
 			}
-		}(i)
+		})
 	}
 
 	// Concurrent replace_style_rule -> forget_style_rule sequence alongside other writes.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		repRes, repErr := session.CallTool(ctx, &mcp.CallToolParams{
 			Name: "replace_style_rule",
 			Arguments: map[string]any{
@@ -127,58 +123,54 @@ func TestMCP_ConcurrentWritesAndReads(t *testing.T) {
 		if strings.Contains(firstMCPText(fgtRes), "git commit warning") {
 			recordErr("forget_style_rule hit git commit warning: %q", firstMCPText(fgtRes))
 		}
-	}()
+	})
 
 	// Concurrent save_project_context calls.
 	for i := range contextWriters {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 				Name: "save_project_context",
 				Arguments: map[string]any{
 					"project":       "concurrent-app",
 					"project_dir":   projDir,
-					"decisions":     []string{fmt.Sprintf("Concurrent decision %02d recorded cleanly", idx)},
+					"decisions":     []string{fmt.Sprintf("Concurrent decision %02d recorded cleanly", i)},
 					"style_section": "Project Concurrency",
-					"style_rules":   []string{fmt.Sprintf("Project style rule %02d must persist.", idx)},
+					"style_rules":   []string{fmt.Sprintf("Project style rule %02d must persist.", i)},
 					"agent":         "test-agent",
 				},
 			})
 			text := firstMCPText(res)
 			if callErr != nil || (res != nil && res.IsError) {
-				recordErr("save_project_context[%d] failed: err=%v text=%q", idx, callErr, text)
+				recordErr("save_project_context[%d] failed: err=%v text=%q", i, callErr, text)
 				return
 			}
 			if strings.Contains(text, "git commit warning") {
-				recordErr("save_project_context[%d] hit git commit warning: %q", idx, text)
+				recordErr("save_project_context[%d] hit git commit warning: %q", i, text)
 			}
-		}(i)
+		})
 	}
 
 	// Concurrent save_project_memory calls.
 	for i := range memoryWriters {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 				Name: "save_project_memory",
 				Arguments: map[string]any{
 					"project_dir": projDir,
-					"goal":        fmt.Sprintf("Concurrent memory goal %02d", idx),
-					"next_steps":  []string{fmt.Sprintf("Verify step %02d", idx)},
+					"goal":        fmt.Sprintf("Concurrent memory goal %02d", i),
+					"next_steps":  []string{fmt.Sprintf("Verify step %02d", i)},
 					"agent":       "test-agent",
 				},
 			})
 			text := firstMCPText(res)
 			if callErr != nil || (res != nil && res.IsError) {
-				recordErr("save_project_memory[%d] failed: err=%v text=%q", idx, callErr, text)
+				recordErr("save_project_memory[%d] failed: err=%v text=%q", i, callErr, text)
 				return
 			}
 			if strings.Contains(text, "git exclude warning") {
-				recordErr("save_project_memory[%d] hit git exclude warning: %q", idx, text)
+				recordErr("save_project_memory[%d] hit git exclude warning: %q", i, text)
 			}
-		}(i)
+		})
 	}
 
 	// Concurrent read-only tool calls running alongside writes.
@@ -195,20 +187,18 @@ func TestMCP_ConcurrentWritesAndReads(t *testing.T) {
 		{name: "get_project_context", args: map[string]any{"project": "concurrent-app"}},
 	}
 	for i := range readers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := range readCalls {
-				rc := readCalls[(idx+j)%len(readCalls)]
+				rc := readCalls[(i+j)%len(readCalls)]
 				res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
 					Name:      rc.name,
 					Arguments: rc.args,
 				})
 				if callErr != nil || (res != nil && res.IsError) {
-					recordErr("read %s[%d] failed: err=%v text=%q", rc.name, idx, callErr, firstMCPText(res))
+					recordErr("read %s[%d] failed: err=%v text=%q", rc.name, i, callErr, firstMCPText(res))
 				}
 			}
-		}(i)
+		})
 	}
 
 	wg.Wait()
