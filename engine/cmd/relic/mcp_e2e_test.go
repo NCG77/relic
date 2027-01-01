@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,55 +20,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var (
-	relicBinOnce sync.Once
-	relicBinDir  string
-	relicBinPath string
-	relicBinErr  error
-)
-
-func buildRelicBinary(t *testing.T) string {
-	t.Helper()
-	relicBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "relic-e2e-bin-*")
-		if err != nil {
-			relicBinErr = fmt.Errorf("create temp bin dir: %w", err)
-			return
-		}
-		relicBinDir = dir
-		name := "relic"
-		if runtime.GOOS == "windows" {
-			name += ".exe"
-		}
-		bin := filepath.Join(dir, name)
-		cmd := exec.Command("go", "build", "-o", bin, ".")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			relicBinErr = fmt.Errorf("go build relic failed: %w\n%s", err, string(out))
-			return
-		}
-		relicBinPath = bin
-	})
-	if relicBinErr != nil {
-		t.Fatalf("buildRelicBinary: %v", relicBinErr)
-	}
-	return relicBinPath
-}
-
-func envWithRelicHome(relicHome string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "RELIC_HOME=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	return append(env, "RELIC_HOME="+relicHome)
-}
-
 func newRelicCmd(ctx context.Context, bin, relicHome string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = envWithRelicHome(relicHome)
+	cmd.Env = filterSubprocessEnv(map[string]bool{"RELIC_HOME": true}, "RELIC_HOME="+relicHome)
 	return cmd
 }
 
@@ -131,7 +84,7 @@ func assertMCPToolError(t *testing.T, res *mcp.CallToolResult, err error, wantSu
 }
 
 func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eBinaryPath
 	relicHome, brainDir := setupActiveStarterBrain(t, true)
 	writeCLIFile(t, filepath.Join(brainDir, "projects", "demo", "STATUS.md"), "# Project Status: demo\n\n## Current Goal\n\nVerify stdio transport.\n")
 	runTestGit(t, brainDir, "add", ".")
@@ -244,7 +197,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 }
 
 func TestMCPSubprocess_CLIFlags(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eBinaryPath
 
 	// Set up an isolated RELIC_HOME with NO active brain, plus a local git brain with two branches.
 	relicHome := t.TempDir()
@@ -374,7 +327,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 }
 
 func TestMCPSubprocess_StdoutFraming(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eBinaryPath
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -574,7 +527,7 @@ func startAndHandshakeRawMCP(t *testing.T, ctx context.Context, bin, relicHome s
 }
 
 func TestMCPSubprocess_CleanShutdown(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eBinaryPath
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
 	t.Run("stdin EOF exits cleanly with code 0", func(t *testing.T) {

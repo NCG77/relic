@@ -793,20 +793,46 @@ func runTestGitOutput(t *testing.T, dir string, args ...string) string {
 	if dir != "" {
 		cmdArgs = append([]string{"-C", dir}, args...)
 	}
-	out, err := exec.Command("git", cmdArgs...).CombinedOutput()
+	cmd := exec.Command("git", cmdArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 	return strings.TrimSpace(string(out))
 }
 
-func initGitRepo(t *testing.T, dir string) {
+func initEmptyGitRepo(t *testing.T, dir string) {
 	t.Helper()
-	runTestGit(t, dir, "init")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	runTestGit(t, dir, "init", "-b", "main")
 	runTestGit(t, dir, "config", "user.email", "test@example.com")
 	runTestGit(t, dir, "config", "user.name", "Test User")
+}
+
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	initEmptyGitRepo(t, dir)
 	runTestGit(t, dir, "add", ".")
 	runTestGit(t, dir, "commit", "-m", "initial brain")
+}
+
+func filterSubprocessEnv(drop map[string]bool, overrides ...string) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if drop[strings.ToUpper(key)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, overrides...)
 }
 
 func firstMCPText(res *mcp.CallToolResult) string {
