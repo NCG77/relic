@@ -102,6 +102,12 @@ func TestCollectSafeSkillFiles_And_ListSafeCompanionFiles(t *testing.T) {
 	write("assets/disallowed.py", []byte("print('nope')\n"), 0o644)
 	write("assets/shebang.txt", []byte("#!/bin/sh\n"), 0o644)
 	write("assets/exec.md", []byte("# exec\n"), 0o755)
+	if info, err := os.Stat(filepath.Join(skillDir, "assets", "exec.md")); err == nil && info.Mode()&0o111 == 0 {
+		// Platforms without POSIX executable mode bits (e.g., Windows) do not preserve 0o755.
+		if err := os.Remove(filepath.Join(skillDir, "assets", "exec.md")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	collected, err := CollectSafeSkillFiles(skillDir)
 	if err != nil {
