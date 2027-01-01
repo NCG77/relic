@@ -328,103 +328,107 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 			Field:   "skills",
 			Message: fmt.Sprintf("missing or unreadable skills directory: %v", err),
 		})
-		return brain, errs, nil
-	}
-	if skillsInfo.Mode()&os.ModeSymlink != 0 {
+	} else if skillsInfo.Mode()&os.ModeSymlink != 0 {
 		errs = append(errs, ValidationError{
 			File:    skillsDir,
 			Field:   "skills",
 			Message: "skills directory must not be a symlink",
 		})
-		return brain, errs, nil
-	}
-	if !skillsInfo.IsDir() {
+	} else if !skillsInfo.IsDir() {
 		errs = append(errs, ValidationError{
 			File:    skillsDir,
 			Field:   "skills",
 			Message: "skills path must be a directory",
 		})
-		return brain, errs, nil
+	} else {
+		entries, err := os.ReadDir(skillsDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
+		}
+
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+
+		seenNames := make(map[string]string)
+		for _, entry := range entries {
+			skillDir := filepath.Join(skillsDir, entry.Name())
+			if entry.Type()&os.ModeSymlink != 0 {
+				errs = append(errs, ValidationError{
+					Skill:   entry.Name(),
+					File:    skillDir,
+					Field:   "skills",
+					Message: "skill entry must not be a symlink",
+				})
+				continue
+			}
+			if !entry.IsDir() {
+				continue
+			}
+
+			skillPath := filepath.Join(skillDir, "SKILL.md")
+
+			skillInfo, statErr := os.Lstat(skillPath)
+			if statErr != nil || skillInfo.IsDir() {
+				errs = append(errs, ValidationError{
+					Skill:   entry.Name(),
+					File:    skillPath,
+					Field:   "SKILL.md",
+					Message: "missing SKILL.md in skill directory",
+				})
+				continue
+			}
+			if skillInfo.Mode()&os.ModeSymlink != 0 {
+				errs = append(errs, ValidationError{
+					Skill:   entry.Name(),
+					File:    skillPath,
+					Field:   "SKILL.md",
+					Message: "SKILL.md must not be a symlink",
+				})
+				continue
+			}
+			if skillInfo.Size() > MaxMarkdownBytes {
+				errs = append(errs, ValidationError{
+					Skill:   entry.Name(),
+					File:    skillPath,
+					Field:   "SKILL.md",
+					Message: fmt.Sprintf("SKILL.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
+				})
+				continue
+			}
+
+			parsed, parseErr := ParseFile(skillPath)
+			if parseErr != nil {
+				errs = append(errs, ValidationError{
+					Skill:   entry.Name(),
+					File:    skillPath,
+					Field:   "frontmatter",
+					Message: parseErr.Error(),
+				})
+				continue
+			}
+
+			skillErrs := ValidateSkill(parsed)
+			errs = append(errs, skillErrs...)
+
+			if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
+				errs = append(errs, ValidationError{
+					Skill:   parsed.Name,
+					File:    skillPath,
+					Field:   "name",
+					Message: fmt.Sprintf("duplicate skill name %q (already defined in %s)", parsed.Name, prevFile),
+				})
+			} else if parsed.Name != "" {
+				seenNames[parsed.Name] = skillPath
+			}
+
+			brain.Skills = append(brain.Skills, parsed)
+		}
+
+		sort.Slice(brain.Skills, func(i, j int) bool {
+			return brain.Skills[i].Name < brain.Skills[j].Name
+		})
 	}
-
-	entries, err := os.ReadDir(skillsDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("read skills directory %q: %w", skillsDir, err)
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-
-	seenNames := make(map[string]string)
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-
-		skillDir := filepath.Join(skillsDir, entry.Name())
-		skillPath := filepath.Join(skillDir, "SKILL.md")
-
-		skillInfo, statErr := os.Lstat(skillPath)
-		if statErr != nil || skillInfo.IsDir() {
-			errs = append(errs, ValidationError{
-				Skill:   entry.Name(),
-				File:    skillPath,
-				Field:   "SKILL.md",
-				Message: "missing SKILL.md in skill directory",
-			})
-			continue
-		}
-		if skillInfo.Mode()&os.ModeSymlink != 0 {
-			errs = append(errs, ValidationError{
-				Skill:   entry.Name(),
-				File:    skillPath,
-				Field:   "SKILL.md",
-				Message: "SKILL.md must not be a symlink",
-			})
-			continue
-		}
-		if skillInfo.Size() > MaxMarkdownBytes {
-			errs = append(errs, ValidationError{
-				Skill:   entry.Name(),
-				File:    skillPath,
-				Field:   "SKILL.md",
-				Message: fmt.Sprintf("SKILL.md exceeds maximum size of %d bytes", MaxMarkdownBytes),
-			})
-			continue
-		}
-
-		parsed, parseErr := ParseFile(skillPath)
-		if parseErr != nil {
-			errs = append(errs, ValidationError{
-				Skill:   entry.Name(),
-				File:    skillPath,
-				Field:   "frontmatter",
-				Message: parseErr.Error(),
-			})
-			continue
-		}
-
-		skillErrs := ValidateSkill(parsed)
-		errs = append(errs, skillErrs...)
-
-		if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
-			errs = append(errs, ValidationError{
-				Skill:   parsed.Name,
-				File:    skillPath,
-				Field:   "name",
-				Message: fmt.Sprintf("duplicate skill name %q (already defined in %s)", parsed.Name, prevFile),
-			})
-		} else if parsed.Name != "" {
-			seenNames[parsed.Name] = skillPath
-		}
-
-		brain.Skills = append(brain.Skills, parsed)
-	}
-
-	sort.Slice(brain.Skills, func(i, j int) bool {
-		return brain.Skills[i].Name < brain.Skills[j].Name
-	})
 
 	brain.ProjectsDir = filepath.Join(dir, "projects")
 	projNames, projErrs := validateProjectsDir(brain.ProjectsDir)

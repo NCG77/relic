@@ -1,7 +1,9 @@
 package skill
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +66,9 @@ func Parse(content, parentDirName, filePath string) (*Skill, error) {
 
 	yamlBlock := strings.Join(lines[1:endIdx], "\n")
 	var fm Frontmatter
-	if err := yaml.Unmarshal([]byte(yamlBlock), &fm); err != nil {
+	dec := yaml.NewDecoder(strings.NewReader(yamlBlock))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fm); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse frontmatter in %q: %w", filePath, err)
 	}
 

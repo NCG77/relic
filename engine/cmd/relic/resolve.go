@@ -200,8 +200,22 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 	return entry, brain, nil
 }
 
+var validateBrainDir = skill.ValidateBrainDir
+
+func resolveActiveBrainDir() (string, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return "", err
+	}
+	entry, err := config.ActiveEntry(cfg)
+	if err != nil {
+		return "", err
+	}
+	return config.ResolveBrainSubdir(entry.LocalPath, entry.Subpath)
+}
+
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {
-	brain, valErrs, err := skill.ValidateBrainDir(dir)
+	brain, valErrs, err := validateBrainDir(dir)
 	if err != nil {
 		return nil, err
 	}

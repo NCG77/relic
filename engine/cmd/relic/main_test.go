@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NCG77/relic/engine/internal/config"
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestCLI_InitUseLearnReplaceForgetSyncUnsync(t *testing.T) {
@@ -1230,6 +1231,179 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 		if string(got) != "# Keep Existing\n" {
 			t.Fatalf("existing AGENTS.md overwritten: got %q", string(got))
+		}
+	})
+}
+
+func TestCLI_ValidateStrictFrontmatterSymlinksSinglePassAndProjectBudgets(t *testing.T) {
+	t.Run("misspelled frontmatter keys fail validate, sync, and compile", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			frontmatter string
+			wantField   string
+		}{
+			{
+				name:        "profile typo",
+				frontmatter: "name: typo-skill\ndescription: Typo skill.\nprofile: [core]\n",
+				wantField:   "profile",
+			},
+			{
+				name:        "disable_model_invocation typo",
+				frontmatter: "name: typo-skill\ndescription: Typo skill.\ndisable_model_invocation: true\n",
+				wantField:   "disable_model_invocation",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("RELIC_HOME", t.TempDir())
+				brainDir := filepath.Join(t.TempDir(), "typo-brain")
+				writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+				writeCLIFile(t, filepath.Join(brainDir, "skills", "typo-skill", "SKILL.md"), "---\n"+tc.frontmatter+"---\n\n# Body\n")
+
+				var stdout, stderr bytes.Buffer
+				if code := run([]string{"validate", brainDir}, &stdout, &stderr); code != 1 {
+					t.Fatalf("validate exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantField) {
+					t.Fatalf("expected stderr to mention unknown field %q, got:\n%s", tc.wantField, stderr.String())
+				}
+
+				stdout.Reset()
+				stderr.Reset()
+				if code := run([]string{"compile", brainDir, "--out", filepath.Join(t.TempDir(), "dist")}, &stdout, &stderr); code != 1 {
+					t.Fatalf("compile exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+
+				stdout.Reset()
+				stderr.Reset()
+				if code := run([]string{"sync", "--project", "--source", brainDir, "--dry-run"}, &stdout, &stderr); code != 1 {
+					t.Fatalf("sync exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("symlinked skill directory fails validate, sync, and compile", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "symlink-brain")
+		writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+		externalSkill := filepath.Join(t.TempDir(), "linked-skill")
+		writeCLIFile(t, filepath.Join(externalSkill, "SKILL.md"), "---\nname: linked-skill\ndescription: Linked.\n---\n\n# Linked\n")
+		if err := os.MkdirAll(filepath.Join(brainDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(externalSkill, filepath.Join(brainDir, "skills", "linked-skill")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"validate", brainDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("validate exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "symlink") {
+			t.Fatalf("expected symlink error on stderr, got:\n%s", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"compile", brainDir, "--out", filepath.Join(t.TempDir(), "dist")}, &stdout, &stderr); code != 1 {
+			t.Fatalf("compile exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"sync", "--project", "--source", brainDir, "--dry-run"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("sync exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("active brain validate runs ValidateBrainDir once with standard header", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "active-bad-brain")
+		writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+		writeCLIFile(t, filepath.Join(brainDir, "skills", "bad", "SKILL.md"), "---\nname: BAD\ndescription: Bad.\n---\n\n# Bad\n")
+
+		cfg := &config.Config{
+			ActiveBrain: "active-bad-brain",
+			Brains: map[string]config.BrainEntry{
+				"active-bad-brain": {
+					Name:      "active-bad-brain",
+					Source:    brainDir,
+					LocalPath: brainDir,
+					BrainDir:  brainDir,
+				},
+			},
+		}
+		if err := config.Save(cfg); err != nil {
+			t.Fatalf("config.Save failed: %v", err)
+		}
+
+		origValidate := validateBrainDir
+		calls := 0
+		validateBrainDir = func(dir string) (*skill.Brain, []skill.ValidationError, error) {
+			calls++
+			return origValidate(dir)
+		}
+		t.Cleanup(func() { validateBrainDir = origValidate })
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"validate"}, &stdout, &stderr); code != 1 {
+			t.Fatalf("validate active exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if calls != 1 {
+			t.Fatalf("ValidateBrainDir called %d times, want 1", calls)
+		}
+		resolvedBrainDir, err := filepath.EvalSymlinks(brainDir)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q) failed: %v", brainDir, err)
+		}
+		wantHeader := fmt.Sprintf("Validation failed for %s (", filepath.Clean(resolvedBrainDir))
+		if !strings.Contains(stderr.String(), wantHeader) || !strings.Contains(stderr.String(), "error(s)):") {
+			t.Fatalf("expected standard validation header %q, got:\n%s", wantHeader, stderr.String())
+		}
+	})
+
+	t.Run("missing skills and bad project slug both reported in one validate run", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "multi-err-brain")
+		writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+		if err := os.MkdirAll(filepath.Join(brainDir, "projects", "BAD_SLUG"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"validate", brainDir}, &stdout, &stderr); code != 1 {
+			t.Fatalf("validate exit code = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		errOut := stderr.String()
+		if !strings.Contains(errOut, "[skills]:") || !strings.Contains(errOut, "[projects]:") || !strings.Contains(errOut, "BAD_SLUG") {
+			t.Fatalf("expected both skills and projects errors on stderr, got:\n%s", errOut)
+		}
+	})
+
+	t.Run("over-budget project STYLE.md emits warning naming project path and exits 0", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		brainDir := filepath.Join(t.TempDir(), "budget-brain")
+		writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Brain\n")
+		writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+
+		var rules strings.Builder
+		rules.WriteString("# Project Code Style: my-app\n\n## General\n\n")
+		for i := 1; i <= 45; i++ {
+			fmt.Fprintf(&rules, "- Project style rule %d.\n", i)
+		}
+		writeCLIFile(t, filepath.Join(brainDir, "projects", "my-app", "STYLE.md"), rules.String())
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"validate", brainDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("validate exit code = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Valid brain:") {
+			t.Fatalf("expected Valid brain summary on stdout, got:\n%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "projects/my-app/STYLE.md") || !strings.Contains(stderr.String(), "45 rules") {
+			t.Fatalf("expected project STYLE.md budget warning on stderr, got:\n%s", stderr.String())
 		}
 	})
 }

@@ -388,6 +388,111 @@ func TestValidateBrainDir(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("symlinked skill directory rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		externalSkill := filepath.Join(t.TempDir(), "external-skill")
+		writeTestFile(t, filepath.Join(externalSkill, "SKILL.md"), "---\nname: linked-skill\ndescription: Linked.\n---\n\n# Linked\n")
+		if err := os.MkdirAll(filepath.Join(dir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(externalSkill, filepath.Join(dir, "skills", "linked-skill")); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		found := false
+		for _, ve := range errs {
+			if ve.Field == "skills" && strings.Contains(ve.Message, "symlink") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected symlink validation error on skills, got: %v", errs)
+		}
+	})
+
+	t.Run("missing skills directory still validates projects directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "BAD_SLUG"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		hasSkillsErr := false
+		hasProjectsErr := false
+		for _, ve := range errs {
+			if ve.Field == "skills" {
+				hasSkillsErr = true
+			}
+			if ve.Field == "projects" && strings.Contains(ve.Message, "BAD_SLUG") {
+				hasProjectsErr = true
+			}
+		}
+		if !hasSkillsErr || !hasProjectsErr {
+			t.Fatalf("expected both skills and projects errors, got: %v", errs)
+		}
+	})
+
+	t.Run("non-directory skills path still validates projects directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills"), "not a directory\n")
+		if err := os.MkdirAll(filepath.Join(dir, "projects", "BAD_SLUG"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		hasSkillsErr := false
+		hasProjectsErr := false
+		for _, ve := range errs {
+			if ve.Field == "skills" && strings.Contains(ve.Message, "must be a directory") {
+				hasSkillsErr = true
+			}
+			if ve.Field == "projects" && strings.Contains(ve.Message, "BAD_SLUG") {
+				hasProjectsErr = true
+			}
+		}
+		if !hasSkillsErr || !hasProjectsErr {
+			t.Fatalf("expected both skills and projects errors, got: %v", errs)
+		}
+	})
+
+	t.Run("empty frontmatter reports missing name and description", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Brain\n")
+		writeTestFile(t, filepath.Join(dir, "skills", "empty-fm", "SKILL.md"), "---\n---\n\n# Body\n")
+
+		_, errs, err := ValidateBrainDir(dir)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		hasNameErr := false
+		hasDescErr := false
+		for _, ve := range errs {
+			if ve.Field == "name" {
+				hasNameErr = true
+			}
+			if ve.Field == "description" {
+				hasDescErr = true
+			}
+		}
+		if !hasNameErr || !hasDescErr {
+			t.Fatalf("expected missing name and description errors, got: %v", errs)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {
