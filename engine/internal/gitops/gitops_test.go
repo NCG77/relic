@@ -265,6 +265,7 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 		"diff.evil.textconv",
 		"remote.origin.uploadpack",
 		"gpg.program",
+		"gpg.ssh.defaultKeyCommand",
 		"merge.evil.driver",
 	}
 
@@ -280,6 +281,10 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 
 			marker := filepath.Join(t.TempDir(), "pwn.marker")
 			payload := "sh -c 'printf EXECUTED > \"" + filepath.ToSlash(marker) + "\"'"
+			if key == "gpg.ssh.defaultKeyCommand" {
+				runTestGit(t, repo, "config", "commit.gpgsign", "true")
+				runTestGit(t, repo, "config", "gpg.format", "ssh")
+			}
 			runTestGit(t, repo, "config", key, payload)
 
 			if _, err := RepoRoot(repo); err == nil || !strings.Contains(err.Error(), "unsafe repo-local git config key") {
@@ -295,11 +300,11 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 		})
 	}
 
-	// Global config entries (e.g., user's ~/.gitconfig credential.helper or core.sshCommand)
-	// must NOT be rejected by repo-local config validation.
+	// Global config entries (e.g., user's ~/.gitconfig credential.helper, core.sshCommand,
+	// or gpg.ssh.defaultKeyCommand) must NOT be rejected by repo-local config validation.
 	t.Run("preserves_global_config", func(t *testing.T) {
 		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
-		writeFile(t, globalCfg, "[credential]\n\thelper = store\n[core]\n\tsshCommand = ssh\n")
+		writeFile(t, globalCfg, "[credential]\n\thelper = store\n[core]\n\tsshCommand = ssh\n[gpg \"ssh\"]\n\tdefaultKeyCommand = echo ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n")
 		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
 
 		repo := t.TempDir()
@@ -308,6 +313,7 @@ func TestGitOps_RejectsUnsafeRepoLocalConfig(t *testing.T) {
 		runTestGit(t, repo, "config", "user.name", "Test User")
 		// Empty repo-local reset value should also be allowed.
 		runTestGit(t, repo, "config", "credential.helper", "")
+		runTestGit(t, repo, "config", "gpg.ssh.defaultKeyCommand", "")
 
 		if _, err := RepoRoot(repo); err != nil {
 			t.Fatalf("RepoRoot() unexpectedly rejected global config: %v", err)
