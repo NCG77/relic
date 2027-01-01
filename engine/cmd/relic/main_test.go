@@ -1267,6 +1267,9 @@ func TestCLI_StatusGitAndSyncHealth(t *testing.T) {
 	}
 
 	projectDir := t.TempDir()
+	if realProjectDir, err := filepath.EvalSymlinks(projectDir); err == nil {
+		projectDir = realProjectDir
+	}
 	runTestGit(t, projectDir, "init")
 	origWD, _ := os.Getwd()
 	if err := os.Chdir(projectDir); err != nil {
