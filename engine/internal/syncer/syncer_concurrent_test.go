@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/NCG77/relic/engine/internal/config"
 )
@@ -135,6 +136,166 @@ func TestSyncUnsync_Concurrent(t *testing.T) {
 	}
 	assertNoLeftoverSyncTempDirs(t, filepath.Join(sharedDir, ".claude", "skills"))
 	assertNoLeftoverSyncTempDirs(t, filepath.Join(sharedDir, ".cursor", "skills"))
+}
+
+func TestSync_DisjointTargetsDoNotBlockAndDryRunIsLockFree(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Parallel Brain\n\nKeep code clean.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha skill.\n---\n\n# Alpha\n",
+	})
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+
+	// Seed dirA and dirC in sync-state.json first.
+	if _, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: dirA,
+		Agents:    []Agent{AgentClaude},
+	}); err != nil {
+		t.Fatalf("seed Sync dirA: %v", err)
+	}
+	if _, err := Sync(brain, Options{
+		Scope:     ScopeProject,
+		TargetDir: dirC,
+		Agents:    []Agent{AgentClaude},
+	}); err != nil {
+		t.Fatalf("seed Sync dirC: %v", err)
+	}
+
+	// Hold the per-target lock for dirA to simulate an in-flight Sync/Unsync on dirA.
+	unlockA := syncTargetLocks.Lock(canonicalStateKey(ScopeProject, "project:"+filepath.Clean(dirA)))
+	defer unlockA()
+
+	// 1. Sync on disjoint target dirB must complete without blocking on dirA's lock.
+	syncBDone := make(chan error, 1)
+	go func() {
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: dirB,
+			Agents:    []Agent{AgentClaude},
+		})
+		syncBDone <- err
+	}()
+	select {
+	case err := <-syncBDone:
+		if err != nil {
+			t.Fatalf("Sync on disjoint dirB failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync on disjoint dirB blocked while dirA target lock was held")
+	}
+
+	// 2. Unsync on disjoint target dirC must complete without blocking on dirA's lock
+	// and must preserve dirA and dirB in sync-state.json.
+	unsyncCDone := make(chan error, 1)
+	go func() {
+		_, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: dirC,
+			Agents:    []Agent{AgentClaude},
+		})
+		unsyncCDone <- err
+	}()
+	select {
+	case err := <-unsyncCDone:
+		if err != nil {
+			t.Fatalf("Unsync on disjoint dirC failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Unsync on disjoint dirC blocked while dirA target lock was held")
+	}
+
+	// 3. DryRun Sync and Unsync on dirA itself must remain completely lock-free.
+	drySyncDone := make(chan error, 1)
+	go func() {
+		_, err := Sync(brain, Options{
+			Scope:     ScopeProject,
+			TargetDir: dirA,
+			Agents:    []Agent{AgentClaude},
+			DryRun:    true,
+		})
+		drySyncDone <- err
+	}()
+	select {
+	case err := <-drySyncDone:
+		if err != nil {
+			t.Fatalf("DryRun Sync on dirA failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DryRun Sync blocked on held target lock")
+	}
+
+	dryUnsyncDone := make(chan error, 1)
+	go func() {
+		_, err := Unsync(Options{
+			Scope:     ScopeProject,
+			TargetDir: dirA,
+			Agents:    []Agent{AgentClaude},
+			DryRun:    true,
+		})
+		dryUnsyncDone <- err
+	}()
+	select {
+	case err := <-dryUnsyncDone:
+		if err != nil {
+			t.Fatalf("DryRun Unsync on dirA failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DryRun Unsync blocked on held target lock")
+	}
+
+	// 4. Verify sync-state.json preserved dirA and dirB while removing dirC.
+	state, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatalf("LoadSyncState: %v", err)
+	}
+	absA, _ := filepath.Abs(dirA)
+	absB, _ := filepath.Abs(dirB)
+	absC, _ := filepath.Abs(dirC)
+	if _, ok := state.Targets["project:"+filepath.Clean(absA)]; !ok {
+		t.Errorf("sync-state.json lost dirA record")
+	}
+	if _, ok := state.Targets["project:"+filepath.Clean(absB)]; !ok {
+		t.Errorf("sync-state.json missing dirB record")
+	}
+	if _, ok := state.Targets["project:"+filepath.Clean(absC)]; ok {
+		t.Errorf("sync-state.json still contains unsynced dirC record")
+	}
+
+	// 5. Non-dry-run Sync via a symlink to dirA must block until unlockA is released.
+	linkA := filepath.Join(t.TempDir(), "link-a")
+	if symErr := os.Symlink(dirA, linkA); symErr == nil {
+		symDone := make(chan error, 1)
+		go func() {
+			_, err := Sync(brain, Options{
+				Scope:     ScopeProject,
+				TargetDir: linkA,
+				Agents:    []Agent{AgentClaude},
+			})
+			symDone <- err
+		}()
+
+		select {
+		case err := <-symDone:
+			t.Fatalf("Sync via symlink to dirA did not serialize with dirA lock (err=%v)", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		unlockA()
+
+		select {
+		case err := <-symDone:
+			if err != nil {
+				t.Fatalf("Sync via symlink to dirA failed after unlock: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Sync via symlink to dirA did not complete after unlock")
+		}
+	}
 }
 
 func TestSwapDir_ConcurrentAndErrorPaths(t *testing.T) {
