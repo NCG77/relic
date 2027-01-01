@@ -143,7 +143,7 @@ const maxGitFileBytes = 1 << 20
 // It rejects symlinked .git, .git/info, and .git/info/exclude entries as well as
 // unverified external .git gitfile pointers.
 func ExcludeFile(dir string) (string, error) {
-	_, _, excludePath, err := resolveValidatedExcludePaths(dir)
+	_, _, excludePath, _, err := resolveValidatedExcludePaths(dir)
 	if err != nil {
 		return "", err
 	}
@@ -153,25 +153,18 @@ func ExcludeFile(dir string) (string, error) {
 // ReadExcludeFile validates the repository's exclude path and safely reads its contents.
 // Returns (nil, false, nil) if the exclude file does not exist yet.
 func ReadExcludeFile(dir string) ([]byte, bool, error) {
-	_, _, excludePath, err := resolveValidatedExcludePaths(dir)
+	_, _, excludePath, exists, err := resolveValidatedExcludePaths(dir)
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Lstat(excludePath)
+	if !exists {
+		return nil, false, nil
+	}
+	data, err := os.ReadFile(excludePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("stat git exclude file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, false, fmt.Errorf("refusing to read symlinked git exclude file")
-	}
-	if !info.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("refusing to read non-regular git exclude file")
-	}
-	data, err := os.ReadFile(excludePath)
-	if err != nil {
 		return nil, false, fmt.Errorf("read git exclude file: %w", err)
 	}
 	return data, true, nil
@@ -180,16 +173,12 @@ func ReadExcludeFile(dir string) ([]byte, bool, error) {
 // WriteExcludeFile validates the repository's Git directory, info directory, and exclude
 // file via os.Lstat and atomically writes content via a temp file in the validated info dir.
 func WriteExcludeFile(dir string, content []byte) error {
-	gitDir, infoDir, excludePath, err := resolveValidatedExcludePaths(dir)
+	gitDir, infoDir, excludePath, _, err := resolveValidatedExcludePaths(dir)
 	if err != nil {
 		return err
 	}
 
 	if err := ensureValidatedInfoDir(gitDir, infoDir); err != nil {
-		return err
-	}
-
-	if err := validateExcludeLeaf(infoDir, excludePath); err != nil {
 		return err
 	}
 
@@ -217,7 +206,7 @@ func WriteExcludeFile(dir string, content []byte) error {
 		return fmt.Errorf("close temp git exclude file: %w", err)
 	}
 
-	if err := validateExcludeLeaf(infoDir, excludePath); err != nil {
+	if _, err := validateExcludeLeaf(infoDir, excludePath); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, excludePath); err != nil {
@@ -227,24 +216,24 @@ func WriteExcludeFile(dir string, content []byte) error {
 	return nil
 }
 
-func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath string, err error) {
+func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath string, excludeExists bool, err error) {
 	repoRoot, err := RepoRoot(dir)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	realRepoRoot, err := filepath.EvalSymlinks(repoRoot)
 	if err != nil {
-		return "", "", "", fmt.Errorf("resolve repository root: %w", err)
+		return "", "", "", false, fmt.Errorf("resolve repository root: %w", err)
 	}
 	realRepoRoot = filepath.Clean(realRepoRoot)
 
 	dotGit := filepath.Join(realRepoRoot, ".git")
 	dotGitInfo, err := os.Lstat(dotGit)
 	if err != nil {
-		return "", "", "", fmt.Errorf("inspect .git entry: %w", err)
+		return "", "", "", false, fmt.Errorf("inspect .git entry: %w", err)
 	}
 	if dotGitInfo.Mode()&os.ModeSymlink != 0 {
-		return "", "", "", fmt.Errorf("refusing to use symlinked .git path")
+		return "", "", "", false, fmt.Errorf("refusing to use symlinked .git path")
 	}
 
 	var commonGitDir string
@@ -252,31 +241,32 @@ func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath stri
 	case dotGitInfo.IsDir():
 		realDotGit, evalErr := filepath.EvalSymlinks(dotGit)
 		if evalErr != nil {
-			return "", "", "", fmt.Errorf("resolve .git directory: %w", evalErr)
+			return "", "", "", false, fmt.Errorf("resolve .git directory: %w", evalErr)
 		}
 		if filepath.Clean(realDotGit) != dotGit {
-			return "", "", "", fmt.Errorf("refusing to use .git directory outside repository root")
+			return "", "", "", false, fmt.Errorf("refusing to use .git directory outside repository root")
 		}
 		commonGitDir = dotGit
 	case dotGitInfo.Mode().IsRegular():
 		commonGitDir, err = resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit, dotGitInfo)
 		if err != nil {
-			return "", "", "", err
+			return "", "", "", false, err
 		}
 	default:
-		return "", "", "", fmt.Errorf("unsupported .git entry type")
+		return "", "", "", false, fmt.Errorf("unsupported .git entry type")
 	}
 
 	infoDir = filepath.Join(commonGitDir, "info")
 	excludePath = filepath.Join(infoDir, "exclude")
 
-	if err := validateInfoDirIfPresent(commonGitDir, infoDir); err != nil {
-		return "", "", "", err
+	if _, err := validateInfoDirIfPresent(commonGitDir, infoDir); err != nil {
+		return "", "", "", false, err
 	}
-	if err := validateExcludeLeaf(infoDir, excludePath); err != nil {
-		return "", "", "", err
+	excludeExists, err = validateExcludeLeaf(infoDir, excludePath)
+	if err != nil {
+		return "", "", "", false, err
 	}
-	return commonGitDir, infoDir, excludePath, nil
+	return commonGitDir, infoDir, excludePath, excludeExists, nil
 }
 
 func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os.FileInfo) (string, error) {
@@ -311,52 +301,20 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 	}
 
 	// Verify that <gitdir>/gitdir exists as a regular non-symlink file and points back to <realRepoRoot>/.git.
-	backRefPath := filepath.Join(gitDir, "gitdir")
-	backRefInfo, err := os.Lstat(backRefPath)
+	backRef, err := readWorktreeRefPath(gitDir, "gitdir")
 	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return "", err
 	}
-	if backRefInfo.Mode()&os.ModeSymlink != 0 || !backRefInfo.Mode().IsRegular() || backRefInfo.Size() > maxGitFileBytes {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	backRefRaw, err := os.ReadFile(backRefPath)
-	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	backRef := strings.TrimSpace(strings.ReplaceAll(string(backRefRaw), "\r\n", "\n"))
-	if backRef == "" {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	if !filepath.IsAbs(backRef) {
-		backRef = filepath.Join(gitDir, backRef)
-	}
-	resolvedBackRef, err := filepath.EvalSymlinks(filepath.Clean(backRef))
+	resolvedBackRef, err := filepath.EvalSymlinks(backRef)
 	if err != nil || filepath.Clean(resolvedBackRef) != dotGit {
 		return "", fmt.Errorf("refusing to use unverified external gitdir")
 	}
 
 	// Resolve common git dir via <gitdir>/commondir and verify no symlinked components.
-	commonRefPath := filepath.Join(gitDir, "commondir")
-	commonRefInfo, err := os.Lstat(commonRefPath)
+	commonDir, err := readWorktreeRefPath(gitDir, "commondir")
 	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
+		return "", err
 	}
-	if commonRefInfo.Mode()&os.ModeSymlink != 0 || !commonRefInfo.Mode().IsRegular() || commonRefInfo.Size() > maxGitFileBytes {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	commonRefRaw, err := os.ReadFile(commonRefPath)
-	if err != nil {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	rawCommonDir := strings.TrimSpace(strings.ReplaceAll(string(commonRefRaw), "\r\n", "\n"))
-	if rawCommonDir == "" {
-		return "", fmt.Errorf("refusing to use unverified external gitdir")
-	}
-	commonDir := rawCommonDir
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(gitDir, commonDir)
-	}
-	commonDir = filepath.Clean(commonDir)
 
 	commonDirInfo, err := os.Lstat(commonDir)
 	if err != nil {
@@ -403,28 +361,51 @@ func resolveVerifiedWorktreeCommonDir(realRepoRoot, dotGit string, dotGitInfo os
 	return realCommonDir, nil
 }
 
-func validateInfoDirIfPresent(gitDir, infoDir string) error {
+func readWorktreeRefPath(gitDir, name string) (string, error) {
+	refPath := filepath.Join(gitDir, name)
+	info, err := os.Lstat(refPath)
+	if err != nil {
+		return "", fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > maxGitFileBytes {
+		return "", fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	raw, err := os.ReadFile(refPath)
+	if err != nil {
+		return "", fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	ref := strings.TrimSpace(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+	if ref == "" {
+		return "", fmt.Errorf("refusing to use unverified external gitdir")
+	}
+	if !filepath.IsAbs(ref) {
+		ref = filepath.Join(gitDir, ref)
+	}
+	return filepath.Clean(ref), nil
+}
+
+func validateInfoDirIfPresent(gitDir, infoDir string) (bool, error) {
 	info, err := os.Lstat(infoDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("stat git info directory: %w", err)
+		return false, fmt.Errorf("stat git info directory: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to use symlinked git info directory")
+		return false, fmt.Errorf("refusing to use symlinked git info directory")
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("git info path is not a directory")
+		return false, fmt.Errorf("git info path is not a directory")
 	}
 	realInfoDir, err := filepath.EvalSymlinks(infoDir)
 	if err != nil {
-		return fmt.Errorf("resolve git info directory: %w", err)
+		return false, fmt.Errorf("resolve git info directory: %w", err)
 	}
 	if filepath.Clean(realInfoDir) != filepath.Clean(infoDir) || filepath.Dir(filepath.Clean(realInfoDir)) != filepath.Clean(gitDir) {
-		return fmt.Errorf("refusing to use git info directory outside repository gitdir")
+		return false, fmt.Errorf("refusing to use git info directory outside repository gitdir")
 	}
-	return nil
+	return true, nil
 }
 
 func ensureValidatedInfoDir(gitDir, infoDir string) error {
@@ -436,44 +417,50 @@ func ensureValidatedInfoDir(gitDir, infoDir string) error {
 		return fmt.Errorf("refusing to use symlinked or non-directory gitdir")
 	}
 
-	if info, statErr := os.Lstat(infoDir); statErr != nil {
-		if !os.IsNotExist(statErr) {
-			return fmt.Errorf("stat git info directory: %w", statErr)
-		}
-		if mkErr := os.Mkdir(infoDir, 0o755); mkErr != nil && !os.IsExist(mkErr) {
-			return fmt.Errorf("create git info directory: %w", mkErr)
-		}
-	} else if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to use symlinked git info directory")
-	} else if !info.IsDir() {
-		return fmt.Errorf("git info path is not a directory")
+	exists, err := validateInfoDirIfPresent(gitDir, infoDir)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
 	}
 
-	return validateInfoDirIfPresent(gitDir, infoDir)
+	if mkErr := os.Mkdir(infoDir, 0o755); mkErr != nil && !os.IsExist(mkErr) {
+		return fmt.Errorf("create git info directory: %w", mkErr)
+	}
+
+	exists, err = validateInfoDirIfPresent(gitDir, infoDir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("git info directory does not exist after creation")
+	}
+	return nil
 }
 
-func validateExcludeLeaf(infoDir, excludePath string) error {
+func validateExcludeLeaf(infoDir, excludePath string) (bool, error) {
 	info, err := os.Lstat(excludePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("stat git exclude file: %w", err)
+		return false, fmt.Errorf("stat git exclude file: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to use symlinked git exclude file")
+		return false, fmt.Errorf("refusing to use symlinked git exclude file")
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to use non-regular git exclude file")
+		return false, fmt.Errorf("refusing to use non-regular git exclude file")
 	}
 	realExclude, err := filepath.EvalSymlinks(excludePath)
 	if err != nil {
-		return fmt.Errorf("resolve git exclude file: %w", err)
+		return false, fmt.Errorf("resolve git exclude file: %w", err)
 	}
 	if filepath.Clean(realExclude) != filepath.Clean(excludePath) || filepath.Dir(filepath.Clean(realExclude)) != filepath.Clean(infoDir) {
-		return fmt.Errorf("refusing to use git exclude file outside git info directory")
+		return false, fmt.Errorf("refusing to use git exclude file outside git info directory")
 	}
-	return nil
+	return true, nil
 }
 
 // OriginURL returns the remote origin URL of dir, or an empty string if unset.
