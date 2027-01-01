@@ -450,11 +450,21 @@ relic compile ./my-brain --out dist
 
 ## Publishing a GitHub Release (Maintainers)
 
-`.github/workflows/release.yml` runs a `verify` gate (`go vet ./...`, `go test -race -count=1 ./...`, and `relic validate ../starter-brain`) before building all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generating `checksums.txt`, and publishing a GitHub Release whenever a `v*` tag is pushed:
+`.github/workflows/release.yml` triggers on `v*` tags and runs a `verify` gate (tag format validation, `go vet ./...`, `go test -race -count=1 ./...`, and `relic validate ../starter-brain`) before building all 6 cross-platform binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`), generating `checksums.txt`, and publishing a GitHub Release.
+
+Tags must follow semantic version format:
+- **Stable releases:** `vX.Y.Z` (for example, `v0.1.1`) — published as the latest stable GitHub Release.
+- **Pre-releases:** `vX.Y.Z-<label>` (for example, `v0.2.0-rc.1` or `v0.2.0-beta.1`) — hyphenated tags publish as GitHub pre-releases (`prerelease: true`, `make_latest: false`) without replacing the latest stable release.
+- **Malformed tags:** Any `v*` tag that does not match `vX.Y.Z` or `vX.Y.Z-<label>` (such as `vtest`, `v1.0`, or `v0.2.0-`) fails immediately in `verify`.
 
 ```bash
+# Stable release
 git tag v0.1.1
 git push origin v0.1.1
+
+# Pre-release (does not replace Latest)
+git tag v0.2.0-rc.1
+git push origin v0.2.0-rc.1
 ```
 
 *(Ensure **Settings → Actions → General → Workflow permissions** allows read and write permissions for workflows on GitHub.)*
