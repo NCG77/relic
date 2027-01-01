@@ -40,9 +40,6 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
-	if relicBinDir != "" {
-		_ = os.RemoveAll(relicBinDir)
-	}
 	os.Exit(code)
 }
 
@@ -75,37 +72,23 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 }
 
 func (e *e2eEnv) subprocessEnv() []string {
-	skip := map[string]bool{
-		"HOME":            true,
-		"USERPROFILE":     true,
-		"HOMEDRIVE":       true,
-		"HOMEPATH":        true,
-		"RELIC_HOME":      true,
-		"XDG_CONFIG_HOME": true,
-		"GIT_DIR":         true,
-		"GIT_WORK_TREE":   true,
-		"GIT_INDEX_FILE":  true,
-	}
-
-	base := os.Environ()
-	out := make([]string, 0, len(base)+4)
-	for _, kv := range base {
-		key, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		if skip[strings.ToUpper(key)] {
-			continue
-		}
-		out = append(out, kv)
-	}
-	out = append(out,
+	return filterSubprocessEnv(
+		map[string]bool{
+			"HOME":            true,
+			"USERPROFILE":     true,
+			"HOMEDRIVE":       true,
+			"HOMEPATH":        true,
+			"RELIC_HOME":      true,
+			"XDG_CONFIG_HOME": true,
+			"GIT_DIR":         true,
+			"GIT_WORK_TREE":   true,
+			"GIT_INDEX_FILE":  true,
+		},
 		"HOME="+e.homeDir,
 		"USERPROFILE="+e.homeDir,
 		"RELIC_HOME="+e.relicHome,
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	return out
 }
 
 func (e *e2eEnv) run(t *testing.T, dir string, args ...string) e2eResult {
@@ -145,16 +128,6 @@ func (e *e2eEnv) mustRun(t *testing.T, dir string, args ...string) e2eResult {
 		t.Fatalf("relic %v exited %d (want 0)\nstdout:\n%s\nstderr:\n%s", args, res.exitCode, res.stdout, res.stderr)
 	}
 	return res
-}
-
-func e2eWriteFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir for %s: %v", path, err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
 }
 
 func e2eReadFile(t *testing.T, path string) string {
@@ -203,29 +176,6 @@ func e2eAssertManagedSkill(t *testing.T, skillDir string) {
 	e2eAssertFileContains(t, marker, "managed-by: relic")
 }
 
-func e2eGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmdArgs := args
-	if dir != "" {
-		cmdArgs = append([]string{"-C", dir}, args...)
-	}
-	cmd := exec.Command("git", cmdArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-	}
-}
-
-func e2eInitGitRepo(t *testing.T, dir string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", dir, err)
-	}
-	e2eGit(t, dir, "init", "-b", "main")
-	e2eGit(t, dir, "config", "user.email", "e2e@example.com")
-	e2eGit(t, dir, "config", "user.name", "E2E Tester")
-}
-
 func TestE2E_SyncAndUnsync_ProjectScopeWithExclude(t *testing.T) {
 	t.Parallel()
 
@@ -235,9 +185,9 @@ func TestE2E_SyncAndUnsync_ProjectScopeWithExclude(t *testing.T) {
 	env.mustRun(t, "", "use", brainDir)
 
 	projectDir := filepath.Join(env.workDir, "proj-repo")
-	e2eInitGitRepo(t, projectDir)
+	initEmptyGitRepo(t, projectDir)
 	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
-	e2eWriteFile(t, excludePath, "# user-managed exclude\n*.local\n")
+	writeCLIFile(t, excludePath, "# user-managed exclude\n*.local\n")
 
 	// Sync with --project and --exclude.
 	syncRes := env.mustRun(t, projectDir, "sync", "--project", "--exclude")
@@ -310,13 +260,13 @@ func TestE2E_SyncAndUnsync_GlobalScope(t *testing.T) {
 
 			env := newE2EEnv(t)
 			brainDir := filepath.Join(t.TempDir(), "global-brain")
-			e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Global E2E Brain\n")
-			e2eWriteFile(t, filepath.Join(brainDir, "skills", "global-skill", "SKILL.md"), "---\nname: global-skill\ndescription: Global test skill.\n---\n\n# Global Skill\n")
+			writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Global E2E Brain\n")
+			writeCLIFile(t, filepath.Join(brainDir, "skills", "global-skill", "SKILL.md"), "---\nname: global-skill\ndescription: Global test skill.\n---\n\n# Global Skill\n")
 			env.mustRun(t, "", "use", brainDir)
 
 			// Place an unrelated user file inside ~/.claude to ensure unsync preserves it.
 			userSettings := filepath.Join(env.homeDir, ".claude", "settings.json")
-			e2eWriteFile(t, userSettings, `{"theme":"dark"}`+"\n")
+			writeCLIFile(t, userSettings, `{"theme":"dark"}`+"\n")
 
 			syncRes := env.mustRun(t, env.workDir, "sync", flag)
 			if !strings.Contains(syncRes.stdout, "scope: global") {
@@ -372,8 +322,8 @@ func TestE2E_SyncAndUnsync_AgentsFilter(t *testing.T) {
 
 	env := newE2EEnv(t)
 	brainDir := filepath.Join(t.TempDir(), "agents-brain")
-	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Agent Filter Brain\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "sample", "SKILL.md"), "---\nname: sample\ndescription: Sample.\n---\n\n# Sample\n")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Agent Filter Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "sample", "SKILL.md"), "---\nname: sample\ndescription: Sample.\n---\n\n# Sample\n")
 	env.mustRun(t, "", "use", brainDir)
 
 	projectDir := filepath.Join(env.workDir, "agent-filter-proj")
@@ -414,11 +364,11 @@ func TestE2E_Sync_ProfileProjectNameAndNoProjectMemory(t *testing.T) {
 
 	env := newE2EEnv(t)
 	brainDir := filepath.Join(t.TempDir(), "profile-proj-brain")
-	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Profile Brain\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "go-style", "SKILL.md"), "---\nname: go-style\ndescription: Go coding.\nprofiles:\n  - coding\n---\n\n# Go Style\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "docs-tone", "SKILL.md"), "---\nname: docs-tone\ndescription: Docs writing.\nprofiles:\n  - writing\n---\n\n# Docs Tone\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "projects", "custom-alpha", "STATUS.md"), "# Status\n\n- Goal: Ship Alpha Custom Context\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "projects", "auto-repo", "STATUS.md"), "# Status\n\n- Goal: Auto Matched Repo Context\n")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Profile Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "go-style", "SKILL.md"), "---\nname: go-style\ndescription: Go coding.\nprofiles:\n  - coding\n---\n\n# Go Style\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "docs-tone", "SKILL.md"), "---\nname: docs-tone\ndescription: Docs writing.\nprofiles:\n  - writing\n---\n\n# Docs Tone\n")
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "custom-alpha", "STATUS.md"), "# Status\n\n- Goal: Ship Alpha Custom Context\n")
+	writeCLIFile(t, filepath.Join(brainDir, "projects", "auto-repo", "STATUS.md"), "# Status\n\n- Goal: Auto Matched Repo Context\n")
 	env.mustRun(t, "", "use", brainDir)
 
 	// 1. Test --profile coding + --project-name custom-alpha.
@@ -458,14 +408,14 @@ func TestE2E_Sync_ConflictPreservationForceAndAllowScripts(t *testing.T) {
 
 	env := newE2EEnv(t)
 	brainDir := filepath.Join(t.TempDir(), "scripts-brain")
-	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Scripted Brain\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Custom skill.\n---\n\n# Relic Custom Content\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "custom", "scripts", "setup.sh"), "#!/bin/sh\necho hello\n")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Scripted Brain\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Custom skill.\n---\n\n# Relic Custom Content\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "custom", "scripts", "setup.sh"), "#!/bin/sh\necho hello\n")
 	env.mustRun(t, "", "use", brainDir)
 
 	projectDir := filepath.Join(env.workDir, "conflict-proj")
 	unmanagedSkill := filepath.Join(projectDir, ".claude", "skills", "custom", "SKILL.md")
-	e2eWriteFile(t, unmanagedSkill, "# Hand-Written User Skill\n")
+	writeCLIFile(t, unmanagedSkill, "# Hand-Written User Skill\n")
 
 	// First sync without --force or --allow-scripts: preserves unmanaged dir and skips script.
 	res := env.mustRun(t, projectDir, "sync", "--project", "--agents", "claude,codex")
@@ -496,17 +446,17 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 
 	env := newE2EEnv(t)
 	brainDir := filepath.Join(t.TempDir(), "hybrid-brain")
-	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Relic Managed Rules\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
-	e2eWriteFile(t, filepath.Join(brainDir, "skills", "beta", "SKILL.md"), "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n")
+	writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Relic Managed Rules\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n")
+	writeCLIFile(t, filepath.Join(brainDir, "skills", "beta", "SKILL.md"), "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n")
 	env.mustRun(t, "", "use", brainDir)
 
 	projectDir := filepath.Join(env.workDir, "hybrid-proj")
-	e2eInitGitRepo(t, projectDir)
+	initEmptyGitRepo(t, projectDir)
 
 	// Pre-populate AGENTS.md with user-authored content before syncing.
 	agentsMD := filepath.Join(projectDir, "AGENTS.md")
-	e2eWriteFile(t, agentsMD, "# Project Local Instructions\n\nKeep this user section.\n")
+	writeCLIFile(t, agentsMD, "# Project Local Instructions\n\nKeep this user section.\n")
 
 	env.mustRun(t, projectDir, "sync", "--project", "--exclude")
 
@@ -517,7 +467,7 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 
 	// Manually edit .cursor/rules/relic.mdc so its SHA-256 no longer matches sync-state.json.
 	cursorRule := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
-	e2eWriteFile(t, cursorRule, e2eReadFile(t, cursorRule)+"\n# User hand-edit\n")
+	writeCLIFile(t, cursorRule, e2eReadFile(t, cursorRule)+"\n# User hand-edit\n")
 
 	// Strip .relic-managed from one synced skill directory so unsync treats it as unmanaged.
 	unmanagedBeta := filepath.Join(projectDir, ".claude", "skills", "beta")
@@ -562,17 +512,17 @@ func TestE2E_Sync_SourceBranchAndRefresh(t *testing.T) {
 
 		env := newE2EEnv(t)
 		localRepo := filepath.Join(t.TempDir(), "local-brain-repo")
-		e2eInitGitRepo(t, localRepo)
-		e2eWriteFile(t, filepath.Join(localRepo, "AGENTS.md"), "# Main Branch Brain\n")
-		e2eWriteFile(t, filepath.Join(localRepo, "skills", "base", "SKILL.md"), "---\nname: base\ndescription: Base.\n---\n\n# Base\n")
-		e2eGit(t, localRepo, "add", ".")
-		e2eGit(t, localRepo, "commit", "-m", "main branch")
+		initEmptyGitRepo(t, localRepo)
+		writeCLIFile(t, filepath.Join(localRepo, "AGENTS.md"), "# Main Branch Brain\n")
+		writeCLIFile(t, filepath.Join(localRepo, "skills", "base", "SKILL.md"), "---\nname: base\ndescription: Base.\n---\n\n# Base\n")
+		runTestGit(t, localRepo, "add", ".")
+		runTestGit(t, localRepo, "commit", "-m", "main branch")
 
-		e2eGit(t, localRepo, "switch", "-c", "feature-x")
-		e2eWriteFile(t, filepath.Join(localRepo, "AGENTS.md"), "# Feature X Branch Brain\n")
-		e2eGit(t, localRepo, "add", "AGENTS.md")
-		e2eGit(t, localRepo, "commit", "-m", "feature-x branch")
-		e2eGit(t, localRepo, "switch", "main")
+		runTestGit(t, localRepo, "switch", "-c", "feature-x")
+		writeCLIFile(t, filepath.Join(localRepo, "AGENTS.md"), "# Feature X Branch Brain\n")
+		runTestGit(t, localRepo, "add", "AGENTS.md")
+		runTestGit(t, localRepo, "commit", "-m", "feature-x branch")
+		runTestGit(t, localRepo, "switch", "main")
 
 		projectDir := filepath.Join(env.workDir, "branch-proj")
 		if err := os.MkdirAll(projectDir, 0o755); err != nil {
@@ -596,21 +546,21 @@ func TestE2E_Sync_SourceBranchAndRefresh(t *testing.T) {
 
 		// Create a local bare repository to act as the upstream remote with zero network access.
 		bareRemote := filepath.Join(t.TempDir(), "remote-brain.git")
-		e2eGit(t, "", "init", "--bare", bareRemote)
+		runTestGit(t, "", "init", "--bare", bareRemote)
 
 		seedDir := filepath.Join(t.TempDir(), "seed-brain")
-		e2eGit(t, "", "clone", bareRemote, seedDir)
-		e2eGit(t, seedDir, "config", "user.email", "e2e@example.com")
-		e2eGit(t, seedDir, "config", "user.name", "E2E Tester")
-		e2eWriteFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Remote Version 1\n")
-		e2eWriteFile(t, filepath.Join(seedDir, "skills", "netless", "SKILL.md"), "---\nname: netless\ndescription: Offline.\n---\n\n# Netless\n")
-		e2eGit(t, seedDir, "add", ".")
-		e2eGit(t, seedDir, "commit", "-m", "v1")
-		e2eGit(t, seedDir, "push", "-u", "origin", "HEAD")
+		runTestGit(t, "", "clone", bareRemote, seedDir)
+		runTestGit(t, seedDir, "config", "user.email", "e2e@example.com")
+		runTestGit(t, seedDir, "config", "user.name", "E2E Tester")
+		writeCLIFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Remote Version 1\n")
+		writeCLIFile(t, filepath.Join(seedDir, "skills", "netless", "SKILL.md"), "---\nname: netless\ndescription: Offline.\n---\n\n# Netless\n")
+		runTestGit(t, seedDir, "add", ".")
+		runTestGit(t, seedDir, "commit", "-m", "v1")
+		runTestGit(t, seedDir, "push", "-u", "origin", "HEAD")
 
 		// Clone into RELIC_HOME cache and register as a pinned remote brain in config.json.
 		cachedBrain := filepath.Join(env.relicHome, "brains", "octocat", "e2e-remote")
-		e2eGit(t, "", "clone", bareRemote, cachedBrain)
+		runTestGit(t, "", "clone", bareRemote, cachedBrain)
 
 		cfg := config.Config{
 			ActiveBrain: "octocat/e2e-remote",
@@ -629,13 +579,13 @@ func TestE2E_Sync_SourceBranchAndRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal config: %v", err)
 		}
-		e2eWriteFile(t, filepath.Join(env.relicHome, "config.json"), string(cfgBytes)+"\n")
+		writeCLIFile(t, filepath.Join(env.relicHome, "config.json"), string(cfgBytes)+"\n")
 
 		// Push a new upstream commit after pinning.
-		e2eWriteFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Remote Version 2 Refreshed\n")
-		e2eGit(t, seedDir, "add", "AGENTS.md")
-		e2eGit(t, seedDir, "commit", "-m", "v2")
-		e2eGit(t, seedDir, "push")
+		writeCLIFile(t, filepath.Join(seedDir, "AGENTS.md"), "# Remote Version 2 Refreshed\n")
+		runTestGit(t, seedDir, "add", "AGENTS.md")
+		runTestGit(t, seedDir, "commit", "-m", "v2")
+		runTestGit(t, seedDir, "push")
 
 		projectDir := filepath.Join(env.workDir, "refresh-proj")
 		if err := os.MkdirAll(projectDir, 0o755); err != nil {
@@ -661,12 +611,12 @@ func TestE2E_DryRunHelpAndErrorExitCodes(t *testing.T) {
 
 		env := newE2EEnv(t)
 		brainDir := filepath.Join(t.TempDir(), "dryrun-brain")
-		e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Dry Run Brain\n")
-		e2eWriteFile(t, filepath.Join(brainDir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo.\n---\n\n# Demo\n")
+		writeCLIFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Dry Run Brain\n")
+		writeCLIFile(t, filepath.Join(brainDir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: Demo.\n---\n\n# Demo\n")
 		env.mustRun(t, "", "use", brainDir)
 
 		projectDir := filepath.Join(env.workDir, "dryrun-proj")
-		e2eInitGitRepo(t, projectDir)
+		initEmptyGitRepo(t, projectDir)
 		excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
 		origExclude := e2eReadFile(t, excludePath)
 
