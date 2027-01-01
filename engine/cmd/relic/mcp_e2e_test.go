@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,55 +20,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var (
-	relicBinOnce sync.Once
-	relicBinDir  string
-	relicBinPath string
-	relicBinErr  error
-)
-
-func buildRelicBinary(t *testing.T) string {
+func newRelicCmd(t *testing.T, ctx context.Context, bin, relicHome string, args ...string) *exec.Cmd {
 	t.Helper()
-	relicBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "relic-e2e-bin-*")
-		if err != nil {
-			relicBinErr = fmt.Errorf("create temp bin dir: %w", err)
-			return
-		}
-		relicBinDir = dir
-		name := "relic"
-		if runtime.GOOS == "windows" {
-			name += ".exe"
-		}
-		bin := filepath.Join(dir, name)
-		cmd := exec.Command("go", "build", "-o", bin, ".")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			relicBinErr = fmt.Errorf("go build relic failed: %w\n%s", err, string(out))
-			return
-		}
-		relicBinPath = bin
-	})
-	if relicBinErr != nil {
-		t.Fatalf("buildRelicBinary: %v", relicBinErr)
-	}
-	return relicBinPath
-}
-
-func envWithRelicHome(relicHome string) []string {
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "RELIC_HOME=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	return append(env, "RELIC_HOME="+relicHome)
-}
-
-func newRelicCmd(ctx context.Context, bin, relicHome string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = envWithRelicHome(relicHome)
+	cmd.Env = isolatedSubprocessEnv(t.TempDir(), relicHome)
 	return cmd
 }
 
@@ -97,7 +51,7 @@ func setupActiveStarterBrain(t *testing.T, withGit bool) (relicHome, brainDir st
 func connectSubprocessMCP(t *testing.T, ctx context.Context, bin, relicHome string, mcpArgs ...string) (*mcp.ClientSession, *bytes.Buffer) {
 	t.Helper()
 	args := append([]string{"mcp"}, mcpArgs...)
-	cmd := newRelicCmd(ctx, bin, relicHome, args...)
+	cmd := newRelicCmd(t, ctx, bin, relicHome, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -131,7 +85,7 @@ func assertMCPToolError(t *testing.T, res *mcp.CallToolResult, err error, wantSu
 }
 
 func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eRelicBinary(t)
 	relicHome, brainDir := setupActiveStarterBrain(t, true)
 	writeCLIFile(t, filepath.Join(brainDir, "projects", "demo", "STATUS.md"), "# Project Status: demo\n\n## Current Goal\n\nVerify stdio transport.\n")
 	runTestGit(t, brainDir, "add", ".")
@@ -244,7 +198,7 @@ func TestMCPSubprocess_CommandTransport_ReadOnlyAndAllowWrites(t *testing.T) {
 }
 
 func TestMCPSubprocess_CLIFlags(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eRelicBinary(t)
 
 	// Set up an isolated RELIC_HOME with NO active brain, plus a local git brain with two branches.
 	relicHome := t.TempDir()
@@ -333,7 +287,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 
-				cmd := newRelicCmd(ctx, bin, relicHome, tc.args...)
+				cmd := newRelicCmd(t, ctx, bin, relicHome, tc.args...)
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout = &stdout
 				cmd.Stderr = &stderr
@@ -357,7 +311,7 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		cmd := newRelicCmd(ctx, bin, relicHome, "mcp", "--help")
+		cmd := newRelicCmd(t, ctx, bin, relicHome, "mcp", "--help")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -374,13 +328,13 @@ func TestMCPSubprocess_CLIFlags(t *testing.T) {
 }
 
 func TestMCPSubprocess_StdoutFraming(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eRelicBinary(t)
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	cmd := newRelicCmd(ctx, bin, relicHome, "mcp")
+	cmd := newRelicCmd(t, ctx, bin, relicHome, "mcp")
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe stdin: %v", err)
@@ -513,7 +467,7 @@ func TestMCPSubprocess_StdoutFraming(t *testing.T) {
 
 func startAndHandshakeRawMCP(t *testing.T, ctx context.Context, bin, relicHome string) (*exec.Cmd, *os.File, *bufio.Scanner, *bytes.Buffer) {
 	t.Helper()
-	cmd := newRelicCmd(ctx, bin, relicHome, "mcp")
+	cmd := newRelicCmd(t, ctx, bin, relicHome, "mcp")
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe stdin: %v", err)
@@ -574,7 +528,7 @@ func startAndHandshakeRawMCP(t *testing.T, ctx context.Context, bin, relicHome s
 }
 
 func TestMCPSubprocess_CleanShutdown(t *testing.T) {
-	bin := buildRelicBinary(t)
+	bin := e2eRelicBinary(t)
 	relicHome, _ := setupActiveStarterBrain(t, false)
 
 	t.Run("stdin EOF exits cleanly with code 0", func(t *testing.T) {

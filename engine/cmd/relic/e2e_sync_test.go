@@ -4,47 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/syncer"
 )
-
-var e2eBinaryPath string
-
-func TestMain(m *testing.M) {
-	tmpDir, err := os.MkdirTemp("", "relic-e2e-bin-*")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "create temp dir for e2e binary: %v\n", err)
-		os.Exit(1)
-	}
-
-	binName := "relic"
-	if runtime.GOOS == "windows" {
-		binName += ".exe"
-	}
-	e2eBinaryPath = filepath.Join(tmpDir, binName)
-
-	buildCmd := exec.Command("go", "build", "-o", e2eBinaryPath, ".")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		fmt.Fprintf(os.Stderr, "build relic binary for e2e tests: %v\n%s\n", err, string(out))
-		os.Exit(1)
-	}
-
-	code := m.Run()
-	_ = os.RemoveAll(tmpDir)
-	if relicBinDir != "" {
-		_ = os.RemoveAll(relicBinDir)
-	}
-	os.Exit(code)
-}
 
 type e2eEnv struct {
 	homeDir   string
@@ -74,48 +42,15 @@ func newE2EEnv(t *testing.T) *e2eEnv {
 	return env
 }
 
-func (e *e2eEnv) subprocessEnv() []string {
-	skip := map[string]bool{
-		"HOME":            true,
-		"USERPROFILE":     true,
-		"HOMEDRIVE":       true,
-		"HOMEPATH":        true,
-		"RELIC_HOME":      true,
-		"XDG_CONFIG_HOME": true,
-		"GIT_DIR":         true,
-		"GIT_WORK_TREE":   true,
-		"GIT_INDEX_FILE":  true,
-	}
-
-	base := os.Environ()
-	out := make([]string, 0, len(base)+4)
-	for _, kv := range base {
-		key, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		if skip[strings.ToUpper(key)] {
-			continue
-		}
-		out = append(out, kv)
-	}
-	out = append(out,
-		"HOME="+e.homeDir,
-		"USERPROFILE="+e.homeDir,
-		"RELIC_HOME="+e.relicHome,
-		"GIT_TERMINAL_PROMPT=0",
-	)
-	return out
-}
-
 func (e *e2eEnv) run(t *testing.T, dir string, args ...string) e2eResult {
 	t.Helper()
 	if dir == "" {
 		dir = e.workDir
 	}
-	cmd := exec.Command(e2eBinaryPath, args...)
+	bin := e2eRelicBinary(t)
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = e.subprocessEnv()
+	cmd.Env = isolatedSubprocessEnv(e.homeDir, e.relicHome)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -128,7 +63,7 @@ func (e *e2eEnv) run(t *testing.T, dir string, args ...string) e2eResult {
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
 		} else {
-			t.Fatalf("exec %q %v failed: %v", e2eBinaryPath, args, err)
+			t.Fatalf("exec %q %v failed: %v", bin, args, err)
 		}
 	}
 	return e2eResult{
