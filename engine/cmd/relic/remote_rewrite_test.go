@@ -122,6 +122,15 @@ func loadPersistedConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
+func evalTestPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", path, err)
+	}
+	return filepath.Clean(resolved)
+}
+
 func assertPersistedEntry(t *testing.T, cfg *config.Config, name string, wantRemote bool, wantBranch, wantLocalPath, wantBrainDir string) config.BrainEntry {
 	t.Helper()
 	entry, ok := cfg.Brains[name]
@@ -137,8 +146,9 @@ func assertPersistedEntry(t *testing.T, cfg *config.Config, name string, wantRem
 	if entry.LocalPath != wantLocalPath {
 		t.Fatalf("entry %q LocalPath = %q, want %q", name, entry.LocalPath, wantLocalPath)
 	}
-	if entry.BrainDir != wantBrainDir {
-		t.Fatalf("entry %q BrainDir = %q, want %q", name, entry.BrainDir, wantBrainDir)
+	wantRealBrainDir := evalTestPath(t, wantBrainDir)
+	if entry.BrainDir != wantRealBrainDir {
+		t.Fatalf("entry %q BrainDir = %q, want %q", name, entry.BrainDir, wantRealBrainDir)
 	}
 	return entry
 }
@@ -488,7 +498,8 @@ func TestResolveBrainWithOptions_RemoteCloneAndActiveForceRefresh(t *testing.T) 
 		if !strings.Contains(brain.AgentsMD, "Dev Brain v1") {
 			t.Fatalf("unexpected dev AGENTS.md: %q", brain.AgentsMD)
 		}
-		if !entry.IsRemote || entry.Branch != "dev" || entry.LocalPath != expectedDevPath || entry.BrainDir != expectedDevPath {
+		expectedDevBrainDir := evalTestPath(t, expectedDevPath)
+		if !entry.IsRemote || entry.Branch != "dev" || entry.LocalPath != expectedDevPath || entry.BrainDir != expectedDevBrainDir {
 			t.Fatalf("unexpected resolved entry: %+v", entry)
 		}
 		if entry.LastPulledAt.IsZero() {
