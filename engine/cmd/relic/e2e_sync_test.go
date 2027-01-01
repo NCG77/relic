@@ -515,7 +515,7 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 	e2eAssertFileContains(t, agentsMD, "<!-- relic:start -->")
 	e2eAssertFileContains(t, agentsMD, "Relic Managed Rules")
 
-	// Manually edit .cursor/rules/relic.mdc so its SHA-256 no longer matches sync-state.json.
+	// Add custom user rule outside the Relic markers in .cursor/rules/relic.mdc.
 	cursorRule := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
 	e2eWriteFile(t, cursorRule, e2eReadFile(t, cursorRule)+"\n# User hand-edit\n")
 
@@ -530,8 +530,12 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 	if !strings.Contains(res.stdout, "cleaned "+agentsMD) && !strings.Contains(res.stdout, "cleaned ") {
 		t.Fatalf("expected cleaned hybrid AGENTS.md in stdout:\n%s", res.stdout)
 	}
-	if !strings.Contains(res.stderr, "preserved modified instruction file(s):") {
-		t.Fatalf("expected modified instruction file warning on stderr:\n%s", res.stderr)
+	resolvedCursorRule := cursorRule
+	if eval, err := filepath.EvalSymlinks(cursorRule); err == nil {
+		resolvedCursorRule = eval
+	}
+	if !strings.Contains(res.stdout, "cleaned "+cursorRule) && !strings.Contains(res.stdout, "cleaned "+resolvedCursorRule) {
+		t.Fatalf("expected cleaned hybrid relic.mdc in stdout:\n%s", res.stdout)
 	}
 	if !strings.Contains(res.stderr, "preserved unmanaged skill directorie(s):") {
 		t.Fatalf("expected unmanaged skill dir warning on stderr:\n%s", res.stderr)
@@ -545,8 +549,10 @@ func TestE2E_Unsync_HybridBlocksAndPreservation(t *testing.T) {
 	// Purely Relic-managed CLAUDE.md is completely deleted.
 	e2eAssertNotExists(t, filepath.Join(projectDir, "CLAUDE.md"))
 
-	// Hand-edited relic.mdc is preserved untouched.
+	// Hybrid relic.mdc keeps user content outside markers and removes the Relic block.
 	e2eAssertFileContains(t, cursorRule, "# User hand-edit")
+	e2eAssertFileNotContains(t, cursorRule, "<!-- relic:start -->")
+	e2eAssertFileNotContains(t, cursorRule, "Relic Managed Rules")
 
 	// Managed skills removed; unmanaged beta preserved.
 	e2eAssertNotExists(t, filepath.Join(projectDir, ".claude", "skills", "alpha"))
@@ -787,4 +793,59 @@ func TestE2E_DryRunHelpAndErrorExitCodes(t *testing.T) {
 			t.Fatalf("sync with invalid --project-name exited %d, want 1 (stderr=%q)", badProjRes.exitCode, badProjRes.stderr)
 		}
 	})
+}
+
+func TestE2E_SyncPruneAndHandoffPreservesCursorRules(t *testing.T) {
+	t.Parallel()
+
+	env := newE2EEnv(t)
+	brainDir := filepath.Join(t.TempDir(), "prune-cursor-brain")
+	e2eWriteFile(t, filepath.Join(brainDir, "AGENTS.md"), "# Shared Brain Rules\n")
+	e2eWriteFile(t, filepath.Join(brainDir, "skills", "coding-skill", "SKILL.md"), "---\nname: coding-skill\ndescription: Coding.\nprofiles: [coding]\n---\n\n# Coding\n")
+	e2eWriteFile(t, filepath.Join(brainDir, "skills", "review-skill", "SKILL.md"), "---\nname: review-skill\ndescription: Review.\nprofiles: [review]\n---\n\n# Review\n")
+	env.mustRun(t, "", "use", brainDir)
+
+	projectDir := filepath.Join(env.workDir, "prune-cursor-proj")
+	e2eInitGitRepo(t, projectDir)
+
+	// 1. Sync all skills and append custom Cursor rule outside Relic markers.
+	env.mustRun(t, projectDir, "sync", "--project", "--exclude")
+	cursorRule := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+	e2eWriteFile(t, cursorRule, e2eReadFile(t, cursorRule)+"\n# Project Custom Cursor Rule\n")
+
+	// 2. Run `relic handoff save --sync` and verify custom Cursor rule survives alongside handoff memory.
+	handoffRes := env.mustRun(t, projectDir, "handoff", "save", "--goal", "Ship marker-safe sync", "--sync")
+	if !strings.Contains(handoffRes.stdout, "Synced project memory") {
+		t.Fatalf("unexpected handoff --sync stdout:\n%s", handoffRes.stdout)
+	}
+	e2eAssertFileContains(t, cursorRule, "# Project Custom Cursor Rule")
+	e2eAssertFileContains(t, cursorRule, "Ship marker-safe sync")
+	e2eAssertFileContains(t, cursorRule, "<!-- relic:start -->")
+	e2eAssertFileContains(t, cursorRule, "<!-- relic:end -->")
+
+	// 3. Switch profile to review with --dry-run, then apply, verifying pruned skill output.
+	dryRes := env.mustRun(t, projectDir, "sync", "--project", "--profile", "review", "--dry-run")
+	if !strings.Contains(dryRes.stdout, "  - prune ") || !strings.Contains(dryRes.stdout, "coding-skill") {
+		t.Fatalf("expected dry-run prune output for coding-skill:\n%s", dryRes.stdout)
+	}
+	e2eAssertExists(t, filepath.Join(projectDir, ".claude", "skills", "coding-skill"))
+
+	pruneRes := env.mustRun(t, projectDir, "sync", "--project", "--profile", "review")
+	if !strings.Contains(pruneRes.stdout, "  - pruned ") || !strings.Contains(pruneRes.stdout, "coding-skill") {
+		t.Fatalf("expected pruned output for coding-skill:\n%s", pruneRes.stdout)
+	}
+	e2eAssertNotExists(t, filepath.Join(projectDir, ".claude", "skills", "coding-skill"))
+	e2eAssertExists(t, filepath.Join(projectDir, ".claude", "skills", "review-skill"))
+	e2eAssertFileContains(t, cursorRule, "# Project Custom Cursor Rule")
+
+	// 4. Overwrite relic.mdc with an unmarked user-edited file and verify handoff --sync warns and preserves it.
+	unmarkedCustom := "---\ndescription: Hand-written\nalwaysApply: true\n---\n\n# Keep me\n"
+	e2eWriteFile(t, cursorRule, unmarkedCustom)
+	warnRes := env.mustRun(t, projectDir, "handoff", "note", "--sync", "Follow-up note")
+	if !strings.Contains(warnRes.stderr, "warning: skipped modified instruction file(s):") || !strings.Contains(warnRes.stderr, "--force") {
+		t.Fatalf("expected skipped instruction file warning on stderr:\n%s", warnRes.stderr)
+	}
+	if got := e2eReadFile(t, cursorRule); got != unmarkedCustom {
+		t.Fatalf("unmarked custom relic.mdc was overwritten:\n%s", got)
+	}
 }

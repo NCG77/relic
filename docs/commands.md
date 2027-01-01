@@ -12,7 +12,7 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 | `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
 | `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
 | `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
-| `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
+| `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; cleans Relic marker blocks and removes only `.relic-managed` dirs & unmodified legacy `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
 | `project` | `relic project [list\|init\|show\|path\|status\|note\|decide\|plan\|style\|export] [...]` | Alias: `proj`; manages `<brain>/projects/<slug>/` |
 | `learn` | `relic learn [--section <name>] "<rule>"` | `-s` alias for `--section` (default: `General`) |
@@ -155,8 +155,12 @@ relic sync --project --exclude --source NCG77/relic --branch personal --refresh
 | `codex` | `AGENTS.md`, `.agents/skills/<name>/` | `~/.codex/AGENTS.md`, `~/.agents/skills/<name>/` |
 | `antigravity` (alias: `gemini`) | `AGENTS.md`, `.agents/skills/<name>/` | `~/.gemini/GEMINI.md`, `~/.gemini/config/skills/<name>/` |
 
+- **Scoped stale-skill pruning**: Re-syncing after skill deletions, `--profile` switches, or brain changes removes obsolete `.relic-managed` skill folders under the targeted agent roots from disk, `$RELIC_HOME/sync-state.json`, and `.git/info/exclude`. Directories that no longer carry `.relic-managed` are left on disk with a warning (even with `--force`), and previously synced skills under untargeted `--agents` roots are untouched.
+- **Marker-block syncing for `.cursor/rules/relic.mdc`**: Relic writes managed instructions inside `<!-- relic:start --> ... <!-- relic:end -->` below the YAML frontmatter and updates only that block on subsequent `relic sync` and `relic handoff --sync` runs, preserving custom frontmatter and rules outside the markers.
+- **Legacy unmarked `.cursor/rules/relic.mdc` protection**: If an existing `.cursor/rules/relic.mdc` lacks Relic markers, `relic sync` checks its SHA-256 hash against `sync-state.json` and migrates it automatically when unmodified; locally edited unmarked files are skipped with a warning unless `--force` is passed.
+
 ### `relic unsync`
-Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks (deleting files only if emptied), Cursor's `.cursor/rules/relic.mdc` (only if its SHA-256 hash matches `file_hashes` in `sync-state.json`), skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
+Removes Relic-managed `<!-- relic:start --> ... <!-- relic:end -->` blocks from `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and marker-based `.cursor/rules/relic.mdc` (deleting files when empty, or deleting `relic.mdc` when only the default YAML frontmatter header or whitespace remains while preserving files with custom content). For legacy unmarked `.cursor/rules/relic.mdc` files, `relic unsync` deletes the file only if its SHA-256 hash matches `file_hashes` in `sync-state.json`. Also removes skill folders tracked in `$RELIC_HOME/sync-state.json` that still carry `.relic-managed`, and Relic's `# relic:start ... # relic:end` block in `.git/info/exclude` (in `--project` scope).
 
 ```bash
 relic unsync --project --dry-run

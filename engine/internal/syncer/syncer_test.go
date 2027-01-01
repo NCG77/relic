@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -828,6 +829,559 @@ func TestSyncAndUnsync_GitExcludeSecurityAndWorktree(t *testing.T) {
 			t.Fatal("expected ExcludeCleaned=true on worktree unsync")
 		}
 	})
+}
+
+func TestSync_PrunesStaleSkillsOnDeletionProfileAndBrainSwitch(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainV1 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain v1\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\nprofiles: [coding]\n---\n\n# Alpha\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\nprofiles: [review]\n---\n\n# Beta\n",
+		"skills/gamma/SKILL.md": "---\nname: gamma\ndescription: Gamma.\nprofiles: [coding, review]\n---\n\n# Gamma\n",
+	})
+
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+
+	// Initial sync with all skills and --exclude.
+	if _, err := Sync(brainV1, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+	}); err != nil {
+		t.Fatalf("initial Sync() error: %v", err)
+	}
+
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+	stateKey := "project:" + filepath.Clean(projectDir)
+
+	// 1. Switch profile to "review" -> alpha is pruned from disk, sync-state.json, and .git/info/exclude.
+	profileRes, err := Sync(brainV1, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Profile:   "review",
+		Exclude:   true,
+	})
+	if err != nil {
+		t.Fatalf("profile switch Sync() error: %v", err)
+	}
+	wantPruned := []string{
+		filepath.Join(projectDir, ".claude", "skills", "alpha"),
+		filepath.Join(projectDir, ".cursor", "skills", "alpha"),
+	}
+	if !slices.Equal(profileRes.PrunedSkillDirs, wantPruned) {
+		t.Fatalf("PrunedSkillDirs = %v, want %v", profileRes.PrunedSkillDirs, wantPruned)
+	}
+	for _, p := range wantPruned {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected pruned skill dir %q to be deleted", p)
+		}
+	}
+	st, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range wantPruned {
+		if slices.Contains(st.Targets[stateKey].SkillDirs, p) {
+			t.Fatalf("pruned skill %q must not remain in sync-state.json: %v", p, st.Targets[stateKey].SkillDirs)
+		}
+	}
+	excludeData, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(excludeData), "alpha/") {
+		t.Fatalf("pruned skill alpha/ must not remain in .git/info/exclude:\n%s", string(excludeData))
+	}
+	if !strings.Contains(string(excludeData), ".claude/skills/beta/") || !strings.Contains(string(excludeData), ".claude/skills/gamma/") {
+		t.Fatalf("active skills must remain in .git/info/exclude:\n%s", string(excludeData))
+	}
+
+	// 2. Remove skill "beta" from brain and re-sync without --exclude (prev.Excluded still updates exclude).
+	brainV2 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain v1\n",
+		"skills/gamma/SKILL.md": "---\nname: gamma\ndescription: Gamma.\nprofiles: [review]\n---\n\n# Gamma\n",
+	})
+	deleteRes, err := Sync(brainV2, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Profile:   "review",
+	})
+	if err != nil {
+		t.Fatalf("skill deletion Sync() error: %v", err)
+	}
+	wantDeleted := []string{
+		filepath.Join(projectDir, ".claude", "skills", "beta"),
+		filepath.Join(projectDir, ".cursor", "skills", "beta"),
+	}
+	if !slices.Equal(deleteRes.PrunedSkillDirs, wantDeleted) {
+		t.Fatalf("PrunedSkillDirs after deletion = %v, want %v", deleteRes.PrunedSkillDirs, wantDeleted)
+	}
+	for _, p := range wantDeleted {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected deleted skill %q to be removed", p)
+		}
+	}
+	excludeData, err = os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(excludeData), "beta/") {
+		t.Fatalf("deleted skill beta/ must be removed from .git/info/exclude:\n%s", string(excludeData))
+	}
+
+	// 3. Switch to a completely different brain with skill "delta" -> gamma is pruned, delta is synced.
+	brainOther := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Other Brain\n",
+		"skills/delta/SKILL.md": "---\nname: delta\ndescription: Delta.\n---\n\n# Delta\n",
+	})
+	switchRes, err := Sync(brainOther, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+		Exclude:   true,
+	})
+	if err != nil {
+		t.Fatalf("brain switch Sync() error: %v", err)
+	}
+	wantSwitched := []string{
+		filepath.Join(projectDir, ".claude", "skills", "gamma"),
+		filepath.Join(projectDir, ".cursor", "skills", "gamma"),
+	}
+	if !slices.Equal(switchRes.PrunedSkillDirs, wantSwitched) {
+		t.Fatalf("PrunedSkillDirs after brain switch = %v, want %v", switchRes.PrunedSkillDirs, wantSwitched)
+	}
+	for _, p := range wantSwitched {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected old brain skill %q to be pruned", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(projectDir, ".claude", "skills", "delta", "SKILL.md")); err != nil {
+		t.Fatalf("expected new brain skill delta to exist: %v", err)
+	}
+	st, err = config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(st.Targets[stateKey].SkillDirs, filepath.Join(projectDir, ".claude", "skills", "gamma")) {
+		t.Fatalf("gamma must not remain in sync-state.json: %v", st.Targets[stateKey].SkillDirs)
+	}
+	excludeData, err = os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(excludeData), "gamma/") || !strings.Contains(string(excludeData), ".claude/skills/delta/") {
+		t.Fatalf("unexpected .git/info/exclude after brain switch:\n%s", string(excludeData))
+	}
+}
+
+func TestSync_PreservesUnmarkedStaleSkillsAndUntargetedAgentRoots(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainV1 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+	})
+	projectDir := t.TempDir()
+	if _, err := Sync(brainV1, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude, AgentCursor},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove .relic-managed from claude's beta skill so it becomes user-owned.
+	claudeBeta := filepath.Join(projectDir, ".claude", "skills", "beta")
+	if err := os.Remove(filepath.Join(claudeBeta, ManagedMarkerFile)); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(claudeBeta, "SKILL.md"), "# User Taken Over Beta\n")
+
+	// Re-sync ONLY AgentClaude with brainV2 (beta removed) and Force: true.
+	brainV2 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	res, err := Sync(brainV2, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentClaude},
+		Force:     true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if len(res.PrunedSkillDirs) != 0 {
+		t.Fatalf("expected no pruned dirs (claude beta unmarked, cursor untargeted), got: %v", res.PrunedSkillDirs)
+	}
+	if len(res.SkippedSkills) != 1 || !strings.Contains(res.SkippedSkills[0], claudeBeta) {
+		t.Fatalf("expected unmarked stale claude beta in SkippedSkills, got: %v", res.SkippedSkills)
+	}
+
+	// Unmarked stale claude beta must remain untouched on disk, even with Force: true.
+	got, err := os.ReadFile(filepath.Join(claudeBeta, "SKILL.md"))
+	if err != nil || string(got) != "# User Taken Over Beta\n" {
+		t.Fatalf("unmarked stale skill was modified or deleted: %q err=%v", string(got), err)
+	}
+	// Untargeted cursor beta must remain untouched on disk and in sync-state.json.
+	cursorBeta := filepath.Join(projectDir, ".cursor", "skills", "beta")
+	if _, err := os.Stat(filepath.Join(cursorBeta, "SKILL.md")); err != nil {
+		t.Fatalf("untargeted agent skill must remain on disk: %v", err)
+	}
+
+	st, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateKey := "project:" + filepath.Clean(projectDir)
+	if slices.Contains(st.Targets[stateKey].SkillDirs, claudeBeta) {
+		t.Fatalf("unmarked stale skill %q must be removed from sync-state.json", claudeBeta)
+	}
+	if !slices.Contains(st.Targets[stateKey].SkillDirs, cursorBeta) {
+		t.Fatalf("untargeted agent skill %q must remain in sync-state.json: %v", cursorBeta, st.Targets[stateKey].SkillDirs)
+	}
+}
+
+func TestSync_DryRunReportsPrunedSkillsAndSkippedFilesWithoutMutating(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainV1 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain v1\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+		"skills/beta/SKILL.md":  "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+	})
+	projectDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", projectDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	if _, err := Sync(brainV1, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCursor},
+		Exclude:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace relic.mdc with a modified unmarked file.
+	mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+	customUnmarked := "---\ndescription: Custom\nalwaysApply: true\n---\n\n# Local custom cursor rule\n"
+	writeTestFile(t, mdcPath, customUnmarked)
+
+	stateBefore, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	excludePath := filepath.Join(projectDir, ".git", "info", "exclude")
+	excludeBefore, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	brainV2 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain v2\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	dryRes, err := Sync(brainV2, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCursor},
+		Exclude:   true,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("Sync(DryRun) error: %v", err)
+	}
+	wantPruned := filepath.Join(projectDir, ".cursor", "skills", "beta")
+	if !slices.Equal(dryRes.PrunedSkillDirs, []string{wantPruned}) {
+		t.Fatalf("dry-run PrunedSkillDirs = %v, want [%s]", dryRes.PrunedSkillDirs, wantPruned)
+	}
+	if len(dryRes.SkippedFiles) != 1 || !strings.Contains(dryRes.SkippedFiles[0], mdcPath) || !strings.Contains(dryRes.SkippedFiles[0], "--force") {
+		t.Fatalf("dry-run SkippedFiles = %v, want warning for %s", dryRes.SkippedFiles, mdcPath)
+	}
+	if slices.Contains(dryRes.ExcludeEntries, ".cursor/skills/beta/") {
+		t.Fatalf("dry-run ExcludeEntries should omit pruned skill: %v", dryRes.ExcludeEntries)
+	}
+
+	// Verify disk, sync-state.json, and .git/info/exclude are completely untouched.
+	if _, err := os.Stat(filepath.Join(wantPruned, "SKILL.md")); err != nil {
+		t.Fatalf("dry-run must not delete stale skill dir: %v", err)
+	}
+	gotMDC, err := os.ReadFile(mdcPath)
+	if err != nil || string(gotMDC) != customUnmarked {
+		t.Fatalf("dry-run must not modify relic.mdc: %q err=%v", string(gotMDC), err)
+	}
+	excludeAfter, err := os.ReadFile(excludePath)
+	if err != nil || string(excludeAfter) != string(excludeBefore) {
+		t.Fatalf("dry-run must not modify .git/info/exclude")
+	}
+	stateAfter, err := config.LoadSyncState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateKey := "project:" + filepath.Clean(projectDir)
+	if !slices.Equal(stateBefore.Targets[stateKey].SkillDirs, stateAfter.Targets[stateKey].SkillDirs) {
+		t.Fatalf("dry-run must not modify sync-state.json")
+	}
+}
+
+func TestSyncAndUnsync_CursorRuleMarkerBlocksPreserveCustomContent(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainV1 := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain v1\n\nRule 1.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	projectDir := t.TempDir()
+	if _, err := Sync(brainV1, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCursor},
+	}); err != nil {
+		t.Fatalf("initial Sync() error: %v", err)
+	}
+
+	mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+	initial, err := os.ReadFile(mdcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(initial), cursorRuleHeader+"\n\n"+relicStartMarker+"\n") || !strings.Contains(string(initial), relicEndMarker) {
+		t.Fatalf("unexpected initial relic.mdc format:\n%s", string(initial))
+	}
+
+	// Add custom frontmatter note and custom rules above and below the Relic markers.
+	customMDC := strings.Replace(string(initial),
+		"description: Relic engineering standards and personal coding style",
+		"description: Custom project cursor rules",
+		1,
+	)
+	customMDC = strings.Replace(customMDC,
+		relicStartMarker,
+		"# Custom Header Rule\n\n"+relicStartMarker,
+		1,
+	)
+	customMDC += "\n# Custom Footer Rule\n\nAlways use table-driven tests.\n"
+	writeTestFile(t, mdcPath, customMDC)
+
+	// Re-sync with updated brain and project memory -> only marked block updates.
+	writeTestFile(t, filepath.Join(projectDir, ".relic", "memory.md"), "# Project Memory\n\nFinish cursor marker work.\n")
+	brainV2 := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain v2\n\nRule 2.\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	res, err := Sync(brainV2, Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCursor},
+	})
+	if err != nil {
+		t.Fatalf("second Sync() error: %v", err)
+	}
+	if len(res.SkippedFiles) != 0 {
+		t.Fatalf("expected marked relic.mdc to update cleanly, got SkippedFiles=%v", res.SkippedFiles)
+	}
+
+	afterSync, err := os.ReadFile(mdcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(afterSync)
+	for _, want := range []string{
+		"description: Custom project cursor rules",
+		"# Custom Header Rule",
+		"# Brain v2",
+		"Finish cursor marker work.",
+		"# Custom Footer Rule",
+		"Always use table-driven tests.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected relic.mdc to contain %q, got:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "# Brain v1") {
+		t.Fatalf("expected old brain content to be replaced:\n%s", text)
+	}
+
+	// Unsync removes only the marked block and preserves custom frontmatter and custom rules.
+	unsyncRes, err := Unsync(Options{
+		Scope:     ScopeProject,
+		TargetDir: projectDir,
+		Agents:    []Agent{AgentCursor},
+	})
+	if err != nil {
+		t.Fatalf("Unsync() error: %v", err)
+	}
+	if !slices.Equal(unsyncRes.CleanedFiles, []string{mdcPath}) || len(unsyncRes.RemovedFiles) != 0 {
+		t.Fatalf("expected relic.mdc in CleanedFiles, got: %+v", unsyncRes)
+	}
+	afterUnsync, err := os.ReadFile(mdcPath)
+	if err != nil {
+		t.Fatalf("expected customized relic.mdc to remain after Unsync: %v", err)
+	}
+	unsyncText := string(afterUnsync)
+	if strings.Contains(unsyncText, relicStartMarker) || strings.Contains(unsyncText, "# Brain v2") {
+		t.Fatalf("expected Relic marked block to be removed on Unsync:\n%s", unsyncText)
+	}
+	if !strings.Contains(unsyncText, "description: Custom project cursor rules") || !strings.Contains(unsyncText, "# Custom Footer Rule") {
+		t.Fatalf("expected custom content to remain after Unsync:\n%s", unsyncText)
+	}
+}
+
+func TestSync_LegacyUnmarkedCursorRuleMigrationAndHashProtection(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain v2\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+
+	t.Run("unmodified legacy unmarked relic.mdc migrates automatically", func(t *testing.T) {
+		projectDir := t.TempDir()
+		mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		legacyContent := cursorRuleHeader + "\n\n# Legacy Brain v1\n"
+		writeTestFile(t, mdcPath, legacyContent)
+
+		stateKey := "project:" + filepath.Clean(projectDir)
+		st := &config.SyncState{
+			Targets: map[string]config.SyncRecord{
+				stateKey: {
+					InstructionFiles: []string{mdcPath},
+					FileHashes:       map[string]string{filepath.Clean(mdcPath): sha256Hex([]byte(legacyContent))},
+				},
+			},
+		}
+		if err := config.SaveSyncState(st); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCursor}})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if len(res.SkippedFiles) != 0 || !slices.Equal(res.InstructionFiles, []string{mdcPath}) {
+			t.Fatalf("expected automatic migration, got res=%+v", res)
+		}
+		got, err := os.ReadFile(mdcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), relicStartMarker) || !strings.Contains(string(got), "# Brain v2") {
+			t.Fatalf("expected migrated marker-block relic.mdc, got:\n%s", string(got))
+		}
+	})
+
+	t.Run("modified legacy unmarked relic.mdc is skipped and preserves hash record unless Force", func(t *testing.T) {
+		projectDir := t.TempDir()
+		mdcPath := filepath.Join(projectDir, ".cursor", "rules", "relic.mdc")
+		origLegacy := cursorRuleHeader + "\n\n# Legacy Brain v1\n"
+		origHash := sha256Hex([]byte(origLegacy))
+		editedLegacy := origLegacy + "\n# User local edits\n"
+		writeTestFile(t, mdcPath, editedLegacy)
+
+		stateKey := "project:" + filepath.Clean(projectDir)
+		st := &config.SyncState{
+			Targets: map[string]config.SyncRecord{
+				stateKey: {
+					InstructionFiles: []string{mdcPath},
+					FileHashes:       map[string]string{filepath.Clean(mdcPath): origHash},
+				},
+			},
+		}
+		if err := config.SaveSyncState(st); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCursor}})
+		if err != nil {
+			t.Fatalf("Sync() error: %v", err)
+		}
+		if len(res.SkippedFiles) != 1 || !strings.Contains(res.SkippedFiles[0], "--force") {
+			t.Fatalf("expected skipped file warning with --force, got: %v", res.SkippedFiles)
+		}
+		if len(res.InstructionFiles) != 0 {
+			t.Fatalf("skipped file must not be listed in InstructionFiles: %v", res.InstructionFiles)
+		}
+		got, err := os.ReadFile(mdcPath)
+		if err != nil || string(got) != editedLegacy {
+			t.Fatalf("edited legacy relic.mdc must be preserved: %q err=%v", string(got), err)
+		}
+		stAfter, err := config.LoadSyncState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHash := stAfter.Targets[stateKey].FileHashes[filepath.Clean(mdcPath)]; gotHash != origHash {
+			t.Fatalf("existing hash record must be preserved: got %q want %q", gotHash, origHash)
+		}
+
+		// With Force: true, migrates to marker-block format.
+		forceRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCursor}, Force: true})
+		if err != nil {
+			t.Fatalf("Sync(Force) error: %v", err)
+		}
+		if len(forceRes.SkippedFiles) != 0 || !slices.Equal(forceRes.InstructionFiles, []string{mdcPath}) {
+			t.Fatalf("expected Force sync to migrate relic.mdc, got: %+v", forceRes)
+		}
+		forcedData, err := os.ReadFile(mdcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(forcedData), relicStartMarker) || !strings.Contains(string(forcedData), "# Brain v2") {
+			t.Fatalf("expected marker-block relic.mdc after --force, got:\n%s", string(forcedData))
+		}
+	})
+}
+
+func TestSync_RefusesSymlinkOnStaleSkillPruning(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	brainV1 := loadTestBrain(t, map[string]string{
+		"AGENTS.md": "# Brain\n",
+		"skills/beta/SKILL.md": "---\nname: beta\ndescription: Beta.\n---\n\n# Beta\n",
+	})
+	projectDir := t.TempDir()
+	if _, err := Sync(brainV1, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace stale skill dir with a symlink pointing outside the repo to a dir that even has .relic-managed.
+	outsideTarget := t.TempDir()
+	writeTestFile(t, filepath.Join(outsideTarget, ManagedMarkerFile), managedMarkerContent)
+	writeTestFile(t, filepath.Join(outsideTarget, "keep.txt"), "precious")
+
+	claudeBeta := filepath.Join(projectDir, ".claude", "skills", "beta")
+	if err := os.RemoveAll(claudeBeta); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, claudeBeta); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	brainV2 := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	res, err := Sync(brainV2, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentClaude}})
+	if err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	if len(res.PrunedSkillDirs) != 0 {
+		t.Fatalf("symlinked stale skill must not be pruned: %v", res.PrunedSkillDirs)
+	}
+	if len(res.SkippedSkills) != 1 || !strings.Contains(res.SkippedSkills[0], "symlink") {
+		t.Fatalf("expected symlink warning in SkippedSkills, got: %v", res.SkippedSkills)
+	}
+	if _, err := os.Stat(filepath.Join(outsideTarget, "keep.txt")); err != nil {
+		t.Fatalf("outside symlink target must not be deleted: %v", err)
+	}
 }
 
 func writeTestFile(t *testing.T, path, content string) {

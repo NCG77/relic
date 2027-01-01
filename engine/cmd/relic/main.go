@@ -288,6 +288,19 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	for _, d := range res.SkillDirs {
 		fmt.Fprintf(stdout, "  - %s\n", d)
 	}
+	pruneVerb := "pruned"
+	if res.DryRun {
+		pruneVerb = "prune"
+	}
+	for _, d := range res.PrunedSkillDirs {
+		fmt.Fprintf(stdout, "  - %s %s\n", pruneVerb, d)
+	}
+	if len(res.SkippedFiles) > 0 {
+		fmt.Fprintln(stderr, "warning: skipped modified instruction file(s):")
+		for _, f := range res.SkippedFiles {
+			fmt.Fprintf(stderr, "  - %s\n", f)
+		}
+	}
 	if len(res.SkippedSkills) > 0 {
 		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
 		for _, s := range res.SkippedSkills {

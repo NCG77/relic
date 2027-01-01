@@ -361,6 +361,15 @@ func finishHandoffWrite(dir, savedPath string, track, doSync bool, stdout, stder
 			return 0
 		}
 		fmt.Fprintf(stdout, "Synced project memory into %d agent instruction file(s).\n", len(res.InstructionFiles))
+		for _, d := range res.PrunedSkillDirs {
+			fmt.Fprintf(stdout, "  - pruned %s\n", d)
+		}
+		if len(res.SkippedFiles) > 0 {
+			fmt.Fprintln(stderr, "warning: skipped modified instruction file(s):")
+			for _, f := range res.SkippedFiles {
+				fmt.Fprintf(stderr, "  - %s\n", f)
+			}
+		}
 	}
 	return 0
 }
