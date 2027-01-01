@@ -15,12 +15,14 @@ import (
 
 // CompileResult reports the validated Brain and generated output file paths.
 type CompileResult struct {
-	Brain        *skill.Brain
-	OutDir       string
-	BrainFull    string
-	LLMsTxt      string
-	ProfileFiles map[string]string
-	ProjectFiles map[string]string
+	Brain         *skill.Brain
+	OutDir        string
+	BrainFull     string
+	LLMsTxt       string
+	ProfileFiles  map[string]string
+	ProjectFiles  map[string]string
+	CommandsCount int
+	AgentsCount   int
 }
 
 // Compile validates brainDir and writes brain-full.md, llms.txt (including ## Projects when non-empty projects exist), profiles/*.md, and projects/*.md into outDir.
@@ -52,15 +54,27 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 
 	activeSkills := filterActiveSkills(brain.Skills)
 	profileMap := groupByProfile(activeSkills)
+	cmdProfileMap := groupCommandsByProfile(brain.Commands)
+	agentProfileMap := groupAgentsByProfile(brain.Agents)
 
-	profileNames := make([]string, 0, len(profileMap))
+	profileSet := make(map[string]struct{})
 	for name := range profileMap {
+		profileSet[name] = struct{}{}
+	}
+	for name := range cmdProfileMap {
+		profileSet[name] = struct{}{}
+	}
+	for name := range agentProfileMap {
+		profileSet[name] = struct{}{}
+	}
+	profileNames := make([]string, 0, len(profileSet))
+	for name := range profileSet {
 		profileNames = append(profileNames, name)
 	}
 	sort.Strings(profileNames)
 
 	combinedInstructions := brain.CombinedInstructions()
-	brainFullContent := renderCompiledBundle(combinedInstructions, activeSkills)
+	brainFullContent := renderCompiledBundle(combinedInstructions, activeSkills, brain.Commands, brain.Agents)
 	brainFullPath := filepath.Join(outDir, "brain-full.md")
 	if err := writeOutputFile(outRoot, outDir, "brain-full.md", brainFullContent); err != nil {
 		return nil, fmt.Errorf("write %q: %w", brainFullPath, err)
@@ -73,7 +87,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 			return nil, fmt.Errorf("create profiles directory %q: %w", profilesDir, err)
 		}
 		for _, profile := range profileNames {
-			content := renderCompiledBundle(combinedInstructions, profileMap[profile])
+			content := renderCompiledBundle(combinedInstructions, profileMap[profile], cmdProfileMap[profile], agentProfileMap[profile])
 			relPath := filepath.Join("profiles", profile+".md")
 			profilePath := filepath.Join(profilesDir, profile+".md")
 			if err := writeOutputFile(outRoot, outDir, relPath, content); err != nil {
@@ -125,12 +139,14 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	}
 
 	return &CompileResult{
-		Brain:        brain,
-		OutDir:       outDir,
-		BrainFull:    brainFullPath,
-		LLMsTxt:      llmsTxtPath,
-		ProfileFiles: profileFiles,
-		ProjectFiles: projectFiles,
+		Brain:         brain,
+		OutDir:        outDir,
+		BrainFull:     brainFullPath,
+		LLMsTxt:       llmsTxtPath,
+		ProfileFiles:  profileFiles,
+		ProjectFiles:  projectFiles,
+		CommandsCount: len(brain.Commands),
+		AgentsCount:   len(brain.Agents),
 	}, nil
 }
 
@@ -304,7 +320,37 @@ func groupByProfile(skills []*skill.Skill) map[string][]*skill.Skill {
 	return grouped
 }
 
-func renderCompiledBundle(agentsMD string, skills []*skill.Skill) string {
+func groupCommandsByProfile(commands []*skill.Command) map[string][]*skill.Command {
+	grouped := make(map[string][]*skill.Command)
+	for _, c := range commands {
+		seen := make(map[string]struct{}, len(c.Profiles))
+		for _, profile := range c.Profiles {
+			if _, ok := seen[profile]; ok {
+				continue
+			}
+			seen[profile] = struct{}{}
+			grouped[profile] = append(grouped[profile], c)
+		}
+	}
+	return grouped
+}
+
+func groupAgentsByProfile(agents []*skill.Agent) map[string][]*skill.Agent {
+	grouped := make(map[string][]*skill.Agent)
+	for _, a := range agents {
+		seen := make(map[string]struct{}, len(a.Profiles))
+		for _, profile := range a.Profiles {
+			if _, ok := seen[profile]; ok {
+				continue
+			}
+			seen[profile] = struct{}{}
+			grouped[profile] = append(grouped[profile], a)
+		}
+	}
+	return grouped
+}
+
+func renderCompiledBundle(agentsMD string, skills []*skill.Skill, commands []*skill.Command, agents []*skill.Agent) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimRight(agentsMD, "\n"))
 	b.WriteString("\n")
@@ -318,6 +364,42 @@ func renderCompiledBundle(agentsMD string, skills []*skill.Skill) string {
 		}
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(s.Body))
+		b.WriteString("\n")
+	}
+
+	for _, c := range commands {
+		b.WriteString("\n---\n\n")
+		fmt.Fprintf(&b, "## Command: `/%s`\n\n", c.Name)
+		fmt.Fprintf(&b, "> **Description:** %s\n", strings.TrimSpace(c.Description))
+		if len(c.Profiles) > 0 {
+			fmt.Fprintf(&b, "> **Profiles:** %s\n", strings.Join(c.Profiles, ", "))
+		}
+		if model := strings.TrimSpace(c.Model); model != "" {
+			fmt.Fprintf(&b, "> **Model:** %s\n", model)
+		}
+		if len(c.Tools) > 0 {
+			fmt.Fprintf(&b, "> **Tools:** %s\n", strings.Join(c.Tools, ", "))
+		}
+		b.WriteString("\n")
+		b.WriteString(strings.TrimSpace(c.Body))
+		b.WriteString("\n")
+	}
+
+	for _, a := range agents {
+		b.WriteString("\n---\n\n")
+		fmt.Fprintf(&b, "## Subagent: `%s`\n\n", a.Name)
+		fmt.Fprintf(&b, "> **Description:** %s\n", strings.TrimSpace(a.Description))
+		if len(a.Profiles) > 0 {
+			fmt.Fprintf(&b, "> **Profiles:** %s\n", strings.Join(a.Profiles, ", "))
+		}
+		if model := strings.TrimSpace(a.Model); model != "" {
+			fmt.Fprintf(&b, "> **Model:** %s\n", model)
+		}
+		if len(a.Tools) > 0 {
+			fmt.Fprintf(&b, "> **Tools:** %s\n", strings.Join(a.Tools, ", "))
+		}
+		b.WriteString("\n")
+		b.WriteString(strings.TrimSpace(a.Body))
 		b.WriteString("\n")
 	}
 
@@ -352,6 +434,44 @@ func renderLLMsTxt(brain *skill.Brain, profileNames, projectNames []string) stri
 				suffix = " (" + strings.Join(tags, "; ") + ")"
 			}
 			fmt.Fprintf(&b, "- [%s](skills/%s/SKILL.md): %s%s\n", s.Name, s.Name, desc, suffix)
+		}
+	}
+
+	if len(brain.Commands) > 0 {
+		b.WriteString("\n## Commands\n\n")
+		for _, c := range brain.Commands {
+			desc := strings.Join(strings.Fields(c.Description), " ")
+			var tags []string
+			if len(c.Profiles) > 0 {
+				tags = append(tags, "profiles: "+strings.Join(c.Profiles, ", "))
+			}
+			if model := strings.TrimSpace(c.Model); model != "" {
+				tags = append(tags, "model: "+model)
+			}
+			suffix := ""
+			if len(tags) > 0 {
+				suffix = " (" + strings.Join(tags, "; ") + ")"
+			}
+			fmt.Fprintf(&b, "- [/%s](commands/%s.md): %s%s\n", c.Name, c.Slug, desc, suffix)
+		}
+	}
+
+	if len(brain.Agents) > 0 {
+		b.WriteString("\n## Subagents\n\n")
+		for _, a := range brain.Agents {
+			desc := strings.Join(strings.Fields(a.Description), " ")
+			var tags []string
+			if len(a.Profiles) > 0 {
+				tags = append(tags, "profiles: "+strings.Join(a.Profiles, ", "))
+			}
+			if model := strings.TrimSpace(a.Model); model != "" {
+				tags = append(tags, "model: "+model)
+			}
+			suffix := ""
+			if len(tags) > 0 {
+				suffix = " (" + strings.Join(tags, "; ") + ")"
+			}
+			fmt.Fprintf(&b, "- [%s](agents/%s.md): %s%s\n", a.Name, a.Slug, desc, suffix)
 		}
 	}
 
