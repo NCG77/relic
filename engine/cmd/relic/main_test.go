@@ -1238,6 +1238,7 @@ func TestCLI_NameFirstResolutionAndBranchOverride(t *testing.T) {
 	t.Setenv("RELIC_HOME", t.TempDir())
 
 	root := t.TempDir()
+	unrelatedDir := t.TempDir()
 	workBrain := filepath.Join(root, "work", "brain")
 	personalBrain := filepath.Join(root, "personal", "brain")
 	writeCLIFile(t, filepath.Join(workBrain, "AGENTS.md"), "# Work Brain\n")
@@ -1305,7 +1306,6 @@ func TestCLI_NameFirstResolutionAndBranchOverride(t *testing.T) {
 	}
 
 	// Switch to an unrelated directory and resolve registered names across commands.
-	unrelatedDir := t.TempDir()
 	if err := os.Chdir(unrelatedDir); err != nil {
 		t.Fatal(err)
 	}
@@ -1429,6 +1429,14 @@ func TestCLI_ListMissingAndRemovePrune(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(betaDir, "skills"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	realAlphaDir, err := filepath.EvalSymlinks(alphaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realBetaDir, err := filepath.EvalSymlinks(betaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"use", alphaDir}, &stdout, &stderr); code != 0 {
@@ -1448,10 +1456,10 @@ func TestCLI_ListMissingAndRemovePrune(t *testing.T) {
 		t.Fatalf("list failed: %s", stderr.String())
 	}
 	listOut := stdout.String()
-	if !strings.Contains(listOut, "beta (local) -> "+betaDir+" [missing]") {
+	if !strings.Contains(listOut, "beta (local) -> "+realBetaDir+" [missing]") {
 		t.Fatalf("expected [missing] marker for beta, got:\n%s", listOut)
 	}
-	if strings.Contains(listOut, "alpha (local) -> "+alphaDir+" [missing]") {
+	if strings.Contains(listOut, "alpha (local) -> "+realAlphaDir+" [missing]") {
 		t.Fatalf("alpha should not be marked missing, got:\n%s", listOut)
 	}
 	if !strings.Contains(listOut, "Run 'relic remove --prune' to clean missing entries.") {
