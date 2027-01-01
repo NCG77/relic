@@ -76,6 +76,10 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 		"skills/audit/references/README.MD": "# Uppercase Extension\n",
 		"skills/audit/LICENSE": "MIT License\n",
 		"skills/audit/notes/empty.txt": "",
+		"skills/audit/README": "Plain README without extension\n",
+		"skills/audit/assets/template.html": "<html><body>Hello</body></html>\n",
+		"skills/audit/assets/empty.sql": "",
+		"skills/audit/references/schema.sql": "CREATE TABLE items (id INT);\n",
 		"skills/audit/scripts/run.sh": "#!/bin/sh\necho hi\n",
 		"skills/audit/helper.py": "print('hi')\n",
 		"skills/audit/win.ps1": "Write-Host hi\n",
@@ -102,23 +106,36 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 	if !slices.Equal(dryRes.SkippedScripts, res.SkippedScripts) {
 		t.Fatalf("dry-run SkippedScripts %v != real sync SkippedScripts %v", dryRes.SkippedScripts, res.SkippedScripts)
 	}
+	if !slices.Equal(dryRes.SkippedNonAllowlisted, res.SkippedNonAllowlisted) {
+		t.Fatalf("dry-run SkippedNonAllowlisted %v != real sync SkippedNonAllowlisted %v", dryRes.SkippedNonAllowlisted, res.SkippedNonAllowlisted)
+	}
 
-	expectedSkipped := []string{
-		"audit/helper.py",
+	expectedSkippedScripts := []string{
 		"audit/helpers/archive.txt",
 		"audit/helpers/elf.txt",
 		"audit/helpers/macho.txt",
-		"audit/helpers/payload.vbe",
 		"audit/helpers/pe.txt",
 		"audit/helpers/run",
 		"audit/helpers/shebang.txt",
-		"audit/helpers/task.hta",
 		"audit/helpers/tool.jar",
 		"audit/scripts/",
+	}
+	if !slices.Equal(res.SkippedScripts, expectedSkippedScripts) {
+		t.Fatalf("SkippedScripts = %v, want %v", res.SkippedScripts, expectedSkippedScripts)
+	}
+
+	expectedSkippedNonAllowlisted := []string{
+		"audit/README",
+		"audit/assets/empty.sql",
+		"audit/assets/template.html",
+		"audit/helper.py",
+		"audit/helpers/payload.vbe",
+		"audit/helpers/task.hta",
+		"audit/references/schema.sql",
 		"audit/win.ps1",
 	}
-	if !slices.Equal(res.SkippedScripts, expectedSkipped) {
-		t.Fatalf("SkippedScripts = %v, want %v", res.SkippedScripts, expectedSkipped)
+	if !slices.Equal(res.SkippedNonAllowlisted, expectedSkippedNonAllowlisted) {
+		t.Fatalf("SkippedNonAllowlisted = %v, want %v", res.SkippedNonAllowlisted, expectedSkippedNonAllowlisted)
 	}
 
 	skillDst := filepath.Join(projectDir, ".agents", "skills", "audit")
@@ -134,6 +151,10 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 	}
 
 	blockedPaths := []string{
+		filepath.Join(skillDst, "README"),
+		filepath.Join(skillDst, "assets", "template.html"),
+		filepath.Join(skillDst, "assets", "empty.sql"),
+		filepath.Join(skillDst, "references", "schema.sql"),
 		filepath.Join(skillDst, "scripts", "run.sh"),
 		filepath.Join(skillDst, "helper.py"),
 		filepath.Join(skillDst, "win.ps1"),
@@ -149,12 +170,12 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 	}
 	for _, blocked := range blockedPaths {
 		if _, err := os.Stat(blocked); !os.IsNotExist(err) {
-			t.Errorf("script/executable %q must not be copied without AllowScripts=true", blocked)
+			t.Errorf("skipped skill file %q must not be copied without AllowScripts=true", blocked)
 		}
 	}
 
 	optInRes, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: projectDir, Agents: []Agent{AgentCodex}, AllowScripts: true})
-	if err != nil || len(optInRes.SkippedScripts) != 0 {
+	if err != nil || len(optInRes.SkippedScripts) != 0 || len(optInRes.SkippedNonAllowlisted) != 0 {
 		t.Fatalf("Sync(AllowScripts) failed: res=%+v err=%v", optInRes, err)
 	}
 	for _, allowedWithOptIn := range blockedPaths {
@@ -165,9 +186,35 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 }
 
 func TestIsBlockedScriptFile_ReturnsErrorOnReadFailure(t *testing.T) {
-	missingPath := filepath.Join(t.TempDir(), "missing.txt")
-	if _, err := isBlockedScriptFile(missingPath, 0o644); err == nil {
+	dir := t.TempDir()
+	missingAllowlisted := filepath.Join(dir, "missing.txt")
+	if _, err := classifySkillFile(missingAllowlisted, 0o644); err == nil {
 		t.Fatal("expected error when allowlisted file cannot be opened")
+	}
+
+	missingNonAllowlisted := filepath.Join(dir, "missing.sql")
+	if _, err := classifySkillFile(missingNonAllowlisted, 0o644); err == nil {
+		t.Fatal("expected error when non-allowlisted file cannot be opened")
+	}
+
+	emptyNonAllowlisted := filepath.Join(dir, "empty.sql")
+	if err := os.WriteFile(emptyNonAllowlisted, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reason, err := classifySkillFile(emptyNonAllowlisted, 0o644)
+	if err != nil {
+		t.Fatalf("unexpected error for empty non-allowlisted file: %v", err)
+	}
+	if reason != skipNonAllowlisted {
+		t.Fatalf("empty non-allowlisted file reason = %v, want %v", reason, skipNonAllowlisted)
+	}
+
+	reason, err = classifySkillFile(emptyNonAllowlisted, 0o755)
+	if err != nil {
+		t.Fatalf("unexpected error for executable-mode file: %v", err)
+	}
+	if reason != skipScriptOrExecutable {
+		t.Fatalf("executable-mode file reason = %v, want %v", reason, skipScriptOrExecutable)
 	}
 }
 

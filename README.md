@@ -99,14 +99,14 @@ relic sync --project --agents claude,cursor --profile coding
 # Overwrite existing unmanaged skill folders with the same name (skipped by default)
 relic sync --project --force
 
-# Include scripts/ and executable files from skills (skipped by default)
+# Include scripts/, executables, and non-allowlisted skill files (skipped by default)
 relic sync --project --allow-scripts
 
 # Remove Relic-managed blocks, synced skill folders, and .git/info/exclude entries
 relic unsync --project
 ```
 
-By default, `relic sync` writes a `.relic-managed` marker into every skill folder it creates, **refuses to overwrite existing unmanaged folders** (unless `--force` is passed), and **skips `scripts/` and executable/script files** (unless `--allow-scripts` is passed).
+By default, `relic sync` writes a `.relic-managed` marker into every skill folder it creates, **refuses to overwrite existing unmanaged folders** (unless `--force` is passed), copies only allowlisted skill files (`.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, and `LICENSE`), and **skips `scripts/`, executable/script files, and non-allowlisted files** (unless `--allow-scripts` is passed).
 
 | Agent | `--project` Targets | `--global` Targets |
 | :--- | :--- | :--- |
@@ -243,7 +243,7 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 - **Transport & URL restrictions**: Remote sources accept only `https://github.com/...` and `git@github.com:...` (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected).
 - **Git hardening**: Every `git` call runs with `GIT_TERMINAL_PROMPT=0`, disabled hooks (`core.hooksPath=`), `core.fsmonitor=false`, disabled external diffs (`diff.external=`), disabled `ext`/`fd` protocols, and `submodule.recurse=false`; executable repo-local config keys (including `core.sshCommand`, `credential.helper`, `gpg.program`, `gpg.ssh.defaultKeyCommand`, and clean/smudge filters) are rejected; `clone` and `fetch` pass `--no-recurse-submodules`; branch/subpath names are validated; and `clone`, `add`, and `diff --cached` pass `--` option terminators.
 - **Symlink, exclude & path-traversal protection**: `validator`, `syncer`, `memory`, `project`, `copyBrainBlueprint`, and `load_skill` reject symlinks; `relic init` confines destination writes with `os.Root` (`O_CREATE|O_WRONLY|O_EXCL`); `gitops` validates `.git/info/exclude` paths (rejecting symlinked `.git`, `info`, or `exclude` and unverified external `.git` pointers) with atomic writes; `ResolveBrainSubdir`, `syncer`, `project`, and `load_skill` enforce path containment; and `validator`, `memory`, `project`, and `load_skill` enforce a `5 MiB` file-size cap on Markdown files.
-- **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and `scripts/` plus executable/script files are skipped unless `--allow-scripts` is passed.
+- **Safe sync & surgical `unsync`**: Skill folders created by Relic carry a `.relic-managed` marker; `sync` refuses to overwrite existing unmanaged directories unless `--force` is passed, `unsync` removes only marked directories recorded in `$RELIC_HOME/sync-state.json` (`0600` permissions), and by default `sync` copies only allowlisted skill files (`.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, and `LICENSE`) while skipping `scripts/`, executable-mode/executable-header files, and non-allowlisted files unless `--allow-scripts` is passed.
 - **Pinned remotes & read-only MCP default**: Remote brains never silently auto-pull (`relic pull --dry-run` previews commit and diff stat before applying), and `relic mcp` registers only the 7 read-only tools unless `--allow-writes` is explicitly passed (12 tools with `--allow-writes`).
 
 ---
