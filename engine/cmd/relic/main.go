@@ -278,9 +278,11 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if res.DryRun {
-		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), scope: %s):\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Dry-run sync plan for brain %q (%d skill(s), %d command(s), %d subagent(s), scope: %s):\n",
+			entry.Name, res.SkillsSynced, res.CommandsSynced, res.AgentsSynced, opts.Scope)
 	} else {
-		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), scope: %s)\n", entry.Name, res.SkillsSynced, opts.Scope)
+		fmt.Fprintf(stdout, "Synced brain %q (%d skill(s), %d command(s), %d subagent(s), scope: %s)\n",
+			entry.Name, res.SkillsSynced, res.CommandsSynced, res.AgentsSynced, opts.Scope)
 	}
 	for _, f := range res.InstructionFiles {
 		fmt.Fprintf(stdout, "  - %s\n", f)
@@ -288,10 +290,28 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	for _, d := range res.SkillDirs {
 		fmt.Fprintf(stdout, "  - %s\n", d)
 	}
+	for _, f := range res.CommandFiles {
+		fmt.Fprintf(stdout, "  - %s\n", f)
+	}
+	for _, f := range res.AgentFiles {
+		fmt.Fprintf(stdout, "  - %s\n", f)
+	}
 	if len(res.SkippedSkills) > 0 {
 		fmt.Fprintln(stderr, "warning: skipped existing skill directorie(s) not managed by Relic:")
 		for _, s := range res.SkippedSkills {
 			fmt.Fprintf(stderr, "  - %s\n", s)
+		}
+	}
+	if len(res.SkippedCommands) > 0 {
+		fmt.Fprintln(stderr, "warning: skipped existing command file(s) not managed by Relic:")
+		for _, c := range res.SkippedCommands {
+			fmt.Fprintf(stderr, "  - %s\n", c)
+		}
+	}
+	if len(res.SkippedAgents) > 0 {
+		fmt.Fprintln(stderr, "warning: skipped existing subagent file(s) not managed by Relic:")
+		for _, a := range res.SkippedAgents {
+			fmt.Fprintf(stderr, "  - %s\n", a)
 		}
 	}
 	if len(res.SkippedScripts) > 0 {
@@ -354,8 +374,9 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	total := len(res.RemovedFiles) + len(res.CleanedFiles) + len(res.RemovedDirs)
-	if total == 0 && !res.ExcludeCleaned && len(res.SkippedDirs) == 0 && len(res.SkippedFiles) == 0 {
+	total := len(res.RemovedFiles) + len(res.CleanedFiles) + len(res.RemovedDirs) + len(res.RemovedCommandFiles) + len(res.RemovedAgentFiles)
+	skippedTotal := len(res.SkippedDirs) + len(res.SkippedFiles) + len(res.SkippedCommandFiles) + len(res.SkippedAgentFiles)
+	if total == 0 && !res.ExcludeCleaned && skippedTotal == 0 {
 		fmt.Fprintln(stdout, "No Relic-managed files or skills found to remove.")
 		return 0
 	}
@@ -376,6 +397,12 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 	for _, d := range res.RemovedDirs {
 		fmt.Fprintf(stdout, "  - %s %s\n", removeVerb, d)
 	}
+	for _, f := range res.RemovedCommandFiles {
+		fmt.Fprintf(stdout, "  - %s %s\n", removeVerb, f)
+	}
+	for _, f := range res.RemovedAgentFiles {
+		fmt.Fprintf(stdout, "  - %s %s\n", removeVerb, f)
+	}
 	if len(res.SkippedFiles) > 0 {
 		fmt.Fprintln(stderr, "warning: preserved modified instruction file(s):")
 		for _, f := range res.SkippedFiles {
@@ -386,6 +413,18 @@ func runUnsync(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "warning: preserved unmanaged skill directorie(s):")
 		for _, d := range res.SkippedDirs {
 			fmt.Fprintf(stderr, "  - %s\n", d)
+		}
+	}
+	if len(res.SkippedCommandFiles) > 0 {
+		fmt.Fprintln(stderr, "warning: preserved modified or unmanaged command file(s):")
+		for _, f := range res.SkippedCommandFiles {
+			fmt.Fprintf(stderr, "  - %s\n", f)
+		}
+	}
+	if len(res.SkippedAgentFiles) > 0 {
+		fmt.Fprintln(stderr, "warning: preserved modified or unmanaged subagent file(s):")
+		for _, f := range res.SkippedAgentFiles {
+			fmt.Fprintf(stderr, "  - %s\n", f)
 		}
 	}
 	if res.ExcludeCleaned {
@@ -836,7 +875,8 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d style rule(s), %d project(s))\n", brain.Dir, len(brain.Skills), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
+	fmt.Fprintf(stdout, "Valid brain: %s (%d skill(s), %d command(s), %d subagent(s), %d style rule(s), %d project(s))\n",
+		brain.Dir, len(brain.Skills), len(brain.Commands), len(brain.Agents), style.CountRules(brain.StyleMD), len(brain.ProjectNames))
 	printBudgetWarnings(stderr, brain.StyleMD)
 	return 0
 }

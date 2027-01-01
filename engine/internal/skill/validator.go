@@ -59,7 +59,7 @@ func (e ValidationError) Error() string {
 	return e.Message
 }
 
-// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, and optional projects/.
+// Brain represents a validated brain directory containing AGENTS.md, optional STYLE.md, skills, optional commands/, optional agents/, and optional projects/.
 type Brain struct {
 	Dir          string
 	AgentsPath   string
@@ -69,6 +69,8 @@ type Brain struct {
 	ProjectsDir  string
 	ProjectNames []string
 	Skills       []*Skill
+	Commands     []*Command
+	Agents       []*Agent
 }
 
 // CombinedInstructions returns AGENTS.md merged with STYLE.md (when present).
@@ -431,7 +433,362 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 	brain.ProjectNames = projNames
 	errs = append(errs, projErrs...)
 
+	commands, cmdErrs := validateCommandsDir(filepath.Join(dir, "commands"))
+	brain.Commands = commands
+	errs = append(errs, cmdErrs...)
+
+	agents, agentErrs := validateAgentsDir(filepath.Join(dir, "agents"))
+	brain.Agents = agents
+	errs = append(errs, agentErrs...)
+
 	return brain, errs, nil
+}
+
+// ValidateCommand validates a parsed Command document.
+func ValidateCommand(c *Command) []ValidationError {
+	if c == nil {
+		return []ValidationError{{Field: "command", Message: "command cannot be nil"}}
+	}
+	return validateArtifactFields("command", c.Slug, c.Name, c.Description, c.Body, c.Profiles, c.FilePath)
+}
+
+// ValidateAgent validates a parsed Agent document.
+func ValidateAgent(a *Agent) []ValidationError {
+	if a == nil {
+		return []ValidationError{{Field: "agent", Message: "agent cannot be nil"}}
+	}
+	return validateArtifactFields("agent", a.Slug, a.Name, a.Description, a.Body, a.Profiles, a.FilePath)
+}
+
+func validateArtifactFields(kind, slug, name, description, body string, profiles []string, filePath string) []ValidationError {
+	var errs []ValidationError
+
+	if slug == "" {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "filename",
+			Message: fmt.Sprintf("%s filename slug is required", kind),
+		})
+	} else {
+		if utf8.RuneCountInString(slug) > MaxNameLength || len(slug) > MaxNameLength {
+			errs = append(errs, ValidationError{
+				Skill:   slug,
+				File:    filePath,
+				Field:   "filename",
+				Message: fmt.Sprintf("%s filename slug must be at most %d characters (got %d)", kind, MaxNameLength, utf8.RuneCountInString(slug)),
+			})
+		}
+		if !skillNamePattern.MatchString(slug) {
+			errs = append(errs, ValidationError{
+				Skill:   slug,
+				File:    filePath,
+				Field:   "filename",
+				Message: fmt.Sprintf("%s filename slug %q must contain only lowercase ASCII letters, digits, and single non-leading/non-trailing hyphens", kind, slug),
+			})
+		}
+	}
+
+	if name == "" {
+		errs = append(errs, ValidationError{
+			Skill:   slug,
+			File:    filePath,
+			Field:   "name",
+			Message: "name is required",
+		})
+	} else {
+		if utf8.RuneCountInString(name) > MaxNameLength || len(name) > MaxNameLength {
+			errs = append(errs, ValidationError{
+				Skill:   name,
+				File:    filePath,
+				Field:   "name",
+				Message: fmt.Sprintf("name must be at most %d characters (got %d)", MaxNameLength, utf8.RuneCountInString(name)),
+			})
+		}
+		if !skillNamePattern.MatchString(name) {
+			errs = append(errs, ValidationError{
+				Skill:   name,
+				File:    filePath,
+				Field:   "name",
+				Message: "name must contain only lowercase ASCII letters, digits, and single non-leading/non-trailing hyphens",
+			})
+		}
+		if slug != "" && name != slug {
+			errs = append(errs, ValidationError{
+				Skill:   name,
+				File:    filePath,
+				Field:   "name",
+				Message: fmt.Sprintf("name %q must match filename slug %q", name, slug),
+			})
+		}
+	}
+
+	trimmedDesc := strings.TrimSpace(description)
+	if trimmedDesc == "" {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "description",
+			Message: "description is required",
+		})
+	} else if count := utf8.RuneCountInString(trimmedDesc); count > MaxDescriptionLength {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "description",
+			Message: fmt.Sprintf("description must be at most %d characters (got %d)", MaxDescriptionLength, count),
+		})
+	}
+	if containsRelicMarker(description) {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "description",
+			Message: fmt.Sprintf("description must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+		})
+	}
+
+	if strings.TrimSpace(body) == "" {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "body",
+			Message: "markdown body must not be empty",
+		})
+	}
+	if containsRelicMarker(body) {
+		errs = append(errs, ValidationError{
+			Skill:   name,
+			File:    filePath,
+			Field:   "body",
+			Message: fmt.Sprintf("markdown body must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+		})
+	}
+
+	for i, profile := range profiles {
+		if profile == "" || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) {
+			errs = append(errs, ValidationError{
+				Skill:   name,
+				File:    filePath,
+				Field:   fmt.Sprintf("profiles[%d]", i),
+				Message: fmt.Sprintf("invalid profile %q: must be a non-empty slug without path traversal characters", profile),
+			})
+			continue
+		}
+		if len(profile) > MaxNameLength || !profileSlugPattern.MatchString(profile) {
+			errs = append(errs, ValidationError{
+				Skill:   name,
+				File:    filePath,
+				Field:   fmt.Sprintf("profiles[%d]", i),
+				Message: fmt.Sprintf("invalid profile %q: must match lowercase slug pattern", profile),
+			})
+		}
+	}
+
+	return errs
+}
+
+func validateCommandsDir(commandsDir string) ([]*Command, []ValidationError) {
+	entries, dirErrs, ok := readOptionalArtifactDir(commandsDir, "commands")
+	if !ok {
+		return nil, dirErrs
+	}
+
+	var commands []*Command
+	var errs []ValidationError
+	seenNames := make(map[string]string)
+
+	for _, entry := range entries {
+		entryPath := filepath.Join(commandsDir, entry.Name())
+		slug, raw, skip, fileErrs := readArtifactMarkdownEntry(entry, entryPath, "commands")
+		errs = append(errs, fileErrs...)
+		if skip {
+			continue
+		}
+
+		parsed, parseErr := ParseCommand(raw, slug, entryPath)
+		if parseErr != nil {
+			errs = append(errs, ValidationError{
+				Skill:   slug,
+				File:    entryPath,
+				Field:   "frontmatter",
+				Message: parseErr.Error(),
+			})
+			continue
+		}
+
+		errs = append(errs, ValidateCommand(parsed)...)
+		if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
+			errs = append(errs, ValidationError{
+				Skill:   parsed.Name,
+				File:    entryPath,
+				Field:   "name",
+				Message: fmt.Sprintf("duplicate command name %q (already defined in %s)", parsed.Name, prevFile),
+			})
+		} else if parsed.Name != "" {
+			seenNames[parsed.Name] = entryPath
+		}
+		commands = append(commands, parsed)
+	}
+
+	sort.Slice(commands, func(i, j int) bool {
+		return commands[i].Name < commands[j].Name
+	})
+	return commands, errs
+}
+
+func validateAgentsDir(agentsDir string) ([]*Agent, []ValidationError) {
+	entries, dirErrs, ok := readOptionalArtifactDir(agentsDir, "agents")
+	if !ok {
+		return nil, dirErrs
+	}
+
+	var agents []*Agent
+	var errs []ValidationError
+	seenNames := make(map[string]string)
+
+	for _, entry := range entries {
+		entryPath := filepath.Join(agentsDir, entry.Name())
+		slug, raw, skip, fileErrs := readArtifactMarkdownEntry(entry, entryPath, "agents")
+		errs = append(errs, fileErrs...)
+		if skip {
+			continue
+		}
+
+		parsed, parseErr := ParseAgent(raw, slug, entryPath)
+		if parseErr != nil {
+			errs = append(errs, ValidationError{
+				Skill:   slug,
+				File:    entryPath,
+				Field:   "frontmatter",
+				Message: parseErr.Error(),
+			})
+			continue
+		}
+
+		errs = append(errs, ValidateAgent(parsed)...)
+		if prevFile, exists := seenNames[parsed.Name]; exists && parsed.Name != "" {
+			errs = append(errs, ValidationError{
+				Skill:   parsed.Name,
+				File:    entryPath,
+				Field:   "name",
+				Message: fmt.Sprintf("duplicate agent name %q (already defined in %s)", parsed.Name, prevFile),
+			})
+		} else if parsed.Name != "" {
+			seenNames[parsed.Name] = entryPath
+		}
+		agents = append(agents, parsed)
+	}
+
+	sort.Slice(agents, func(i, j int) bool {
+		return agents[i].Name < agents[j].Name
+	})
+	return agents, errs
+}
+
+func readOptionalArtifactDir(dir, field string) ([]os.DirEntry, []ValidationError, bool) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, false
+		}
+		return nil, []ValidationError{{
+			File:    dir,
+			Field:   field,
+			Message: fmt.Sprintf("cannot stat %s directory: %v", field, err),
+		}}, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, []ValidationError{{
+			File:    dir,
+			Field:   field,
+			Message: fmt.Sprintf("%s directory must not be a symlink", field),
+		}}, false
+	}
+	if !info.IsDir() {
+		return nil, []ValidationError{{
+			File:    dir,
+			Field:   field,
+			Message: fmt.Sprintf("%s path must be a directory", field),
+		}}, false
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, []ValidationError{{
+			File:    dir,
+			Field:   field,
+			Message: fmt.Sprintf("cannot read %s directory: %v", field, err),
+		}}, false
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	return entries, nil, true
+}
+
+func readArtifactMarkdownEntry(entry os.DirEntry, entryPath, field string) (slug string, raw string, skip bool, errs []ValidationError) {
+	info, statErr := os.Lstat(entryPath)
+	if statErr != nil {
+		return "", "", true, []ValidationError{{
+			File:    entryPath,
+			Field:   field,
+			Message: fmt.Sprintf("cannot stat %s: %v", entry.Name(), statErr),
+		}}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", "", true, []ValidationError{{
+			File:    entryPath,
+			Field:   field,
+			Message: fmt.Sprintf("%s must not be a symlink", entry.Name()),
+		}}
+	}
+	if info.IsDir() {
+		return "", "", true, nil
+	}
+
+	name := entry.Name()
+	if !strings.HasSuffix(strings.ToLower(name), ".md") {
+		return "", "", true, nil
+	}
+	if !strings.HasSuffix(name, ".md") {
+		return "", "", true, []ValidationError{{
+			File:    entryPath,
+			Field:   "filename",
+			Message: fmt.Sprintf("filename %q must use lowercase .md extension", name),
+		}}
+	}
+	slug = strings.TrimSuffix(name, ".md")
+
+	if info.Size() > MaxMarkdownBytes {
+		return "", "", true, []ValidationError{{
+			Skill:   slug,
+			File:    entryPath,
+			Field:   field,
+			Message: fmt.Sprintf("%s exceeds maximum size of %d bytes", name, MaxMarkdownBytes),
+		}}
+	}
+
+	data, readErr := os.ReadFile(entryPath)
+	if readErr != nil {
+		return "", "", true, []ValidationError{{
+			Skill:   slug,
+			File:    entryPath,
+			Field:   field,
+			Message: fmt.Sprintf("cannot read %s: %v", name, readErr),
+		}}
+	}
+
+	raw = normalizeLineEndings(strings.TrimPrefix(string(data), "\uFEFF"))
+	if containsRelicMarker(raw) {
+		errs = append(errs, ValidationError{
+			Skill:   slug,
+			File:    entryPath,
+			Field:   field,
+			Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", name, relicStartMarker, relicEndMarker),
+		})
+	}
+	return slug, raw, false, errs
 }
 
 func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {

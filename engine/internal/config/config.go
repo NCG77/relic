@@ -45,6 +45,8 @@ type Config struct {
 type SyncRecord struct {
 	InstructionFiles []string          `json:"instruction_files,omitempty"`
 	SkillDirs        []string          `json:"skill_dirs,omitempty"`
+	CommandFiles     []string          `json:"command_files,omitempty"`
+	AgentFiles       []string          `json:"agent_files,omitempty"`
 	FileHashes       map[string]string `json:"file_hashes,omitempty"`
 	Excluded         bool              `json:"excluded,omitempty"`
 }

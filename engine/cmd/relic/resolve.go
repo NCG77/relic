@@ -270,30 +270,32 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 		return nil, err
 	}
 
-	skillsSrc := filepath.Join(realSrc, "skills")
-	if info, statErr := os.Lstat(skillsSrc); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("refusing to copy symlinked skills directory %q", skillsSrc)
-		}
-		if info.IsDir() {
-			err = filepath.WalkDir(skillsSrc, func(path string, d os.DirEntry, walkErr error) error {
-				if walkErr != nil {
-					return walkErr
+	for _, subdir := range []string{"skills", "commands", "agents"} {
+		srcSubdir := filepath.Join(realSrc, subdir)
+		if info, statErr := os.Lstat(srcSubdir); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("refusing to copy symlinked %s directory %q", subdir, srcSubdir)
+			}
+			if info.IsDir() {
+				err = filepath.WalkDir(srcSubdir, func(path string, d os.DirEntry, walkErr error) error {
+					if walkErr != nil {
+						return walkErr
+					}
+					if d.Type()&os.ModeSymlink != 0 {
+						return fmt.Errorf("refusing to copy symlink %q", path)
+					}
+					if d.IsDir() {
+						return nil
+					}
+					rel, relErr := filepath.Rel(realSrc, path)
+					if relErr != nil {
+						return relErr
+					}
+					return copyOne(filepath.ToSlash(rel))
+				})
+				if err != nil {
+					return nil, err
 				}
-				if d.Type()&os.ModeSymlink != 0 {
-					return fmt.Errorf("refusing to copy symlink %q", path)
-				}
-				if d.IsDir() {
-					return nil
-				}
-				rel, relErr := filepath.Rel(realSrc, path)
-				if relErr != nil {
-					return relErr
-				}
-				return copyOne(filepath.ToSlash(rel))
-			})
-			if err != nil {
-				return nil, err
 			}
 		}
 	}
