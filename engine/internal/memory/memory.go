@@ -215,25 +215,8 @@ func EnsureGitExclude(projectDir string) (bool, error) {
 	if !gitops.IsGitRepo(projectDir) {
 		return false, nil
 	}
-	data, exists, readErr := gitops.ReadExcludeFile(projectDir)
-	if readErr != nil {
-		return false, readErr
-	}
-
-	existing := ""
-	if exists {
-		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	}
-
 	block := excludeStartMarker + "\n" + excludeEntry + "\n" + excludeEndMarker
-	updated := upsertBlock(existing, block)
-	if updated == existing {
-		return false, nil
-	}
-	if err := gitops.WriteExcludeFile(projectDir, []byte(updated)); err != nil {
-		return false, err
-	}
-	return true, nil
+	return gitops.UpsertExcludeBlock(projectDir, block, excludeStartMarker, excludeEndMarker, false)
 }
 
 // RemoveGitExclude deletes Relic's memory exclude block from .git/info/exclude if present.
@@ -241,22 +224,7 @@ func RemoveGitExclude(projectDir string) (bool, error) {
 	if !gitops.IsGitRepo(projectDir) {
 		return false, nil
 	}
-	data, exists, readErr := gitops.ReadExcludeFile(projectDir)
-	if readErr != nil {
-		return false, readErr
-	}
-	if !exists {
-		return false, nil
-	}
-	original := strings.ReplaceAll(string(data), "\r\n", "\n")
-	updated, changed := removeBlock(original)
-	if !changed {
-		return false, nil
-	}
-	if err := gitops.WriteExcludeFile(projectDir, []byte(updated)); err != nil {
-		return false, err
-	}
-	return true, nil
+	return gitops.RemoveExcludeBlock(projectDir, excludeStartMarker, excludeEndMarker, false)
 }
 
 func checkNoSymlinks(projectDir string) error {
@@ -455,42 +423,4 @@ func insertBullet(existing, section, bullet, agent, projectDir string) string {
 		out = append(out, lines[insertAt:]...)
 	}
 	return strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
-}
-
-func upsertBlock(existing, block string) string {
-	startIdx := strings.Index(existing, excludeStartMarker)
-	endIdx := strings.Index(existing, excludeEndMarker)
-	if startIdx >= 0 && endIdx > startIdx {
-		after := endIdx + len(excludeEndMarker)
-		return existing[:startIdx] + block + existing[after:]
-	}
-	trimmed := strings.TrimRight(existing, "\n")
-	if trimmed == "" {
-		return block + "\n"
-	}
-	return trimmed + "\n\n" + block + "\n"
-}
-
-func removeBlock(existing string) (string, bool) {
-	startIdx := strings.Index(existing, excludeStartMarker)
-	endIdx := strings.Index(existing, excludeEndMarker)
-	if startIdx < 0 || endIdx <= startIdx {
-		return existing, false
-	}
-	after := endIdx + len(excludeEndMarker)
-	if after < len(existing) && existing[after] == '\n' {
-		after++
-	}
-	before := strings.TrimRight(existing[:startIdx], "\n")
-	rest := strings.TrimLeft(existing[after:], "\n")
-	switch {
-	case before == "" && rest == "":
-		return "", true
-	case before == "":
-		return rest, true
-	case rest == "":
-		return before + "\n", true
-	default:
-		return before + "\n\n" + rest, true
-	}
 }

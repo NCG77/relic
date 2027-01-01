@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NCG77/relic/engine/internal/markblock"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -664,26 +665,28 @@ func TestUnsyncAndBrainSwitch_CleansPreCorruptedMarkedBlocks(t *testing.T) {
 }
 
 func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
 	existingCRLF := "# Header\r\n\r\n  <!-- relic:start -->  \r\nold\r\n<!-- relic:end -->\r\ncanary\r\n<!-- relic:end -->  \r\n\r\n    indented user line\r\n"
 	newBlock := relicStartMarker + "\nnew body\n" + relicEndMarker
 
-	upserted := upsertMarkedBlock(existingCRLF, newBlock, relicStartMarker, relicEndMarker)
+	upserted := markblock.Upsert(existingCRLF, newBlock, relicStartMarker, relicEndMarker)
 	wantUpserted := "# Header\n\n" + newBlock + "\n\n    indented user line\n"
 	if upserted != wantUpserted {
-		t.Fatalf("upsertMarkedBlock() mismatch:\ngot:  %q\nwant: %q", upserted, wantUpserted)
+		t.Fatalf("markblock.Upsert() mismatch:\ngot:  %q\nwant: %q", upserted, wantUpserted)
 	}
 
-	removed, changed := removeMarkedBlock(existingCRLF, relicStartMarker, relicEndMarker)
+	removed, changed := markblock.Remove(existingCRLF, relicStartMarker, relicEndMarker)
 	if !changed {
-		t.Fatal("expected removeMarkedBlock() changed=true")
+		t.Fatal("expected markblock.Remove() changed=true")
 	}
 	wantRemoved := "# Header\n\n    indented user line\n"
 	if removed != wantRemoved {
-		t.Fatalf("removeMarkedBlock() mismatch:\ngot:  %q\nwant: %q", removed, wantRemoved)
+		t.Fatalf("markblock.Remove() mismatch:\ngot:  %q\nwant: %q", removed, wantRemoved)
 	}
 
 	excludeContent := "# user rules\n*.log\n\n# relic:memory:start\n.relic/memory.md\n# relic:memory:end\n\n# relic:start\nCLAUDE.md\n# relic:end\n"
-	cleanedExclude, excludeChanged := removeMarkedBlock(excludeContent, excludeStartMarker, excludeEndMarker)
+	cleanedExclude, excludeChanged := markblock.Remove(excludeContent, excludeStartMarker, excludeEndMarker)
 	if !excludeChanged {
 		t.Fatal("expected exclude block removal to report changed=true")
 	}
@@ -692,6 +695,65 @@ func TestMarkedBlock_CRLFWhitespaceAndGitExclude(t *testing.T) {
 	}
 	if strings.Contains(cleanedExclude, "CLAUDE.md") || strings.Contains(cleanedExclude, excludeStartMarker) {
 		t.Fatalf("exclude removal left sync block behind:\n%s", cleanedExclude)
+	}
+
+	// Verify Unsync dry-run reports ExcludeCleaned accurately without writing .git/info/exclude,
+	// and real Unsync removes only the sync block while preserving coexisting memory entries.
+	brain := loadTestBrain(t, map[string]string{
+		"AGENTS.md":             "# Brain Rules\n",
+		"skills/alpha/SKILL.md": "---\nname: alpha\ndescription: Alpha.\n---\n\n# Alpha\n",
+	})
+	proj := t.TempDir()
+	if out, err := exec.Command("git", "-C", proj, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	excludePath := filepath.Join(proj, ".git", "info", "exclude")
+	seedExclude := "# user rules\r\n*.log\r\n\r\n# relic:memory:start\r\n.relic/memory.md\r\n# relic:memory:end\r\n"
+	if err := os.WriteFile(excludePath, []byte(seedExclude), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(brain, Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, Exclude: true}); err != nil {
+		t.Fatalf("Sync() error: %v", err)
+	}
+	beforeDryUnsync, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(beforeDryUnsync), excludeStartMarker) || !strings.Contains(string(beforeDryUnsync), "# relic:memory:start") {
+		t.Fatalf("expected both sync and memory blocks in exclude, got:\n%s", string(beforeDryUnsync))
+	}
+
+	dryRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}, DryRun: true})
+	if err != nil {
+		t.Fatalf("Unsync(dryRun) error: %v", err)
+	}
+	if !dryRes.ExcludeCleaned {
+		t.Fatal("expected Unsync(dryRun) to report ExcludeCleaned=true")
+	}
+	afterDryUnsync, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDryUnsync) != string(beforeDryUnsync) {
+		t.Fatalf("Unsync(dryRun) modified .git/info/exclude:\ngot:  %q\nwant: %q", string(afterDryUnsync), string(beforeDryUnsync))
+	}
+
+	realRes, err := Unsync(Options{Scope: ScopeProject, TargetDir: proj, Agents: []Agent{AgentClaude}})
+	if err != nil {
+		t.Fatalf("Unsync() error: %v", err)
+	}
+	if !realRes.ExcludeCleaned {
+		t.Fatal("expected Unsync() to report ExcludeCleaned=true")
+	}
+	afterRealUnsync, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(afterRealUnsync), excludeStartMarker) || strings.Contains(string(afterRealUnsync), "CLAUDE.md") {
+		t.Fatalf("Unsync() left sync exclude entries behind:\n%s", string(afterRealUnsync))
+	}
+	if !strings.Contains(string(afterRealUnsync), "# relic:memory:start\n.relic/memory.md\n# relic:memory:end") {
+		t.Fatalf("Unsync() did not preserve memory exclude block:\n%s", string(afterRealUnsync))
 	}
 }
 

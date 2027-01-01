@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/NCG77/relic/engine/internal/markblock"
 )
 
 var safeGitConfigArgs = []string{
@@ -225,6 +227,53 @@ func WriteExcludeFile(dir string, content []byte) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// UpsertExcludeBlock inserts or replaces a marker-delimited block in .git/info/exclude.
+// It returns whether the exclude file content changed. When dryRun is true, the
+// exclude path is validated and the update is computed without writing to disk.
+func UpsertExcludeBlock(dir, block, startMarker, endMarker string, dryRun bool) (bool, error) {
+	data, exists, err := ReadExcludeFile(dir)
+	if err != nil {
+		return false, err
+	}
+	existing := ""
+	if exists {
+		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	updated := markblock.Upsert(existing, block, startMarker, endMarker)
+	if exists && updated == existing {
+		return false, nil
+	}
+	if !dryRun {
+		if err := WriteExcludeFile(dir, []byte(updated)); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// RemoveExcludeBlock deletes a marker-delimited block from .git/info/exclude if present.
+// It returns whether a block was removed. When dryRun is true, the exclude path is
+// validated and checked without writing to disk.
+func RemoveExcludeBlock(dir, startMarker, endMarker string, dryRun bool) (bool, error) {
+	data, exists, err := ReadExcludeFile(dir)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	updated, changed := markblock.Remove(string(data), startMarker, endMarker)
+	if !changed {
+		return false, nil
+	}
+	if !dryRun {
+		if err := WriteExcludeFile(dir, []byte(updated)); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func resolveValidatedExcludePaths(dir string) (gitDir, infoDir, excludePath string, err error) {

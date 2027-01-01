@@ -488,6 +488,71 @@ func TestExcludeFile_ValidationAndWorktrees(t *testing.T) {
 	})
 }
 
+func TestExcludeBlock_UpsertRemoveDryRunAndCoexistence(t *testing.T) {
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+
+	excludePath := filepath.Join(repo, ".git", "info", "exclude")
+	initial := "# user rules\r\n*.log\r\n\r\n  # relic:memory:start  \r\nold.md\r\n# relic:memory:end\r\ncanary\r\n# relic:memory:end \t\r\n\r\n# relic:start\r\nCLAUDE.md\r\n# relic:end\r\n"
+	writeFile(t, excludePath, initial)
+
+	memBlock := "# relic:memory:start\n.relic/memory.md\n# relic:memory:end"
+
+	// Dry-run upsert reports changed=true without modifying disk.
+	changed, err := UpsertExcludeBlock(repo, memBlock, "# relic:memory:start", "# relic:memory:end", true)
+	if err != nil || !changed {
+		t.Fatalf("UpsertExcludeBlock(dryRun) = (%v, %v), want (true, nil)", changed, err)
+	}
+	onDisk, err := os.ReadFile(excludePath)
+	if err != nil || string(onDisk) != initial {
+		t.Fatalf("dry-run upsert modified exclude file: got %q err=%v", string(onDisk), err)
+	}
+
+	// Real upsert normalizes CRLF, trims marker whitespace, collapses nested end marker, and preserves sync block.
+	changed, err = UpsertExcludeBlock(repo, memBlock, "# relic:memory:start", "# relic:memory:end", false)
+	if err != nil || !changed {
+		t.Fatalf("UpsertExcludeBlock(apply) = (%v, %v), want (true, nil)", changed, err)
+	}
+	wantAfterUpsert := "# user rules\n*.log\n\n" + memBlock + "\n\n# relic:start\nCLAUDE.md\n# relic:end\n"
+	onDisk, err = os.ReadFile(excludePath)
+	if err != nil || string(onDisk) != wantAfterUpsert {
+		t.Fatalf("exclude mismatch after upsert:\ngot:  %q\nwant: %q\nerr:  %v", string(onDisk), wantAfterUpsert, err)
+	}
+
+	// Idempotent second upsert reports changed=false.
+	changed, err = UpsertExcludeBlock(repo, memBlock, "# relic:memory:start", "# relic:memory:end", false)
+	if err != nil || changed {
+		t.Fatalf("idempotent UpsertExcludeBlock() = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Dry-run remove reports changed=true without modifying disk.
+	removed, err := RemoveExcludeBlock(repo, "# relic:start", "# relic:end", true)
+	if err != nil || !removed {
+		t.Fatalf("RemoveExcludeBlock(dryRun) = (%v, %v), want (true, nil)", removed, err)
+	}
+	onDisk, err = os.ReadFile(excludePath)
+	if err != nil || string(onDisk) != wantAfterUpsert {
+		t.Fatalf("dry-run remove modified exclude file: got %q err=%v", string(onDisk), err)
+	}
+
+	// Real remove deletes only the sync block and preserves user entries and memory block.
+	removed, err = RemoveExcludeBlock(repo, "# relic:start", "# relic:end", false)
+	if err != nil || !removed {
+		t.Fatalf("RemoveExcludeBlock(apply) = (%v, %v), want (true, nil)", removed, err)
+	}
+	wantAfterRemove := "# user rules\n*.log\n\n" + memBlock + "\n"
+	onDisk, err = os.ReadFile(excludePath)
+	if err != nil || string(onDisk) != wantAfterRemove {
+		t.Fatalf("exclude mismatch after remove:\ngot:  %q\nwant: %q\nerr:  %v", string(onDisk), wantAfterRemove, err)
+	}
+
+	// Second remove reports changed=false.
+	removed, err = RemoveExcludeBlock(repo, "# relic:start", "# relic:end", false)
+	if err != nil || removed {
+		t.Fatalf("second RemoveExcludeBlock() = (%v, %v), want (false, nil)", removed, err)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
