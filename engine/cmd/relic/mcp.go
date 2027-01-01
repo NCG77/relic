@@ -10,13 +10,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/keyedlock"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
@@ -145,6 +145,13 @@ func runMCP(args []string, stderr io.Writer) int {
 }
 
 func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Server {
+	return newMCPServerWithLocks(defaultSource, defaultBranch, allowWrites, &keyedlock.Locker{})
+}
+
+func newMCPServerWithLocks(defaultSource, defaultBranch string, allowWrites bool, writeLocks *keyedlock.Locker) *mcp.Server {
+	if writeLocks == nil {
+		writeLocks = &keyedlock.Locker{}
+	}
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "relic",
 		Version: "0.2.1",
@@ -329,15 +336,10 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		return server
 	}
 
-	var writeMu sync.Mutex
-
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_style_rule",
 		Description: "Save a new personal coding-style rule into the active Relic brain's STYLE.md and commit it locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-
 		rule := strings.TrimSpace(in.Rule)
 		if rule == "" {
 			return nil, nil, errors.New("rule must not be empty")
@@ -351,6 +353,10 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if err != nil {
 			return nil, nil, err
 		}
+
+		unlock := writeLocks.LockPath(entry.LocalPath)
+		defer unlock()
+
 		added, err := style.AppendRule(brain.StylePath, section, rule)
 		if err != nil {
 			return nil, nil, err
@@ -372,13 +378,18 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "forget_style_rule",
 		Description: "Remove a single matching coding-style rule from the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in forgetStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		if strings.TrimSpace(in.Match) == "" {
+			return nil, nil, errors.New("match query must not be empty")
+		}
 
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
+
+		unlock := writeLocks.LockPath(entry.LocalPath)
+		defer unlock()
+
 		removed, err := style.ForgetRule(brain.StylePath, in.Match)
 		if err != nil {
 			return nil, nil, err
@@ -391,13 +402,21 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "replace_style_rule",
 		Description: "Replace a single matching coding-style rule in the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in replaceStyleRuleInput) (*mcp.CallToolResult, any, error) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		if strings.TrimSpace(in.NewRule) == "" {
+			return nil, nil, errors.New("rule must not be empty")
+		}
+		if strings.TrimSpace(in.OldMatch) == "" {
+			return nil, nil, errors.New("match query must not be empty")
+		}
 
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
 		}
+
+		unlock := writeLocks.LockPath(entry.LocalPath)
+		defer unlock()
+
 		oldText, err := style.ReplaceRule(brain.StylePath, in.OldMatch, in.NewRule, in.Section)
 		if err != nil {
 			return nil, nil, err
@@ -410,13 +429,22 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "save_project_memory",
 		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (hidden in .git/info/exclude by default) so another coding agent can resume seamlessly.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		if strings.TrimSpace(in.Goal) == "" &&
+			len(in.Decisions) == 0 &&
+			len(in.Completed) == 0 &&
+			len(in.NextSteps) == 0 &&
+			len(in.Blockers) == 0 {
+			return nil, nil, errors.New("provide at least one of goal, decisions, completed, next_steps, or blockers")
+		}
 
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
 		}
+
+		unlock := writeLocks.LockPath(dir)
+		defer unlock()
+
 		savedPath, err := memory.Save(dir, memory.Entry{
 			Goal:      in.Goal,
 			Decisions: in.Decisions,
@@ -445,8 +473,14 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "save_project_context",
 		Description: "Update shared project memory under projects/<project>/ in the active Relic brain (STATUS.md, PLAN.md, DECISIONS.md, and/or STYLE.md) and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectContextInput) (*mcp.CallToolResult, any, error) {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+		hasStatus := strings.TrimSpace(in.Goal) != "" ||
+			len(in.StatusDecisions) > 0 ||
+			len(in.Completed) > 0 ||
+			len(in.NextSteps) > 0 ||
+			len(in.Blockers) > 0
+		if !hasStatus && len(in.Decisions) == 0 && strings.TrimSpace(in.Plan) == "" && len(in.StyleRules) == 0 {
+			return nil, nil, errors.New("provide at least one status field, decisions, plan, or style_rules to save")
+		}
 
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
@@ -461,14 +495,17 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			return nil, nil, err
 		}
 
+		var branch string
+		if hasStatus && strings.TrimSpace(dir) != "" && gitops.IsGitRepo(dir) {
+			branch = gitops.CurrentBranch(dir)
+		}
+
+		unlock := writeLocks.LockPath(entry.LocalPath)
+		defer unlock()
+
 		var changedFiles []string
 		var styleWarnings []string
 
-		hasStatus := strings.TrimSpace(in.Goal) != "" ||
-			len(in.StatusDecisions) > 0 ||
-			len(in.Completed) > 0 ||
-			len(in.NextSteps) > 0 ||
-			len(in.Blockers) > 0
 		if hasStatus {
 			p, sErr := project.SaveStatus(brain.Dir, slug, memory.Entry{
 				Goal:      in.Goal,
@@ -477,7 +514,8 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 				NextSteps: in.NextSteps,
 				Blockers:  in.Blockers,
 				Agent:     in.Agent,
-			}, dir)
+				Branch:    branch,
+			}, "")
 			if sErr != nil {
 				return nil, nil, sErr
 			}
@@ -518,9 +556,6 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		if len(changedFiles) == 0 {
-			if !hasStatus && len(in.Decisions) == 0 && strings.TrimSpace(in.Plan) == "" && len(in.StyleRules) == 0 {
-				return nil, nil, errors.New("provide at least one status field, decisions, plan, or style_rules to save")
-			}
 			return textResult(fmt.Sprintf("No new changes needed for project %q (entries already present).", slug)), nil, nil
 		}
 

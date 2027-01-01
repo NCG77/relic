@@ -15,6 +15,7 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/keyedlock"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
@@ -271,7 +272,74 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 	return scope, stateKey, instrTargets, skillRoots, nil
 }
 
-var syncMu sync.Mutex
+// Lock ordering invariant: always acquire a per-target lock in syncTargetLocks
+// before acquiring syncStateMu, and never hold more than one target lock at once.
+var (
+	syncTargetLocks keyedlock.Locker
+	syncStateMu     sync.Mutex
+)
+
+func canonicalStateKey(scope Scope, stateKey string) string {
+	prefix := string(scope) + ":"
+	targetBase := strings.TrimPrefix(stateKey, prefix)
+	return prefix + keyedlock.CanonicalPath(targetBase)
+}
+
+func loadSyncRecord(stateKey string) (config.SyncRecord, error) {
+	syncStateMu.Lock()
+	defer syncStateMu.Unlock()
+
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		return config.SyncRecord{}, fmt.Errorf("load sync state: %w", err)
+	}
+	return syncState.Targets[stateKey], nil
+}
+
+func updateSyncState(stateKey string, instrFiles, skillDirs []string, newFileHashes map[string]string, excluded bool) (mergedInstr, mergedSkills []string, err error) {
+	syncStateMu.Lock()
+	defer syncStateMu.Unlock()
+
+	syncState, stateErr := config.LoadSyncState()
+	if stateErr != nil {
+		return nil, nil, fmt.Errorf("load sync state: %w", stateErr)
+	}
+	prev := syncState.Targets[stateKey]
+	mergedInstr = dedupeStrings(append(prev.InstructionFiles, instrFiles...))
+	mergedSkills = dedupeStrings(append(prev.SkillDirs, skillDirs...))
+	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
+	for k, v := range prev.FileHashes {
+		mergedHashes[k] = v
+	}
+	for k, v := range newFileHashes {
+		mergedHashes[k] = v
+	}
+	syncState.Targets[stateKey] = config.SyncRecord{
+		InstructionFiles: mergedInstr,
+		SkillDirs:        mergedSkills,
+		FileHashes:       mergedHashes,
+		Excluded:         prev.Excluded || excluded,
+	}
+	if err := config.SaveSyncState(syncState); err != nil {
+		return nil, nil, fmt.Errorf("save sync state: %w", err)
+	}
+	return mergedInstr, mergedSkills, nil
+}
+
+func deleteSyncRecord(stateKey string) error {
+	syncStateMu.Lock()
+	defer syncStateMu.Unlock()
+
+	syncState, err := config.LoadSyncState()
+	if err != nil {
+		return fmt.Errorf("load sync state: %w", err)
+	}
+	delete(syncState.Targets, stateKey)
+	if err := config.SaveSyncState(syncState); err != nil {
+		return fmt.Errorf("save sync state: %w", err)
+	}
+	return nil
+}
 
 // Sync writes merged instructions and active skill directories to the requested agent targets.
 // Existing skill directories not marked with .relic-managed are preserved unless Force is true.
@@ -281,14 +349,14 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
 	}
-	if !opts.DryRun {
-		syncMu.Lock()
-		defer syncMu.Unlock()
-	}
 
 	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
 	if err != nil {
 		return nil, err
+	}
+	if !opts.DryRun {
+		unlock := syncTargetLocks.Lock(canonicalStateKey(scope, stateKey))
+		defer unlock()
 	}
 
 	skills := selectSkills(brain.Skills, opts.Profile)
@@ -423,28 +491,9 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	syncState, stateErr := config.LoadSyncState()
+	mergedInstr, mergedSkills, stateErr := updateSyncState(stateKey, res.InstructionFiles, res.SkillDirs, newFileHashes, opts.Exclude)
 	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
-	}
-	prev := syncState.Targets[stateKey]
-	mergedInstr := dedupeStrings(append(prev.InstructionFiles, res.InstructionFiles...))
-	mergedSkills := dedupeStrings(append(prev.SkillDirs, res.SkillDirs...))
-	mergedHashes := make(map[string]string, len(prev.FileHashes)+len(newFileHashes))
-	for k, v := range prev.FileHashes {
-		mergedHashes[k] = v
-	}
-	for k, v := range newFileHashes {
-		mergedHashes[k] = v
-	}
-	syncState.Targets[stateKey] = config.SyncRecord{
-		InstructionFiles: mergedInstr,
-		SkillDirs:        mergedSkills,
-		FileHashes:       mergedHashes,
-		Excluded:         prev.Excluded || opts.Exclude,
-	}
-	if err := config.SaveSyncState(syncState); err != nil {
-		return nil, fmt.Errorf("save sync state: %w", err)
+		return nil, stateErr
 	}
 
 	if opts.Exclude && scope == ScopeProject {
@@ -466,22 +515,30 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 // (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
 // files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
-	if !opts.DryRun {
-		syncMu.Lock()
-		defer syncMu.Unlock()
-	}
-
 	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
 	}
+	if !opts.DryRun {
+		unlock := syncTargetLocks.Lock(canonicalStateKey(scope, stateKey))
+		defer unlock()
+	}
 
 	res := &UnsyncResult{DryRun: opts.DryRun}
-	syncState, stateErr := config.LoadSyncState()
-	if stateErr != nil {
-		return nil, fmt.Errorf("load sync state: %w", stateErr)
+	var record config.SyncRecord
+	if opts.DryRun {
+		syncState, stateErr := config.LoadSyncState()
+		if stateErr != nil {
+			return nil, fmt.Errorf("load sync state: %w", stateErr)
+		}
+		record = syncState.Targets[stateKey]
+	} else {
+		var stateErr error
+		record, stateErr = loadSyncRecord(stateKey)
+		if stateErr != nil {
+			return nil, stateErr
+		}
 	}
-	record := syncState.Targets[stateKey]
 
 	candidateFiles := make([]string, 0, len(instrTargets)+len(record.InstructionFiles))
 	for _, t := range instrTargets {
@@ -579,9 +636,8 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 
 	if !opts.DryRun {
-		delete(syncState.Targets, stateKey)
-		if err := config.SaveSyncState(syncState); err != nil {
-			return nil, fmt.Errorf("save sync state: %w", err)
+		if err := deleteSyncRecord(stateKey); err != nil {
+			return nil, err
 		}
 	}
 
@@ -630,29 +686,7 @@ func hasManagedMarker(dir string) bool {
 }
 
 func canonicalPath(p string) string {
-	clean := filepath.Clean(p)
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		return filepath.Clean(resolved)
-	}
-	// For non-existent paths (e.g. during --dry-run), resolve the nearest existing ancestor
-	// so macOS /var -> /private/var symlinks and Windows 8.3 short names normalize identically.
-	var suffix []string
-	cur := clean
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return clean
-		}
-		suffix = append([]string{filepath.Base(cur)}, suffix...)
-		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
-			parts := append([]string{resolved}, suffix...)
-			return filepath.Clean(filepath.Join(parts...))
-		}
-		cur = parent
-	}
+	return keyedlock.CanonicalPath(p)
 }
 
 func computeGitExclude(targetDir string, instrFiles, skillDirs []string) (string, []string, error) {
