@@ -2,13 +2,10 @@ package style
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/testutil"
 )
 
 func TestWriteStyleAtomic_ConcurrentReadersAndWriters(t *testing.T) {
@@ -16,143 +13,33 @@ func TestWriteStyleAtomic_ConcurrentReadersAndWriters(t *testing.T) {
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "STYLE.md")
-
-	const (
-		writers    = 6
-		readers    = 6
-		iterations = 25
-	)
-
-	validSnapshots := make(map[string]struct{}, writers*iterations+1)
-	seedContent := "# Personal Coding Style\n\n## General\n\n- Seed rule.\n"
-	validSnapshots[seedContent] = struct{}{}
-	if err := writeStyleAtomic(target, seedContent); err != nil {
-		t.Fatalf("initial writeStyleAtomic error: %v", err)
+	seed := "# Personal Coding Style\n\n## General\n\n- Seed rule.\n"
+	makeBody := func(worker, iter int) string {
+		return fmt.Sprintf("# Personal Coding Style\n\n## General\n\n- Rule from writer %02d iteration %03d.\n", worker, iter)
 	}
 
-	for w := range writers {
-		for i := range iterations {
-			body := fmt.Sprintf("# Personal Coding Style\n\n## General\n\n- Rule from writer %02d iteration %03d.\n", w, i)
-			validSnapshots[body] = struct{}{}
-		}
-	}
-
-	var (
-		wg            sync.WaitGroup
-		mu            sync.Mutex
-		errs          []string
-		writeSuccess  atomic.Int64
-		writersActive atomic.Int32
-	)
-	writersActive.Store(writers)
-
-	recordErr := func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		errs = append(errs, fmt.Sprintf(format, args...))
-	}
-
-	for w := range writers {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			defer writersActive.Add(-1)
-			for i := range iterations {
-				body := fmt.Sprintf("# Personal Coding Style\n\n## General\n\n- Rule from writer %02d iteration %03d.\n", worker, i)
-				if err := writeStyleAtomic(target, body); err != nil {
-					if runtime.GOOS != "windows" {
-						recordErr("writer %d iter %d: %v", worker, i, err)
-					}
-					continue
-				}
-				writeSuccess.Add(1)
-			}
-		}(w)
-	}
-
-	for r := range readers {
-		wg.Add(1)
-		go func(reader int) {
-			defer wg.Done()
-			for i := 0; i < iterations*3 || writersActive.Load() > 0; i++ {
-				data, err := os.ReadFile(target)
-				if err != nil {
-					if runtime.GOOS == "windows" {
-						continue
-					}
-					recordErr("reader %d read error: %v", reader, err)
-					return
-				}
-				if _, ok := validSnapshots[string(data)]; !ok {
-					recordErr("reader %d observed partial or corrupted content: %q", reader, string(data))
-					return
-				}
-				if i > 1000 {
-					break
-				}
-			}
-		}(r)
-	}
-
-	wg.Wait()
-	if len(errs) > 0 {
-		t.Fatalf("concurrent writeStyleAtomic failures:\n%s", strings.Join(errs, "\n"))
-	}
-	if writeSuccess.Load() == 0 {
-		t.Fatal("expected at least one successful write")
-	}
-
-	finalData, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatalf("read final STYLE.md: %v", err)
-	}
-	if _, ok := validSnapshots[string(finalData)]; !ok {
-		t.Fatalf("final STYLE.md has invalid content: %q", string(finalData))
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("ReadDir(%q): %v", dir, err)
-	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".tmp") {
-			t.Errorf("leftover temp file found: %s", entry.Name())
-		}
-	}
+	testutil.RunConcurrentAtomicWrite(t, testutil.ConcurrentWriteConfig{
+		Name:       "writeStyleAtomic",
+		TargetPath: target,
+		TempDir:    dir,
+		Seed: func() error {
+			return writeStyleAtomic(target, seed)
+		},
+		Write: func(worker, iter int) error {
+			return writeStyleAtomic(target, makeBody(worker, iter))
+		},
+		Validate: testutil.SnapshotValidator(seed, makeBody),
+	})
 }
 
 func TestWriteStyleAtomic_ErrorPathsCleanup(t *testing.T) {
 	t.Parallel()
 
-	t.Run("parent path is regular file", func(t *testing.T) {
-		t.Parallel()
-		blocker := filepath.Join(t.TempDir(), "blocker")
-		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeStyleAtomic(filepath.Join(blocker, "STYLE.md"), "hello"); err == nil {
-			t.Fatal("expected MkdirAll error when parent is a file")
-		}
+	testutil.RunParentIsRegularFileTest(t, func(blocker string) error {
+		return writeStyleAtomic(filepath.Join(blocker, "STYLE.md"), "hello")
 	})
 
-	t.Run("target is directory cleans up temp file", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		targetDir := filepath.Join(dir, "STYLE.md")
-		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeStyleAtomic(targetDir, "hello"); err == nil {
-			t.Fatal("expected Rename error when target is a directory")
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".tmp") {
-				t.Errorf("leftover temp file after failed rename: %s", e.Name())
-			}
-		}
+	testutil.RunTargetIsDirectoryTest(t, "STYLE.md", func(_ *testing.T, _, targetDir string) error {
+		return writeStyleAtomic(targetDir, "hello")
 	})
 }
