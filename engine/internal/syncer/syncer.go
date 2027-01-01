@@ -15,6 +15,7 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/markblock"
 	"github.com/NCG77/relic/engine/internal/memory"
 	"github.com/NCG77/relic/engine/internal/project"
 	"github.com/NCG77/relic/engine/internal/skill"
@@ -516,8 +517,7 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 			continue
 		}
 
-		raw := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-		cleaned, changed := removeMarkedBlock(raw, relicStartMarker, relicEndMarker)
+		cleaned, changed := markblock.Remove(string(rawBytes), relicStartMarker, relicEndMarker)
 		if !changed {
 			continue
 		}
@@ -561,21 +561,11 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
-		data, exists, readErr := gitops.ReadExcludeFile(targetBase)
-		if readErr != nil {
-			return nil, readErr
+		cleaned, err := gitops.RemoveExcludeBlock(targetBase, excludeStartMarker, excludeEndMarker, opts.DryRun)
+		if err != nil {
+			return nil, err
 		}
-		if exists {
-			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
-			if changed {
-				if !opts.DryRun {
-					if err := gitops.WriteExcludeFile(targetBase, []byte(cleaned)); err != nil {
-						return nil, err
-					}
-				}
-				res.ExcludeCleaned = true
-			}
-		}
+		res.ExcludeCleaned = cleaned
 	}
 
 	if !opts.DryRun {
@@ -703,18 +693,7 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 	}
 
 	block := excludeStartMarker + "\n" + strings.Join(patterns, "\n") + "\n" + excludeEndMarker
-
-	existing := ""
-	data, exists, readErr := gitops.ReadExcludeFile(targetDir)
-	if readErr != nil {
-		return "", nil, readErr
-	}
-	if exists {
-		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	}
-
-	updated := upsertMarkedBlock(existing, block, excludeStartMarker, excludeEndMarker)
-	if err := gitops.WriteExcludeFile(targetDir, []byte(updated)); err != nil {
+	if _, err := gitops.UpsertExcludeBlock(targetDir, block, excludeStartMarker, excludeEndMarker, false); err != nil {
 		return "", nil, err
 	}
 	return excludeFile, patterns, nil
@@ -781,59 +760,11 @@ func writeInstructionFile(path, combined, format string) (string, error) {
 		return sha256Hex(content), nil
 	}
 
-	existing := strings.ReplaceAll(string(existingBytes), "\r\n", "\n")
-	updated := []byte(upsertMarkedBlock(existing, managedBlock, relicStartMarker, relicEndMarker))
+	updated := []byte(markblock.Upsert(string(existingBytes), managedBlock, relicStartMarker, relicEndMarker))
 	if err := os.WriteFile(path, updated, 0o644); err != nil {
 		return "", fmt.Errorf("write %q: %w", path, err)
 	}
 	return sha256Hex(updated), nil
-}
-
-func upsertMarkedBlock(existing, block, startMarker, endMarker string) string {
-	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
-	normalizedBlock := strings.ReplaceAll(block, "\r\n", "\n")
-	startIdx := strings.Index(normalized, startMarker)
-	endIdx := strings.LastIndex(normalized, endMarker)
-	if startIdx >= 0 && endIdx > startIdx {
-		before := strings.TrimRight(strings.TrimRight(normalized[:startIdx], " \t"), "\n")
-		after := strings.TrimRight(strings.TrimLeft(strings.TrimLeft(normalized[endIdx+len(endMarker):], " \t"), "\n"), "\n")
-		var parts []string
-		if before != "" {
-			parts = append(parts, before)
-		}
-		parts = append(parts, normalizedBlock)
-		if after != "" {
-			parts = append(parts, after)
-		}
-		return strings.Join(parts, "\n\n") + "\n"
-	}
-
-	trimmed := strings.TrimRight(normalized, "\n")
-	if trimmed == "" {
-		return normalizedBlock + "\n"
-	}
-	return trimmed + "\n\n" + normalizedBlock + "\n"
-}
-
-func removeMarkedBlock(existing, startMarker, endMarker string) (string, bool) {
-	normalized := strings.ReplaceAll(existing, "\r\n", "\n")
-	startIdx := strings.Index(normalized, startMarker)
-	endIdx := strings.LastIndex(normalized, endMarker)
-	if startIdx < 0 || endIdx <= startIdx {
-		return existing, false
-	}
-	before := strings.TrimRight(strings.TrimRight(normalized[:startIdx], " \t"), "\n")
-	after := strings.TrimRight(strings.TrimLeft(strings.TrimLeft(normalized[endIdx+len(endMarker):], " \t"), "\n"), "\n")
-	switch {
-	case before == "" && after == "":
-		return "", true
-	case before == "":
-		return after + "\n", true
-	case after == "":
-		return before + "\n", true
-	default:
-		return before + "\n\n" + after + "\n", true
-	}
 }
 
 func inspectSkillDir(srcDir, skillName string, allowScripts bool) ([]string, error) {

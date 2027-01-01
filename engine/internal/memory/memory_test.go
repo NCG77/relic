@@ -76,6 +76,57 @@ func TestSaveReadAppendClearAndGitExclude(t *testing.T) {
 	}
 }
 
+func TestGitExclude_CRLFMarkerWhitespaceNestedEndAndCoexistingSyncBlock(t *testing.T) {
+	dir := t.TempDir()
+	initGit(t, dir)
+
+	excludePath := filepath.Join(dir, ".git", "info", "exclude")
+	seed := "# user rules\r\n*.log\r\n\r\n \t # relic:memory:start \t \r\nold/path.md\r\n# relic:memory:end\r\ncanary\r\n# relic:memory:end \t \r\n\r\n# relic:start\r\nCLAUDE.md\r\n# relic:end\r\n"
+	if err := os.WriteFile(excludePath, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := EnsureGitExclude(dir)
+	if err != nil || !changed {
+		t.Fatalf("EnsureGitExclude() = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	got, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterEnsure := "# user rules\n*.log\n\n# relic:memory:start\n.relic/memory.md\n# relic:memory:end\n\n# relic:start\nCLAUDE.md\n# relic:end\n"
+	if string(got) != wantAfterEnsure {
+		t.Fatalf("unexpected exclude content after EnsureGitExclude:\ngot:  %q\nwant: %q", string(got), wantAfterEnsure)
+	}
+
+	// Second call is a no-op and reports changed=false.
+	changedAgain, err := EnsureGitExclude(dir)
+	if err != nil || changedAgain {
+		t.Fatalf("second EnsureGitExclude() = (%v, %v), want (false, nil)", changedAgain, err)
+	}
+
+	// Removing memory exclude block preserves user entries and coexisting sync block.
+	removed, err := RemoveGitExclude(dir)
+	if err != nil || !removed {
+		t.Fatalf("RemoveGitExclude() = (%v, %v), want (true, nil)", removed, err)
+	}
+	gotAfterRemove, err := os.ReadFile(excludePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterRemove := "# user rules\n*.log\n\n# relic:start\nCLAUDE.md\n# relic:end\n"
+	if string(gotAfterRemove) != wantAfterRemove {
+		t.Fatalf("unexpected exclude content after RemoveGitExclude:\ngot:  %q\nwant: %q", string(gotAfterRemove), wantAfterRemove)
+	}
+
+	// Second remove is a no-op and reports changed=false.
+	removedAgain, err := RemoveGitExclude(dir)
+	if err != nil || removedAgain {
+		t.Fatalf("second RemoveGitExclude() = (%v, %v), want (false, nil)", removedAgain, err)
+	}
+}
+
 func TestValidationAndSymlinkRejection(t *testing.T) {
 	dir := t.TempDir()
 
