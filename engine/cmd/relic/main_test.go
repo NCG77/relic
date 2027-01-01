@@ -1507,3 +1507,165 @@ func TestMCP_MergeStatusReplaceAndPlanGuard(t *testing.T) {
 	cancel()
 	<-serverErr
 }
+
+func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
+	newSourceBrain := func(t *testing.T) string {
+		t.Helper()
+		src := filepath.Join(t.TempDir(), "src-brain")
+		writeCLIFile(t, filepath.Join(src, "AGENTS.md"), "# Source Brain\n")
+		writeCLIFile(t, filepath.Join(src, "STYLE.md"), "# Style\n\n- Be clear.\n")
+		writeCLIFile(t, filepath.Join(src, "skills", "custom-skill", "SKILL.md"), "---\nname: custom-skill\ndescription: Custom skill.\n---\n\n# Custom Skill\n")
+		writeCLIFile(t, filepath.Join(src, "skills", "custom-skill", "references", "guide.md"), "# Guide\n")
+		return src
+	}
+
+	symlinkOrSkip := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+	}
+
+	assertNoFiles := func(t *testing.T, dir string) {
+		t.Helper()
+		var files []string
+		err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !d.IsDir() {
+				files = append(files, path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %q: %v", dir, err)
+		}
+		if len(files) != 0 {
+			t.Fatalf("expected zero files in %q, found %v", dir, files)
+		}
+	}
+
+	t.Run("symlinked destDir", func(t *testing.T) {
+		src := newSourceBrain(t)
+		outsideDir := t.TempDir()
+		destLink := filepath.Join(t.TempDir(), "target-link")
+		symlinkOrSkip(t, outsideDir, destLink)
+
+		for _, arg := range []string{destLink, destLink + string(os.PathSeparator)} {
+			if _, err := copyBrainBlueprint(src, arg); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("copyBrainBlueprint(%q) error = %v, want symlink error", arg, err)
+			}
+		}
+		assertNoFiles(t, outsideDir)
+	})
+
+	t.Run("symlinked skills directory", func(t *testing.T) {
+		src := newSourceBrain(t)
+		outsideDir := t.TempDir()
+		destDir := filepath.Join(t.TempDir(), "target")
+		symlinkOrSkip(t, outsideDir, filepath.Join(destDir, "skills"))
+
+		if _, err := copyBrainBlueprint(src, destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("copyBrainBlueprint() error = %v, want symlink error", err)
+		}
+		assertNoFiles(t, outsideDir)
+	})
+
+	t.Run("symlinked skills subdir", func(t *testing.T) {
+		src := newSourceBrain(t)
+		outsideDir := t.TempDir()
+		destDir := filepath.Join(t.TempDir(), "target")
+		symlinkOrSkip(t, outsideDir, filepath.Join(destDir, "skills", "custom-skill"))
+
+		if _, err := copyBrainBlueprint(src, destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("copyBrainBlueprint() error = %v, want symlink error", err)
+		}
+		assertNoFiles(t, outsideDir)
+	})
+
+	t.Run("symlinked nested references subdir", func(t *testing.T) {
+		src := newSourceBrain(t)
+		outsideDir := t.TempDir()
+		destDir := filepath.Join(t.TempDir(), "target")
+		symlinkOrSkip(t, outsideDir, filepath.Join(destDir, "skills", "custom-skill", "references"))
+
+		if _, err := copyBrainBlueprint(src, destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("copyBrainBlueprint() error = %v, want symlink error", err)
+		}
+		assertNoFiles(t, outsideDir)
+	})
+
+	t.Run("symlinked destination file", func(t *testing.T) {
+		src := newSourceBrain(t)
+		outsideFile := filepath.Join(t.TempDir(), "canary.md")
+		writeCLIFile(t, outsideFile, "CANARY\n")
+
+		destDir := filepath.Join(t.TempDir(), "target")
+		symlinkOrSkip(t, outsideFile, filepath.Join(destDir, "skills", "custom-skill", "SKILL.md"))
+
+		if _, err := copyBrainBlueprint(src, destDir); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("copyBrainBlueprint() error = %v, want symlink error", err)
+		}
+		got, err := os.ReadFile(outsideFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "CANARY\n" {
+			t.Fatalf("canary modified: got %q", string(got))
+		}
+	})
+
+	t.Run("CLI init and init --from reject symlinked skills directory", func(t *testing.T) {
+		t.Setenv("RELIC_HOME", t.TempDir())
+		src := newSourceBrain(t)
+
+		outsideStarter := t.TempDir()
+		targetStarter := filepath.Join(t.TempDir(), "target-starter")
+		symlinkOrSkip(t, outsideStarter, filepath.Join(targetStarter, "skills"))
+
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"init", targetStarter}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected non-zero exit code for relic init with symlinked skills, stdout=%q", stdout.String())
+		}
+		assertNoFiles(t, outsideStarter)
+
+		outsideFrom := t.TempDir()
+		targetFrom := filepath.Join(t.TempDir(), "target-from")
+		symlinkOrSkip(t, outsideFrom, filepath.Join(targetFrom, "skills"))
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"init", targetFrom, "--from", src}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected non-zero exit code for relic init --from with symlinked skills, stdout=%q", stdout.String())
+		}
+		assertNoFiles(t, outsideFrom)
+	})
+
+	t.Run("normal copy skips existing regular files", func(t *testing.T) {
+		src := newSourceBrain(t)
+		destDir := filepath.Join(t.TempDir(), "target")
+		writeCLIFile(t, filepath.Join(destDir, "AGENTS.md"), "# Keep Existing\n")
+
+		created, err := copyBrainBlueprint(src, destDir)
+		if err != nil {
+			t.Fatalf("copyBrainBlueprint() error: %v", err)
+		}
+		if slices.Contains(created, "AGENTS.md") {
+			t.Fatalf("expected existing AGENTS.md to be skipped, created=%v", created)
+		}
+		if !slices.Contains(created, "STYLE.md") || !slices.Contains(created, "skills/custom-skill/SKILL.md") {
+			t.Fatalf("expected missing files to be created, created=%v", created)
+		}
+		got, err := os.ReadFile(filepath.Join(destDir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "# Keep Existing\n" {
+			t.Fatalf("existing AGENTS.md overwritten: got %q", string(got))
+		}
+	})
+}

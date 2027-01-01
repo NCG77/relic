@@ -14,13 +14,11 @@ var embeddedBrain embed.FS
 
 // CopyTo writes the embedded starter-brain files into destDir without overwriting existing files.
 func CopyTo(destDir string) ([]string, error) {
-	absDest, err := filepath.Abs(destDir)
+	destRoot, absDest, err := OpenSafeRoot(destDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve directory %q: %w", destDir, err)
+		return nil, err
 	}
-	if err := os.MkdirAll(absDest, 0o755); err != nil {
-		return nil, fmt.Errorf("create brain directory %q: %w", absDest, err)
-	}
+	defer destRoot.Close()
 
 	var created []string
 	err = fs.WalkDir(embeddedBrain, "brain", func(path string, d fs.DirEntry, walkErr error) error {
@@ -34,18 +32,32 @@ func CopyTo(destDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		dstPath := filepath.Join(absDest, rel)
-		if _, statErr := os.Lstat(dstPath); statErr == nil {
+		if err := EnsureDirInRoot(destRoot, absDest, filepath.Dir(rel)); err != nil {
+			return err
+		}
+		info, statErr := destRoot.Lstat(rel)
+		if statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to write through symlink %q", filepath.Join(absDest, rel))
+			}
 			return nil
+		}
+		if !os.IsNotExist(statErr) {
+			return fmt.Errorf("stat %q: %w", filepath.Join(absDest, rel), statErr)
 		}
 		data, err := embeddedBrain.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		f, err := destRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(dstPath, data, 0o644); err != nil {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
 			return err
 		}
 		created = append(created, filepath.ToSlash(rel))

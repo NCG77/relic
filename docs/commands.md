@@ -339,6 +339,19 @@ relic mcp --source ./my-brain -b work
 
 ## Common Recipes
 
+### Resume on Claude / ChatGPT When Your Agent Limit Expires
+```bash
+# Save live status + push to your brain repo
+relic project status --agent antigravity --goal "Finish OAuth callback" --next "Fix retry test" --push
+
+# Web chat (Claude.ai / ChatGPT): copy full brain + project bundle to clipboard
+relic project export --copy
+
+# CLI/IDE agents (Claude Code / Cursor / Codex): pull & sync into instruction files
+relic pull
+relic sync --project
+```
+
 ### Use a Live Branch (`NCG77/relic@personal`) in Any Project
 ```powershell
 relic use NCG77/relic@personal

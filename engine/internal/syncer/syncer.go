@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
@@ -270,6 +271,8 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 	return scope, stateKey, instrTargets, skillRoots, nil
 }
 
+var syncMu sync.Mutex
+
 // Sync writes merged instructions and active skill directories to the requested agent targets.
 // Existing skill directories not marked with .relic-managed are preserved unless Force is true.
 // scripts/ folders and executable/script files are skipped unless AllowScripts is true.
@@ -277,6 +280,10 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
+	}
+	if !opts.DryRun {
+		syncMu.Lock()
+		defer syncMu.Unlock()
 	}
 
 	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
@@ -459,6 +466,11 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 // (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
 // files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
+	if !opts.DryRun {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+	}
+
 	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
@@ -549,20 +561,16 @@ func Unsync(opts Options) (*UnsyncResult, error) {
 	}
 
 	if scope == ScopeProject && gitops.IsGitRepo(targetBase) {
-		excludePath, exErr := gitops.ExcludeFile(targetBase)
-		if exErr != nil {
-			return nil, exErr
+		data, exists, readErr := gitops.ReadExcludeFile(targetBase)
+		if readErr != nil {
+			return nil, readErr
 		}
-		data, readErr := os.ReadFile(excludePath)
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return nil, fmt.Errorf("read %q: %w", excludePath, readErr)
-		}
-		if readErr == nil {
+		if exists {
 			cleaned, changed := removeMarkedBlock(strings.ReplaceAll(string(data), "\r\n", "\n"), excludeStartMarker, excludeEndMarker)
 			if changed {
 				if !opts.DryRun {
-					if err := os.WriteFile(excludePath, []byte(cleaned), 0o644); err != nil {
-						return nil, fmt.Errorf("write %q: %w", excludePath, err)
+					if err := gitops.WriteExcludeFile(targetBase, []byte(cleaned)); err != nil {
+						return nil, err
 					}
 				}
 				res.ExcludeCleaned = true
@@ -694,24 +702,20 @@ func applyGitExclude(targetDir string, instrFiles, skillDirs []string) (string, 
 		return excludeFile, nil, nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(excludeFile), 0o755); err != nil {
-		return "", nil, fmt.Errorf("create git exclude dir: %w", err)
-	}
-	if info, statErr := os.Lstat(excludeFile); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", nil, fmt.Errorf("refusing to write through symlink %q", excludeFile)
-	}
 	block := excludeStartMarker + "\n" + strings.Join(patterns, "\n") + "\n" + excludeEndMarker
 
 	existing := ""
-	if data, readErr := os.ReadFile(excludeFile); readErr == nil {
+	data, exists, readErr := gitops.ReadExcludeFile(targetDir)
+	if readErr != nil {
+		return "", nil, readErr
+	}
+	if exists {
 		existing = strings.ReplaceAll(string(data), "\r\n", "\n")
-	} else if !os.IsNotExist(readErr) {
-		return "", nil, fmt.Errorf("read %q: %w", excludeFile, readErr)
 	}
 
 	updated := upsertMarkedBlock(existing, block, excludeStartMarker, excludeEndMarker)
-	if err := os.WriteFile(excludeFile, []byte(updated), 0o644); err != nil {
-		return "", nil, fmt.Errorf("write %q: %w", excludeFile, err)
+	if err := gitops.WriteExcludeFile(targetDir, []byte(updated)); err != nil {
+		return "", nil, err
 	}
 	return excludeFile, patterns, nil
 }
@@ -994,7 +998,9 @@ func swapDir(stageDir, dstDir string) error {
 		return fmt.Errorf("move existing dir to backup: %w", err)
 	}
 	if err := os.Rename(stageDir, dstDir); err != nil {
-		_ = os.Rename(backupDir, dstDir)
+		if restoreErr := os.Rename(backupDir, dstDir); restoreErr != nil {
+			_ = os.RemoveAll(backupDir)
+		}
 		return fmt.Errorf("swap staged skill into %q: %w", dstDir, err)
 	}
 	_ = os.RemoveAll(backupDir)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -331,10 +332,15 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		return server
 	}
 
+	var writeMu sync.Mutex
+
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "save_style_rule",
 		Description: "Save a new personal coding-style rule into the active Relic brain's STYLE.md and commit it locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveStyleRuleInput) (*mcp.CallToolResult, any, error) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
 		rule := strings.TrimSpace(in.Rule)
 		if rule == "" {
 			return nil, nil, errors.New("rule must not be empty")
@@ -369,6 +375,9 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "forget_style_rule",
 		Description: "Remove a single matching coding-style rule from the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in forgetStyleRuleInput) (*mcp.CallToolResult, any, error) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
@@ -385,6 +394,9 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "replace_style_rule",
 		Description: "Replace a single matching coding-style rule in the active Relic brain's STYLE.md and commit locally.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in replaceStyleRuleInput) (*mcp.CallToolResult, any, error) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
@@ -401,6 +413,9 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		Name:        "save_project_memory",
 		Description: "Save a cross-agent handoff snapshot to the current project's .relic/memory.md (merges supplied sections by default; set replace: true to overwrite; hidden in .git/info/exclude unless track: true).",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in saveProjectMemoryInput) (*mcp.CallToolResult, any, error) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
 		dir, err := resolveProjectDir(in.ProjectDir)
 		if err != nil {
 			return nil, nil, err
@@ -436,6 +451,10 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		if in.PlanAppend && in.PlanReplace {
 			return nil, nil, errors.New("cannot set both plan_append and plan_replace")
 		}
+
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
 		entry, brain, err := resolveBrain(defaultSource, defaultBranch, false)
 		if err != nil {
 			return nil, nil, err
