@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/NCG77/relic/engine/internal/project"
+	"github.com/NCG77/relic/engine/internal/saferoot"
 	"github.com/NCG77/relic/engine/internal/skill"
 )
 
@@ -41,10 +42,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		return nil, fmt.Errorf("brain validation failed with %d error(s):\n  - %s", len(valErrs), strings.Join(msgs, "\n  - "))
 	}
 
-	if err := ensureSafeOutDir(outDir); err != nil {
-		return nil, fmt.Errorf("create output directory %q: %w", outDir, err)
-	}
-	outRoot, err := os.OpenRoot(outDir)
+	outRoot, _, err := saferoot.Open(outDir)
 	if err != nil {
 		return nil, fmt.Errorf("open output directory %q: %w", outDir, err)
 	}
@@ -69,7 +67,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 	profileFiles := make(map[string]string, len(profileNames))
 	if len(profileNames) > 0 {
 		profilesDir := filepath.Join(outDir, "profiles")
-		if err := ensureSafeSubdir(outRoot, outDir, "profiles"); err != nil {
+		if err := saferoot.EnsureDir(outRoot, outDir, "profiles"); err != nil {
 			return nil, fmt.Errorf("create profiles directory %q: %w", profilesDir, err)
 		}
 		for _, profile := range profileNames {
@@ -101,7 +99,7 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 				continue
 			}
 			if !projectsDirReady {
-				if err := ensureSafeSubdir(outRoot, outDir, "projects"); err != nil {
+				if err := saferoot.EnsureDir(outRoot, outDir, "projects"); err != nil {
 					return nil, fmt.Errorf("create projects output directory %q: %w", projectsOutDir, err)
 				}
 				projectsDirReady = true
@@ -132,102 +130,6 @@ func Compile(brainDir, outDir string) (*CompileResult, error) {
 		ProfileFiles: profileFiles,
 		ProjectFiles: projectFiles,
 	}, nil
-}
-
-func ensureSafeOutDir(outDir string) error {
-	clean := filepath.Clean(outDir)
-	if !filepath.IsAbs(clean) {
-		return ensureSafeRelativeDir(clean)
-	}
-	return ensureSafeAbsoluteDir(clean)
-}
-
-func ensureSafeRelativeDir(clean string) error {
-	if clean == "." {
-		return nil
-	}
-	parts := strings.Split(clean, string(os.PathSeparator))
-	var cur string
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		if cur == "" {
-			cur = part
-		} else {
-			cur = filepath.Join(cur, part)
-		}
-		if part == "." || part == ".." {
-			continue
-		}
-		info, err := os.Lstat(cur)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to use symlinked output directory %q", cur)
-			}
-			if !info.IsDir() {
-				return fmt.Errorf("%q is not a directory", cur)
-			}
-			continue
-		}
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("stat %q: %w", cur, err)
-		}
-		if err := os.Mkdir(cur, 0o755); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func ensureSafeAbsoluteDir(clean string) error {
-	var missing []string
-	cur := clean
-	for {
-		info, err := os.Lstat(cur)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to use symlinked output directory %q", cur)
-			}
-			if !info.IsDir() {
-				return fmt.Errorf("%q is not a directory", cur)
-			}
-			break
-		}
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("stat %q: %w", cur, err)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return fmt.Errorf("stat %q: %w", cur, err)
-		}
-		missing = append(missing, cur)
-		cur = parent
-	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o755); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func ensureSafeSubdir(root *os.Root, outDir, relDir string) error {
-	fullPath := filepath.Join(outDir, relDir)
-	info, err := root.Lstat(relDir)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to use symlinked output directory %q", fullPath)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("%q is not a directory", fullPath)
-		}
-		return nil
-	}
-	if !os.IsNotExist(err) {
-		return fmt.Errorf("stat %q: %w", fullPath, err)
-	}
-	return root.Mkdir(relDir, 0o755)
 }
 
 func writeOutputFile(root *os.Root, outDir, relPath, content string) error {
