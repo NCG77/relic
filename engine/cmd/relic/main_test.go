@@ -1233,3 +1233,330 @@ func TestCopyBrainBlueprint_RejectsDestinationSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestCLI_NameFirstResolutionAndBranchOverride(t *testing.T) {
+	t.Setenv("RELIC_HOME", t.TempDir())
+
+	root := t.TempDir()
+	unrelatedDir := t.TempDir()
+	workBrain := filepath.Join(root, "work", "brain")
+	personalBrain := filepath.Join(root, "personal", "brain")
+	writeCLIFile(t, filepath.Join(workBrain, "AGENTS.md"), "# Work Brain\n")
+	writeCLIFile(t, filepath.Join(workBrain, "STYLE.md"), "# Style\n\n- WORK_BRAIN_RULE\n")
+	if err := os.MkdirAll(filepath.Join(workBrain, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLIFile(t, filepath.Join(personalBrain, "AGENTS.md"), "# Personal Brain\n")
+	writeCLIFile(t, filepath.Join(personalBrain, "STYLE.md"), "# Style\n\n- PERSONAL_BRAIN_RULE\n")
+	if err := os.MkdirAll(filepath.Join(personalBrain, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make workBrain a Git repo with two branches to test --branch overrides.
+	runTestGit(t, workBrain, "init", "-b", "main")
+	runTestGit(t, workBrain, "config", "user.email", "test@example.com")
+	runTestGit(t, workBrain, "config", "user.name", "Test User")
+	runTestGit(t, workBrain, "add", ".")
+	runTestGit(t, workBrain, "commit", "-m", "main commit")
+	runTestGit(t, workBrain, "switch", "-c", "feature")
+	writeCLIFile(t, filepath.Join(workBrain, "STYLE.md"), "# Style\n\n- FEATURE_BRANCH_RULE\n")
+	runTestGit(t, workBrain, "add", "STYLE.md")
+	runTestGit(t, workBrain, "commit", "-m", "feature commit")
+	runTestGit(t, workBrain, "switch", "main")
+
+	origWD, _ := os.Getwd()
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", "./work/brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use ./work/brain failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "brain"`) {
+		t.Fatalf("expected brain name 'brain', got: %s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "./personal/brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use ./personal/brain failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "personal-brain"`) {
+		t.Fatalf("expected disambiguated name 'personal-brain', got: %s", stdout.String())
+	}
+
+	// Re-running ./work/brain updates "brain" in place without creating a third entry.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "./work/brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("re-use ./work/brain failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "brain"`) {
+		t.Fatalf("expected re-use to keep 'brain', got: %s", stdout.String())
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Brains) != 2 {
+		t.Fatalf("expected 2 registered brains, got %d: %+v", len(cfg.Brains), cfg.Brains)
+	}
+
+	// Switch to an unrelated directory and resolve registered names across commands.
+	if err := os.Chdir(unrelatedDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. relic use <name>
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "personal-brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use personal-brain from unrelated dir failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "personal-brain"`) {
+		t.Fatalf("unexpected use output: %s", stdout.String())
+	}
+
+	// 2. relic sync --source <name>
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--project", "--source", "brain", "--dry-run"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync --source brain failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "brain"`) {
+		t.Fatalf("unexpected sync output: %s", stdout.String())
+	}
+
+	// 3. relic init --from <name>
+	initDest := filepath.Join(unrelatedDir, "copied-brain")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"init", initDest, "--from", "personal-brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("init --from personal-brain failed (%d): %s", code, stderr.String())
+	}
+	copiedStyle, err := os.ReadFile(filepath.Join(initDest, "STYLE.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(copiedStyle), "PERSONAL_BRAIN_RULE") {
+		t.Fatalf("expected copied STYLE.md from personal-brain, got:\n%s", string(copiedStyle))
+	}
+
+	// 4. relic use <name> --branch <branch>
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "brain", "--branch", "feature"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use brain --branch feature failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `brain "brain@feature"`) {
+		t.Fatalf("expected brain@feature, got: %s", stdout.String())
+	}
+	if gotBranch := runTestGitOutput(t, workBrain, "branch", "--show-current"); gotBranch != "feature" {
+		t.Fatalf("expected workBrain checked out on feature, got %q", gotBranch)
+	}
+
+	// 5. MCP read-only mode resolves registered names (via default --source and tool source arg)
+	//    without failing on brain@feature, while still blocking explicit branch overrides.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	server := newMCPServer("personal-brain", "", false)
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.Run(ctx, serverTransport) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client.Connect error: %v", err)
+	}
+	defer session.Close()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style", Arguments: map[string]any{}})
+	if err != nil || (res != nil && res.IsError) {
+		t.Fatalf("MCP get_style default personal-brain failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	if !strings.Contains(firstMCPText(res), "PERSONAL_BRAIN_RULE") {
+		t.Fatalf("expected PERSONAL_BRAIN_RULE, got: %q", firstMCPText(res))
+	}
+
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style", Arguments: map[string]any{"source": "brain@feature"}})
+	if err != nil || (res != nil && res.IsError) {
+		t.Fatalf("MCP get_style source=brain@feature failed: err=%v text=%q", err, firstMCPText(res))
+	}
+	if !strings.Contains(firstMCPText(res), "FEATURE_BRANCH_RULE") {
+		t.Fatalf("expected FEATURE_BRANCH_RULE, got: %q", firstMCPText(res))
+	}
+
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style", Arguments: map[string]any{"source": "brain", "branch": "main"}})
+	if err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected read-only MCP to reject branch override on registered local git brain, got: %q", firstMCPText(res))
+	}
+
+	cancel()
+	<-serverErr
+
+	// 6. Explicit local path (./brain) bypasses cfg.Brains lookup even when "brain" is registered.
+	cwdBrain := filepath.Join(unrelatedDir, "brain")
+	writeCLIFile(t, filepath.Join(cwdBrain, "AGENTS.md"), "# Local CWD Brain\n")
+	if err := os.MkdirAll(filepath.Join(cwdBrain, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"use", "./brain"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use ./brain failed (%d): %s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), `brain "brain"`) {
+		t.Fatalf("expected explicit ./brain to disambiguate instead of overwriting 'brain', got: %s", stdout.String())
+	}
+}
+
+func TestCLI_ListMissingAndRemovePrune(t *testing.T) {
+	relicHome := t.TempDir()
+	t.Setenv("RELIC_HOME", relicHome)
+
+	root := t.TempDir()
+	alphaDir := filepath.Join(root, "alpha")
+	betaDir := filepath.Join(root, "beta")
+	writeCLIFile(t, filepath.Join(alphaDir, "AGENTS.md"), "# Alpha\n")
+	if err := os.MkdirAll(filepath.Join(alphaDir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeCLIFile(t, filepath.Join(betaDir, "AGENTS.md"), "# Beta\n")
+	if err := os.MkdirAll(filepath.Join(betaDir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realAlphaDir, err := filepath.EvalSymlinks(alphaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realBetaDir, err := filepath.EvalSymlinks(betaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"use", alphaDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use alpha failed: %s", stderr.String())
+	}
+	if code := run([]string{"use", betaDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use beta failed: %s", stderr.String())
+	}
+
+	// Delete beta from disk and verify relic list marks it [missing] with prune hint.
+	if err := os.RemoveAll(betaDir); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"list"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("list failed: %s", stderr.String())
+	}
+	listOut := stdout.String()
+	if !strings.Contains(listOut, "beta (local) -> "+realBetaDir+" [missing]") {
+		t.Fatalf("expected [missing] marker for beta, got:\n%s", listOut)
+	}
+	if strings.Contains(listOut, "alpha (local) -> "+realAlphaDir+" [missing]") {
+		t.Fatalf("alpha should not be marked missing, got:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "Run 'relic remove --prune' to clean missing entries.") {
+		t.Fatalf("expected prune hint in list output, got:\n%s", listOut)
+	}
+
+	// Prune missing entries; beta was active so ActiveBrain must be cleared.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"remove", "--prune"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("remove --prune failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Pruned 1 missing brain(s)") ||
+		!strings.Contains(stdout.String(), "beta") ||
+		!strings.Contains(stdout.String(), "Active brain cleared") {
+		t.Fatalf("unexpected prune output:\n%s", stdout.String())
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ActiveBrain != "" {
+		t.Fatalf("expected ActiveBrain to be cleared after pruning active beta, got %q", cfg.ActiveBrain)
+	}
+	if _, ok := cfg.Brains["beta"]; ok {
+		t.Fatal("expected beta to be removed from config")
+	}
+	if _, ok := cfg.Brains["alpha"]; !ok {
+		t.Fatal("expected alpha to remain in config")
+	}
+
+	// Activate alpha, then remove it via `rm` alias with --purge-cache; local dir must remain intact.
+	if code := run([]string{"use", "alpha"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("use alpha failed: %s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"rm", "alpha", "--purge-cache"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("rm alpha failed (%d): %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `Removed brain "alpha"`) ||
+		!strings.Contains(stdout.String(), "Active brain cleared") {
+		t.Fatalf("unexpected rm output:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(alphaDir, "AGENTS.md")); err != nil {
+		t.Fatalf("local brain directory must not be deleted by rm: %v", err)
+	}
+
+	// Test --purge-cache safety for remote entries:
+	// 1. Inside RELIC_HOME/brains/ -> deleted.
+	// 2. Outside RELIC_HOME/brains/ -> refused and left intact.
+	insideCache := filepath.Join(relicHome, "brains", "octocat", "cached-repo")
+	outsideDir := filepath.Join(root, "outside-user-dir")
+	writeCLIFile(t, filepath.Join(insideCache, "AGENTS.md"), "# Cached\n")
+	writeCLIFile(t, filepath.Join(outsideDir, "AGENTS.md"), "# Outside\n")
+
+	cfg, err = config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Brains["octocat/cached-repo"] = config.BrainEntry{
+		Name:      "octocat/cached-repo",
+		Source:    "https://github.com/octocat/cached-repo",
+		LocalPath: insideCache,
+		BrainDir:  insideCache,
+		IsRemote:  true,
+	}
+	cfg.Brains["octocat/outside"] = config.BrainEntry{
+		Name:      "octocat/outside",
+		Source:    "https://github.com/octocat/outside",
+		LocalPath: outsideDir,
+		BrainDir:  outsideDir,
+		IsRemote:  true,
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"remove", "octocat/cached-repo", "--purge-cache"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("remove --purge-cache inside failed (%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(insideCache); !os.IsNotExist(err) {
+		t.Fatalf("expected cached remote clone inside RELIC_HOME/brains to be purged, stat err=%v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"remove", "octocat/outside", "--purge-cache"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("remove --purge-cache outside failed (%d): %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "AGENTS.md")); err != nil {
+		t.Fatalf("directory outside RELIC_HOME/brains must NEVER be purged: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "refusing to purge") {
+		t.Fatalf("expected refusal warning on stderr, got: %q", stderr.String())
+	}
+}

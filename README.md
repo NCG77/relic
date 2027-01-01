@@ -221,8 +221,9 @@ Read-only mode exposes **7** tools by default; `--allow-writes` exposes **12** t
 | Command | Description |
 | :--- | :--- |
 | `relic init [dir] [--from <url\|path>] [--branch <b>]` | Scaffold the embedded `starter-brain` blueprint or copy from another brain (`-b`) |
-| `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Clone/pull a GitHub brain or register a local clone as active (`-b`) |
-| `relic list` | List registered brains (`*` marks active; alias: `ls`) |
+| `relic use <name \| url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | Switch to a registered brain by name, clone/pull a GitHub brain, or register a local clone (`-b`) |
+| `relic list` | List registered brains (`*` marks active, `[missing]` flags missing paths; alias: `ls`) |
+| `relic remove <name> \| --prune [--purge-cache]` | Unregister a brain or prune missing entries without deleting local user dirs (alias: `rm`) |
 | `relic sync [--project \| --global] [--agents ...] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | Sync rules, skills, and optional project memory safely into coding agents (`-g`, `-b`; `--agents` supports `all`, `gemini`) |
 | `relic unsync [--project \| --global] [--agents ...] [--dry-run]` | Remove Relic-managed instruction blocks, `.relic-managed` skill dirs, unmodified `relic.mdc`, and exclude entries (`-g`) |
 | `relic handoff [show\|save\|note\|clear\|path] [...]` | Manage `.relic/memory.md` cross-agent handoff state (alias: `memory`) |

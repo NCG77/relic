@@ -276,3 +276,95 @@ func TestConfigAndSyncState_RoundTripAndCorruptJSON(t *testing.T) {
 		t.Fatal("expected error on corrupt sync-state.json")
 	}
 }
+
+func TestIsExplicitPathOrRemoteURL(t *testing.T) {
+	explicit := []string{
+		".",
+		"..",
+		"./brain",
+		"../brain",
+		"/tmp/brain",
+		"https://github.com/NCG77/relic",
+		"http://github.com/NCG77/relic",
+		"git@github.com:NCG77/relic.git",
+		"ftp://example.com/repo",
+		"ext::sh -c id",
+		"fd::0",
+		"git::https://github.com/NCG77/relic",
+	}
+	for _, in := range explicit {
+		if !IsExplicitPathOrRemoteURL(in) {
+			t.Errorf("IsExplicitPathOrRemoteURL(%q) = false, want true", in)
+		}
+	}
+
+	names := []string{
+		"brain",
+		"personal-brain",
+		"personal-brain-2",
+		"brain@work",
+		"NCG77/relic",
+		"NCG77/relic@work",
+		"NCG77/relic@work/starter-brain",
+	}
+	for _, in := range names {
+		if IsExplicitPathOrRemoteURL(in) {
+			t.Errorf("IsExplicitPathOrRemoteURL(%q) = true, want false", in)
+		}
+	}
+}
+
+func TestResolveLocalBrainName_DisambiguationAndReuse(t *testing.T) {
+	root := t.TempDir()
+	workBrain := filepath.Join(root, "work", "brain")
+	personalBrain := filepath.Join(root, "personal", "brain")
+	otherPersonalBrain := filepath.Join(root, "archive", "personal", "brain")
+	for _, dir := range []string{workBrain, personalBrain, otherPersonalBrain} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &Config{Brains: make(map[string]BrainEntry)}
+
+	// First registration gets bare basename.
+	got1 := ResolveLocalBrainName(cfg, workBrain, "")
+	if got1 != "brain" {
+		t.Fatalf("first local brain name = %q, want %q", got1, "brain")
+	}
+	cfg.Brains[got1] = BrainEntry{Name: got1, LocalPath: workBrain}
+
+	// Re-registering the same path reuses the existing key.
+	if reuse := ResolveLocalBrainName(cfg, workBrain, ""); reuse != "brain" {
+		t.Fatalf("re-registering workBrain = %q, want %q", reuse, "brain")
+	}
+
+	// Colliding basename derives hyphenated parent-base name.
+	got2 := ResolveLocalBrainName(cfg, personalBrain, "")
+	if got2 != "personal-brain" {
+		t.Fatalf("second colliding brain name = %q, want %q", got2, "personal-brain")
+	}
+	cfg.Brains[got2] = BrainEntry{Name: got2, LocalPath: personalBrain}
+
+	// Re-registering the disambiguated path reuses personal-brain.
+	if reuse := ResolveLocalBrainName(cfg, personalBrain, ""); reuse != "personal-brain" {
+		t.Fatalf("re-registering personalBrain = %q, want %q", reuse, "personal-brain")
+	}
+
+	// Another colliding path with the same parent falls back to numeric suffix.
+	got3 := ResolveLocalBrainName(cfg, otherPersonalBrain, "")
+	if got3 != "personal-brain-2" {
+		t.Fatalf("third colliding brain name = %q, want %q", got3, "personal-brain-2")
+	}
+	cfg.Brains[got3] = BrainEntry{Name: got3, LocalPath: otherPersonalBrain}
+
+	// Branch override on already-disambiguated name preserves its base name.
+	gotBranch := ResolveLocalBrainNameWithBase(cfg, personalBrain, "work", "personal-brain")
+	if gotBranch != "personal-brain@work" {
+		t.Fatalf("ResolveLocalBrainNameWithBase = %q, want %q", gotBranch, "personal-brain@work")
+	}
+	cfg.Brains[gotBranch] = BrainEntry{Name: gotBranch, LocalPath: personalBrain, Branch: "work"}
+	if reuseBranch := ResolveLocalBrainNameWithBase(cfg, personalBrain, "work", "personal-brain"); reuseBranch != "personal-brain@work" {
+		t.Fatalf("reusing branch entry = %q, want %q", reuseBranch, "personal-brain@work")
+	}
+}

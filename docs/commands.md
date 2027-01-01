@@ -8,9 +8,10 @@ A single-page cheatsheet of every `relic` CLI command, flag, environment variabl
 
 | Command | Synopsis | Default / Aliases |
 | :--- | :--- | :--- |
-| `init` | `relic init [dir] [--from <url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
-| `use` | `relic use <url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch` |
-| `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active) |
+| `init` | `relic init [dir] [--from <name\|url\|path>] [--branch <b>]` | `dir` defaults to `.`; `-b` alias for `--branch` |
+| `use` | `relic use <name \| url \| owner/repo[@b] \| path> [--branch <b>] [--refresh]` | `-b` alias for `--branch`; resolves registered names before paths |
+| `list` | `relic list` | Alias: `ls`; lists registered brains (`*` marks active, `[missing]` flags missing paths) |
+| `remove` | `relic remove <name> \| --prune [--purge-cache]` | Alias: `rm`; unregisters one brain or prunes missing entries without deleting local user dirs |
 | `sync` | `relic sync [--project \| --global] [--agents <list>] [--profile <p>] [--project-name <n>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <s>] [--branch <b>] [--refresh]` | `--project` default; `-g` for `--global`; `-b` for `--branch`; `--agents` defaults to `all` |
 | `unsync` | `relic unsync [--project \| --global] [--agents <list>] [--dry-run]` | `--project` default; `-g` for `--global`; removes only `.relic-managed` dirs & unmodified `relic.mdc` |
 | `handoff` | `relic handoff [show\|save\|note\|clear\|path] [...]` | Alias: `memory`; default subcommand: `show` |
@@ -69,7 +70,11 @@ relic init work-brain --from owner/my-brain -b work
 Register a local clone or clone a public GitHub repo (**stays pinned** at the cloned commit — no silent auto-pull).
 
 ```bash
-# Local brain repo
+# Switch to an already-registered brain by name from any directory
+relic use my-brain
+relic use my-brain --branch work
+
+# Local brain repo (colliding basenames auto-disambiguate, e.g. personal-brain)
 relic use ./my-brain
 relic use ./my-brain --branch work
 
@@ -90,7 +95,17 @@ relic use git@github.com:owner/my-brain.git
 relic use NCG77/relic@personal --refresh
 ```
 
-**Supported source formats:** `https://github.com/<owner>/<repo>[.git]`, `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]`, `git@github.com:<owner>/<repo>[.git]`, `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected.)
+**Supported source formats:** registered brain names from `relic list`, `https://github.com/<owner>/<repo>[.git]`, `https://github.com/<owner>/<repo>/tree/<branch>[/<subpath>]`, `git@github.com:<owner>/<repo>[.git]`, `<owner>/<repo>[@<branch>]`, and local directory paths. (`http://`, `ext::`, `fd::`, `git::`, and non-GitHub hosts are rejected.)
+
+### `relic remove` (alias: `rm`)
+Unregister a single brain or prune all entries whose directory no longer exists. Local user-owned directories are never deleted from disk.
+
+```bash
+relic remove my-brain                 # Unregister a single brain (clears active brain if matched)
+relic rm my-brain                     # Alias for relic remove
+relic remove --prune                  # Remove all entries flagged [missing] in relic list
+relic remove owner/repo --purge-cache # Also delete Relic-managed remote clone under RELIC_HOME/brains/
+```
 
 ### `relic status` / `relic pull` / `relic push`
 

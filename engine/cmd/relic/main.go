@@ -44,6 +44,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUse(args[1:], stdout, stderr)
 	case "list", "ls":
 		return runList(args[1:], stdout, stderr)
+	case "remove", "rm":
+		return runRemove(args[1:], stdout, stderr)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "unsync":
@@ -86,7 +88,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+			fmt.Fprintln(stdout, "Usage: relic init [dir] [--from <brain-name | github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 			return 0
 		case arg == "--from" || strings.HasPrefix(arg, "--from="):
 			val, nextIdx, err := readFlagValue(args, i, "--from")
@@ -114,7 +116,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(positional) > 1 {
-		fmt.Fprintln(stderr, "Usage: relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+		fmt.Fprintln(stderr, "Usage: relic init [dir] [--from <brain-name | github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
 		return 2
 	}
 	if len(positional) == 1 {
@@ -161,7 +163,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stdout, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+			fmt.Fprintln(stdout, "Usage: relic use <brain-name | github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 			return 0
 		case arg == "--branch" || arg == "-b" || strings.HasPrefix(arg, "--branch=") || strings.HasPrefix(arg, "-b="):
 			name := flagBaseName(arg, "--branch", "-b")
@@ -183,7 +185,7 @@ func runUse(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if len(positional) != 1 {
-		fmt.Fprintln(stderr, "Usage: relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stderr, "Usage: relic use <brain-name | github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 		return 2
 	}
 
@@ -235,6 +237,7 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	missingCount := 0
 	for _, name := range names {
 		entry := cfg.Brains[name]
 		marker := " "
@@ -245,19 +248,204 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		if entry.IsRemote {
 			kind = "remote"
 		}
+		dir := entry.EffectiveBrainDir()
+		missingSuffix := ""
+		if !dirExists(dir) {
+			missingSuffix = " [missing]"
+			missingCount++
+		}
 		if entry.Branch != "" {
-			fmt.Fprintf(stdout, "%s %s (%s, branch: %s) -> %s\n", marker, name, kind, entry.Branch, entry.EffectiveBrainDir())
+			fmt.Fprintf(stdout, "%s %s (%s, branch: %s) -> %s%s\n", marker, name, kind, entry.Branch, dir, missingSuffix)
 		} else {
-			fmt.Fprintf(stdout, "%s %s (%s) -> %s\n", marker, name, kind, entry.EffectiveBrainDir())
+			fmt.Fprintf(stdout, "%s %s (%s) -> %s%s\n", marker, name, kind, dir, missingSuffix)
 		}
 	}
+	if missingCount > 0 {
+		fmt.Fprintln(stdout, "\nRun 'relic remove --prune' to clean missing entries.")
+	}
 	return 0
+}
+
+func runRemove(args []string, stdout, stderr io.Writer) int {
+	var prune, purgeCache bool
+	var positional []string
+
+	for _, arg := range args {
+		switch {
+		case isHelpFlag(arg):
+			fmt.Fprintln(stdout, "Usage: relic remove <name> [--purge-cache] | relic remove --prune [--purge-cache]")
+			return 0
+		case arg == "--prune":
+			prune = true
+		case arg == "--purge-cache":
+			purgeCache = true
+		case strings.HasPrefix(arg, "-"):
+			fmt.Fprintf(stderr, "error: unknown flag %q\n", arg)
+			return 2
+		default:
+			positional = append(positional, arg)
+		}
+	}
+
+	if prune && len(positional) > 0 {
+		fmt.Fprintln(stderr, "error: cannot combine --prune with a brain name")
+		fmt.Fprintln(stderr, "Usage: relic remove <name> [--purge-cache] | relic remove --prune [--purge-cache]")
+		return 2
+	}
+	if !prune && (len(positional) != 1 || strings.TrimSpace(positional[0]) == "") {
+		fmt.Fprintln(stderr, "Usage: relic remove <name> [--purge-cache] | relic remove --prune [--purge-cache]")
+		return 2
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if prune {
+		var missing []string
+		for name, entry := range cfg.Brains {
+			if !dirExists(entry.EffectiveBrainDir()) {
+				missing = append(missing, name)
+			}
+		}
+		sort.Strings(missing)
+		if len(missing) == 0 {
+			fmt.Fprintln(stdout, "No missing brains to prune.")
+			return 0
+		}
+
+		var removedEntries []config.BrainEntry
+		wasActive := false
+		for _, name := range missing {
+			entry := cfg.Brains[name]
+			removedEntries = append(removedEntries, entry)
+			delete(cfg.Brains, name)
+			if cfg.ActiveBrain == name {
+				cfg.ActiveBrain = ""
+				wasActive = true
+			}
+		}
+
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+
+		fmt.Fprintf(stdout, "Pruned %d missing brain(s):\n", len(missing))
+		for _, name := range missing {
+			fmt.Fprintf(stdout, "  - %s\n", name)
+		}
+		if purgeCache {
+			for _, entry := range removedEntries {
+				if entry.IsRemote {
+					purgeCachedRemoteDir(entry, cfg, stdout, stderr)
+				}
+			}
+		}
+		if wasActive {
+			fmt.Fprintln(stdout, "Active brain cleared. Run 'relic use <name>' to select a new active brain.")
+		}
+		return 0
+	}
+
+	name := strings.TrimSpace(positional[0])
+	entry, ok := cfg.Brains[name]
+	if !ok {
+		fmt.Fprintf(stderr, "error: brain %q is not registered (run 'relic list' to see registered brains)\n", name)
+		return 1
+	}
+
+	delete(cfg.Brains, name)
+	wasActive := cfg.ActiveBrain == name
+	if wasActive {
+		cfg.ActiveBrain = ""
+	}
+	if err := config.Save(cfg); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "Removed brain %q from config.\n", name)
+	if purgeCache {
+		if entry.IsRemote {
+			purgeCachedRemoteDir(entry, cfg, stdout, stderr)
+		} else {
+			fmt.Fprintf(stdout, "Note: %q is a local brain; local directory %s was left untouched.\n", name, entry.EffectiveBrainDir())
+		}
+	}
+	if wasActive {
+		fmt.Fprintln(stdout, "Active brain cleared. Run 'relic use <name>' to select a new active brain.")
+	}
+	return 0
+}
+
+func purgeCachedRemoteDir(entry config.BrainEntry, cfg *config.Config, stdout, stderr io.Writer) {
+	if !entry.IsRemote || strings.TrimSpace(entry.LocalPath) == "" {
+		return
+	}
+	for otherName, other := range cfg.Brains {
+		if filepath.Clean(other.LocalPath) == filepath.Clean(entry.LocalPath) {
+			fmt.Fprintf(stdout, "Skipped cache purge for %q: directory %s is still used by %q.\n", entry.Name, entry.LocalPath, otherName)
+			return
+		}
+	}
+
+	home, err := config.RelicHome()
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: could not resolve RELIC_HOME to purge cache for %q: %v\n", entry.Name, err)
+		return
+	}
+	brainsRoot := filepath.Join(home, "brains")
+	if realRoot, err := filepath.EvalSymlinks(brainsRoot); err == nil {
+		brainsRoot = realRoot
+	}
+	brainsRoot = filepath.Clean(brainsRoot)
+
+	target := filepath.Clean(entry.LocalPath)
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		fmt.Fprintf(stderr, "warning: could not inspect cache directory %q: %v\n", target, err)
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		fmt.Fprintf(stderr, "warning: refusing to purge symlinked cache path %q\n", target)
+		return
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: could not resolve cache directory %q: %v\n", target, err)
+		return
+	}
+	realTarget = filepath.Clean(realTarget)
+	if !config.IsWithinDir(brainsRoot, realTarget) || realTarget == brainsRoot {
+		fmt.Fprintf(stderr, "warning: refusing to purge %q because it is outside %q\n", target, brainsRoot)
+		return
+	}
+
+	if err := os.RemoveAll(realTarget); err != nil {
+		fmt.Fprintf(stderr, "warning: failed to purge cached clone %q: %v\n", realTarget, err)
+		return
+	}
+	fmt.Fprintf(stdout, "Purged cached clone at %s\n", realTarget)
+}
+
+func dirExists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func runSync(args []string, stdout, stderr io.Writer) int {
 	opts, sourceOverride, branch, forceRefresh, helpRequested, err := parseSyncArgs(args)
 	if helpRequested {
-		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+		fmt.Fprintln(stdout, "Usage: relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <name|url|path>] [--branch <branch>] [--refresh]")
 		return 0
 	}
 	if err != nil {
@@ -968,10 +1156,11 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "relic — Git-first personal AI engineering brain & skill manager")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  relic init [dir] [--from <github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
-	fmt.Fprintln(w, "  relic use <github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic init [dir] [--from <brain-name | github-url | owner/repo[@branch] | local-path>] [--branch <branch>]")
+	fmt.Fprintln(w, "  relic use <brain-name | github-url | owner/repo[@branch] | local-path> [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic list")
-	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <url|path>] [--branch <branch>] [--refresh]")
+	fmt.Fprintln(w, "  relic remove <name> | --prune [--purge-cache]")
+	fmt.Fprintln(w, "  relic sync [--project | --global] [--agents claude,cursor,codex,antigravity] [--profile <name>] [--project-name <name>] [--no-project-memory] [--exclude] [--force] [--allow-scripts] [--dry-run] [--source <name|url|path>] [--branch <branch>] [--refresh]")
 	fmt.Fprintln(w, "  relic unsync [--project | --global] [--agents claude,cursor,codex,antigravity] [--dry-run]")
 	fmt.Fprintln(w, "  relic handoff [show | save | note | clear | path] [flags]")
 	fmt.Fprintln(w, "  relic project [list | init | show | path | status | note | decide | plan | style | export] [flags]")
@@ -981,6 +1170,6 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  relic pull [--dry-run] | push | status")
 	fmt.Fprintln(w, "  relic validate [dir]")
 	fmt.Fprintln(w, "  relic compile [dir] [--out <out-dir>]")
-	fmt.Fprintln(w, "  relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+	fmt.Fprintln(w, "  relic mcp [--source <brain-name | github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
 	fmt.Fprintln(w, "  relic version")
 }

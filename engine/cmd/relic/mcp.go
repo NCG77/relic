@@ -106,7 +106,7 @@ func runMCP(args []string, stderr io.Writer) int {
 		arg := args[i]
 		switch {
 		case isHelpFlag(arg):
-			fmt.Fprintln(stderr, "Usage: relic mcp [--source <github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
+			fmt.Fprintln(stderr, "Usage: relic mcp [--source <brain-name | github-url | owner/repo[@branch] | local-path>] [--branch <branch>] [--allow-writes]")
 			return 0
 		case arg == "--allow-writes":
 			allowWrites = true
