@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
@@ -270,6 +271,8 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 	return scope, stateKey, instrTargets, skillRoots, nil
 }
 
+var syncMu sync.Mutex
+
 // Sync writes merged instructions and active skill directories to the requested agent targets.
 // Existing skill directories not marked with .relic-managed are preserved unless Force is true.
 // scripts/ folders and executable/script files are skipped unless AllowScripts is true.
@@ -277,6 +280,10 @@ func resolveTargets(opts Options, skipPath string) (scope Scope, stateKey string
 func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 	if brain == nil {
 		return nil, fmt.Errorf("brain cannot be nil")
+	}
+	if !opts.DryRun {
+		syncMu.Lock()
+		defer syncMu.Unlock()
 	}
 
 	scope, stateKey, instrTargets, skillRoots, err := resolveTargets(opts, brain.AgentsPath)
@@ -459,6 +466,11 @@ func Sync(brain *skill.Brain, opts Options) (*Result, error) {
 // (containing .relic-managed and recorded in sync-state.json), unmodified Cursor relic.mdc
 // files matching their recorded SHA-256 hash, and Relic's block in .git/info/exclude.
 func Unsync(opts Options) (*UnsyncResult, error) {
+	if !opts.DryRun {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+	}
+
 	scope, stateKey, instrTargets, _, err := resolveTargets(opts, "")
 	if err != nil {
 		return nil, err
@@ -986,7 +998,9 @@ func swapDir(stageDir, dstDir string) error {
 		return fmt.Errorf("move existing dir to backup: %w", err)
 	}
 	if err := os.Rename(stageDir, dstDir); err != nil {
-		_ = os.Rename(backupDir, dstDir)
+		if restoreErr := os.Rename(backupDir, dstDir); restoreErr != nil {
+			_ = os.RemoveAll(backupDir)
+		}
 		return fmt.Errorf("swap staged skill into %q: %w", dstDir, err)
 	}
 	_ = os.RemoveAll(backupDir)
