@@ -12,8 +12,8 @@ import (
 
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
+	"github.com/NCG77/relic/engine/internal/saferoot"
 	"github.com/NCG77/relic/engine/internal/skill"
-	"github.com/NCG77/relic/engine/internal/starter"
 )
 
 func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
@@ -218,7 +218,7 @@ func loadAndValidateBrain(dir string) (*skill.Brain, error) {
 // copyBrainBlueprint copies AGENTS.md, STYLE.md (if present), and skills/ from srcBrainDir into destDir
 // without copying .git metadata, overwriting existing files, or following symlinks.
 func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
-	destRoot, absDest, err := starter.OpenSafeRoot(destDir)
+	destRoot, absDest, err := saferoot.Open(destDir)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to copy symlink %q", srcPath)
 		}
-		if err := starter.EnsureDirInRoot(destRoot, absDest, filepath.Dir(relPath)); err != nil {
+		if err := saferoot.EnsureDir(destRoot, absDest, filepath.Dir(relPath)); err != nil {
 			return err
 		}
 		dstInfo, dstErr := destRoot.Lstat(relPath)
@@ -303,7 +303,7 @@ func copyBrainBlueprint(srcBrainDir, destDir string) ([]string, error) {
 }
 
 func copyRegularFile(destRoot *os.Root, destDir, src, rel string) error {
-	if err := starter.EnsureDirInRoot(destRoot, destDir, filepath.Dir(rel)); err != nil {
+	if err := saferoot.EnsureDir(destRoot, destDir, filepath.Dir(rel)); err != nil {
 		return err
 	}
 	in, err := os.Open(src)

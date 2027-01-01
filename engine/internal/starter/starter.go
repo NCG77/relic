@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/NCG77/relic/engine/internal/saferoot"
 )
 
 //go:embed all:brain
@@ -14,7 +16,7 @@ var embeddedBrain embed.FS
 
 // CopyTo writes the embedded starter-brain files into destDir without overwriting existing files.
 func CopyTo(destDir string) ([]string, error) {
-	destRoot, absDest, err := OpenSafeRoot(destDir)
+	destRoot, absDest, err := saferoot.Open(destDir)
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +34,7 @@ func CopyTo(destDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if err := EnsureDirInRoot(destRoot, absDest, filepath.Dir(rel)); err != nil {
+		if err := saferoot.EnsureDir(destRoot, absDest, filepath.Dir(rel)); err != nil {
 			return err
 		}
 		info, statErr := destRoot.Lstat(rel)

@@ -1,4 +1,4 @@
-package starter
+package saferoot
 
 import (
 	"fmt"
@@ -7,27 +7,27 @@ import (
 	"strings"
 )
 
-// OpenSafeRoot validates and creates destDir without following symlinks, then opens an os.Root
-// confined to destDir and returns the root handle along with the absolute destination path.
-func OpenSafeRoot(destDir string) (*os.Root, string, error) {
-	clean := filepath.Clean(destDir)
+// Open validates and creates dir without following symlinks, then opens an os.Root
+// confined to dir and returns the root handle along with the absolute path to dir.
+func Open(dir string) (*os.Root, string, error) {
+	clean := filepath.Clean(dir)
 	if err := ensureSafeDir(clean); err != nil {
-		return nil, "", fmt.Errorf("create brain directory %q: %w", destDir, err)
+		return nil, "", fmt.Errorf("create directory %q: %w", dir, err)
 	}
-	absDest, err := filepath.Abs(clean)
+	absDir, err := filepath.Abs(clean)
 	if err != nil {
-		return nil, "", fmt.Errorf("resolve directory %q: %w", destDir, err)
+		return nil, "", fmt.Errorf("resolve directory %q: %w", dir, err)
 	}
 	root, err := os.OpenRoot(clean)
 	if err != nil {
-		return nil, "", fmt.Errorf("open brain directory %q: %w", absDest, err)
+		return nil, "", fmt.Errorf("open directory %q: %w", absDir, err)
 	}
-	return root, absDest, nil
+	return root, absDir, nil
 }
 
-// EnsureDirInRoot creates each relative directory segment inside root using Lstat and Mkdir,
+// EnsureDir creates each relative directory segment inside root using Lstat and Mkdir,
 // rejecting any symlinked or non-directory component.
-func EnsureDirInRoot(root *os.Root, destDir, relDir string) error {
+func EnsureDir(root *os.Root, baseDir, relDir string) error {
 	clean := filepath.Clean(relDir)
 	if clean == "." || clean == "" {
 		return nil
@@ -44,11 +44,11 @@ func EnsureDirInRoot(root *os.Root, destDir, relDir string) error {
 		} else {
 			cur = filepath.Join(cur, part)
 		}
-		fullPath := filepath.Join(destDir, cur)
+		fullPath := filepath.Join(baseDir, cur)
 		info, err := root.Lstat(cur)
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to write through symlinked directory %q", fullPath)
+				return fmt.Errorf("refusing to use symlinked directory %q", fullPath)
 			}
 			if !info.IsDir() {
 				return fmt.Errorf("%q is not a directory", fullPath)
