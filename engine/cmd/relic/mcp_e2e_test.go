@@ -929,3 +929,154 @@ func TestMCP_ToolEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPSubprocess_RejectsReservedRelicMarkers(t *testing.T) {
+	bin := buildRelicBinary(t)
+	relicHome, brainDir := setupActiveStarterBrain(t, true)
+
+	gitRevCount := func() string {
+		t.Helper()
+		cmd := exec.Command("git", "-C", brainDir, "rev-list", "--count", "HEAD")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git rev-list failed: %v\n%s", err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	stylePath := filepath.Join(brainDir, "STYLE.md")
+	initialStyle, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialCommits := gitRevCount()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	session, _ := connectSubprocessMCP(t, ctx, bin, relicHome, "--allow-writes")
+
+	markers := []string{"<!-- relic:start -->", "<!-- relic:end -->"}
+	for _, marker := range markers {
+		// save_style_rule with marker in rule and in section.
+		res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "save_style_rule",
+			Arguments: map[string]any{"rule": marker, "section": "General"},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "save_style_rule",
+			Arguments: map[string]any{"rule": "Valid rule.", "section": "Bad " + marker},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		// replace_style_rule with marker in new_rule and in section.
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "replace_style_rule",
+			Arguments: map[string]any{"old_match": "Prefer", "new_rule": "Bad " + marker},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "replace_style_rule",
+			Arguments: map[string]any{"old_match": "Prefer", "new_rule": "Valid replacement.", "section": "Bad " + marker},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		// save_project_context with marker in plan.
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "save_project_context",
+			Arguments: map[string]any{"project": "demo", "plan": marker},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		// Multi-field save_project_context: valid goal + invalid plan must NOT partially write STATUS.md.
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "save_project_context",
+			Arguments: map[string]any{
+				"project": "demo",
+				"goal":    "Valid goal that must not be written",
+				"plan":    "Plan with " + marker,
+			},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		// Multi-field save_project_context: valid goal + invalid style_rules must NOT partially write STATUS.md.
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "save_project_context",
+			Arguments: map[string]any{
+				"project":     "demo",
+				"goal":        "Valid goal that must not be written",
+				"style_rules": []string{"Valid rule.", "Bad " + marker},
+			},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+
+		// Multi-field save_project_context: valid goal + invalid agent must NOT partially write STATUS.md.
+		res, callErr = session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "save_project_context",
+			Arguments: map[string]any{
+				"project": "demo",
+				"goal":    "Valid goal that must not be written",
+				"agent":   "claude " + marker,
+			},
+		})
+		assertMCPToolError(t, res, callErr, "reserved Relic markers")
+	}
+
+	// Verify STYLE.md is untouched, projects/demo was never created, and no git commit occurred.
+	afterStyle, err := os.ReadFile(stylePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterStyle) != string(initialStyle) {
+		t.Fatalf("STYLE.md modified after rejected marker writes")
+	}
+	if _, statErr := os.Lstat(filepath.Join(brainDir, "projects", "demo")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected projects/demo not to exist after rejected writes, stat err=%v", statErr)
+	}
+	if gotCommits := gitRevCount(); gotCommits != initialCommits {
+		t.Fatalf("git commit count changed from %s to %s after rejected writes", initialCommits, gotCommits)
+	}
+
+	// Subsequent read operations and `relic validate` must continue to succeed.
+	styleRes, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_style"})
+	if err != nil || styleRes.IsError || !strings.Contains(firstMCPText(styleRes), "Personal Coding Style") {
+		t.Fatalf("get_style after rejected writes failed: err=%v text=%q", err, firstMCPText(styleRes))
+	}
+	projRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_project_context",
+		Arguments: map[string]any{"project": "demo"},
+	})
+	if err != nil || projRes.IsError {
+		t.Fatalf("get_project_context after rejected writes failed: err=%v text=%q", err, firstMCPText(projRes))
+	}
+
+	valCmd := newRelicCmd(ctx, bin, relicHome, "validate", brainDir)
+	if out, valErr := valCmd.CombinedOutput(); valErr != nil {
+		t.Fatalf("relic validate failed after rejected marker writes: %v\n%s", valErr, string(out))
+	}
+
+	// CLI write commands must also reject reserved markers with non-zero exit code.
+	for _, cliArgs := range [][]string{
+		{"learn", "<!-- relic:end -->"},
+		{"project", "plan", "--project", "demo", "<!-- relic:start -->"},
+		{"project", "status", "--project", "demo", "--goal", "<!-- relic:end -->"},
+		{"project", "decide", "--project", "demo", "<!-- relic:start -->"},
+		{"project", "note", "--project", "demo", "<!-- relic:end -->"},
+	} {
+		cmd := newRelicCmd(ctx, bin, relicHome, cliArgs...)
+		out, cmdErr := cmd.CombinedOutput()
+		if cmdErr == nil {
+			t.Fatalf("expected CLI `relic %v` to fail on reserved marker, output:\n%s", cliArgs, string(out))
+		}
+		if !strings.Contains(string(out), "reserved Relic markers") {
+			t.Fatalf("CLI `relic %v` output = %q, want substring %q", cliArgs, string(out), "reserved Relic markers")
+		}
+	}
+
+	if gotCommits := gitRevCount(); gotCommits != initialCommits {
+		t.Fatalf("git commit count changed from %s to %s after rejected CLI writes", initialCommits, gotCommits)
+	}
+}

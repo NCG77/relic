@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/NCG77/relic/engine/internal/memory"
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestValidateAndSanitizeSlug(t *testing.T) {
@@ -475,6 +476,89 @@ func TestContext_FileContent(t *testing.T) {
 		if _, _, err := ctx.FileContent(input); err == nil {
 			t.Errorf("FileContent(%q) expected error, got nil", input)
 		}
+	}
+}
+
+func TestProject_RejectsReservedRelicMarkers(t *testing.T) {
+	markers := []string{skill.RelicStartMarker, skill.RelicEndMarker}
+
+	for _, marker := range markers {
+		t.Run("rejects "+marker, func(t *testing.T) {
+			brainDir := t.TempDir()
+
+			statusCases := []struct {
+				name  string
+				entry memory.Entry
+			}{
+				{name: "goal", entry: memory.Entry{Goal: "Goal " + marker}},
+				{name: "decisions", entry: memory.Entry{Decisions: []string{"Decision " + marker}}},
+				{name: "completed", entry: memory.Entry{Completed: []string{"Done " + marker}}},
+				{name: "next_steps", entry: memory.Entry{NextSteps: []string{"Next " + marker}}},
+				{name: "blockers", entry: memory.Entry{Blockers: []string{"Blocker " + marker}}},
+				{name: "agent", entry: memory.Entry{Goal: "Valid goal", Agent: "claude " + marker}},
+				{name: "branch", entry: memory.Entry{Goal: "Valid goal", Branch: "feat/" + marker}},
+			}
+			for _, tc := range statusCases {
+				if _, err := SaveStatus(brainDir, "demo", tc.entry, ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+					t.Fatalf("SaveStatus(%s) err = %v, want reserved Relic markers error", tc.name, err)
+				}
+			}
+
+			// Newline-split marker in meta must also be rejected (sanitizeMeta strips newlines).
+			splitMarker := strings.Replace(marker, "relic:", "relic:\n", 1)
+			if _, err := SaveStatus(brainDir, "demo", memory.Entry{Goal: "Valid goal", Agent: splitMarker}, ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("SaveStatus(split agent) err = %v, want reserved Relic markers error", err)
+			}
+
+			// AppendStatusNote: section, text, and agent.
+			if _, err := AppendStatusNote(brainDir, "demo", "Custom "+marker, "Valid note", "claude", ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendStatusNote(section) err = %v, want reserved Relic markers error", err)
+			}
+			if _, err := AppendStatusNote(brainDir, "demo", "next", "Note "+marker, "claude", ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendStatusNote(text) err = %v, want reserved Relic markers error", err)
+			}
+			if _, err := AppendStatusNote(brainDir, "demo", "next", "Valid note", "agent "+marker, ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendStatusNote(agent) err = %v, want reserved Relic markers error", err)
+			}
+
+			// SavePlan: replace and append modes.
+			if _, err := SavePlan(brainDir, "demo", "# Plan\n\n"+marker+"\n", false); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("SavePlan(replace) err = %v, want reserved Relic markers error", err)
+			}
+			if _, err := SavePlan(brainDir, "demo", "## Phase 2\n\n"+marker+"\n", true); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("SavePlan(append) err = %v, want reserved Relic markers error", err)
+			}
+
+			// AppendDecisions: texts and agent.
+			if _, _, err := AppendDecisions(brainDir, "demo", []string{"Valid decision", "Bad " + marker}, "claude"); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendDecisions(texts) err = %v, want reserved Relic markers error", err)
+			}
+			if _, _, err := AppendDecisions(brainDir, "demo", []string{"Valid decision"}, "claude "+marker); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendDecisions(agent) err = %v, want reserved Relic markers error", err)
+			}
+
+			// AppendStyleRules: rules and section.
+			if _, _, _, err := AppendStyleRules(brainDir, "demo", "General", []string{"Valid rule.", "Bad " + marker}); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendStyleRules(rules) err = %v, want reserved Relic markers error", err)
+			}
+			if _, _, _, err := AppendStyleRules(brainDir, "demo", "Sec "+marker, []string{"Valid rule."}); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendStyleRules(section) err = %v, want reserved Relic markers error", err)
+			}
+
+			// Defense-in-depth writeAtomic check.
+			planPath, err := FilePath(brainDir, "demo", FilePlan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeAtomic(planPath, "# Plan\n\n"+marker+"\n"); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("writeAtomic err = %v, want reserved Relic markers error", err)
+			}
+
+			// Verify no project directory or files were created on disk.
+			if _, statErr := os.Lstat(Root(brainDir)); !os.IsNotExist(statErr) {
+				t.Fatalf("expected projects/ directory not to be created after rejected writes, stat err=%v", statErr)
+			}
+		})
 	}
 }
 

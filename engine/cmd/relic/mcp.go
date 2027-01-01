@@ -461,30 +461,69 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			return nil, nil, err
 		}
 
-		var changedFiles []string
-		var styleWarnings []string
-
 		hasStatus := strings.TrimSpace(in.Goal) != "" ||
 			len(in.StatusDecisions) > 0 ||
 			len(in.Completed) > 0 ||
 			len(in.NextSteps) > 0 ||
 			len(in.Blockers) > 0
+		hasDecisions := len(in.Decisions) > 0
+		hasPlan := strings.TrimSpace(in.Plan) != ""
+		hasStyle := len(in.StyleRules) > 0
+
+		if !hasStatus && !hasDecisions && !hasPlan && !hasStyle {
+			return nil, nil, errors.New("provide at least one status field, decisions, plan, or style_rules to save")
+		}
+
+		// Validate all provided inputs before writing any file so multi-field calls cannot partially write.
+		if err := project.ValidateAgent(in.Agent); err != nil {
+			return nil, nil, err
+		}
+		var statusEntry memory.Entry
 		if hasStatus {
-			p, sErr := project.SaveStatus(brain.Dir, slug, memory.Entry{
+			statusEntry = memory.Entry{
 				Goal:      in.Goal,
 				Decisions: in.StatusDecisions,
 				Completed: in.Completed,
 				NextSteps: in.NextSteps,
 				Blockers:  in.Blockers,
 				Agent:     in.Agent,
-			}, dir)
+			}
+			if err := project.ValidateStatus(statusEntry); err != nil {
+				return nil, nil, err
+			}
+		}
+		if hasDecisions {
+			if err := project.ValidateDecisions(in.Decisions, in.Agent); err != nil {
+				return nil, nil, err
+			}
+		}
+		if hasPlan {
+			if err := project.ValidatePlan(in.Plan); err != nil {
+				return nil, nil, err
+			}
+		}
+		styleSection := strings.TrimSpace(in.StyleSection)
+		if styleSection == "" {
+			styleSection = "General"
+		}
+		if hasStyle {
+			if err := style.ValidateRules(styleSection, in.StyleRules); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		var changedFiles []string
+		var styleWarnings []string
+
+		if hasStatus {
+			p, sErr := project.SaveStatus(brain.Dir, slug, statusEntry, dir)
 			if sErr != nil {
 				return nil, nil, sErr
 			}
 			changedFiles = append(changedFiles, p)
 		}
 
-		if len(in.Decisions) > 0 {
+		if hasDecisions {
 			p, added, dErr := project.AppendDecisions(brain.Dir, slug, in.Decisions, in.Agent)
 			if dErr != nil {
 				return nil, nil, dErr
@@ -494,7 +533,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			}
 		}
 
-		if strings.TrimSpace(in.Plan) != "" {
+		if hasPlan {
 			p, pErr := project.SavePlan(brain.Dir, slug, in.Plan, in.PlanAppend)
 			if pErr != nil {
 				return nil, nil, pErr
@@ -502,12 +541,8 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 			changedFiles = append(changedFiles, p)
 		}
 
-		if len(in.StyleRules) > 0 {
-			section := strings.TrimSpace(in.StyleSection)
-			if section == "" {
-				section = "General"
-			}
-			p, added, styleContent, rErr := project.AppendStyleRules(brain.Dir, slug, section, in.StyleRules)
+		if hasStyle {
+			p, added, styleContent, rErr := project.AppendStyleRules(brain.Dir, slug, styleSection, in.StyleRules)
 			if rErr != nil {
 				return nil, nil, rErr
 			}
@@ -518,9 +553,6 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		}
 
 		if len(changedFiles) == 0 {
-			if !hasStatus && len(in.Decisions) == 0 && strings.TrimSpace(in.Plan) == "" && len(in.StyleRules) == 0 {
-				return nil, nil, errors.New("provide at least one status field, decisions, plan, or style_rules to save")
-			}
 			return textResult(fmt.Sprintf("No new changes needed for project %q (entries already present).", slug)), nil, nil
 		}
 

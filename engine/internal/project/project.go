@@ -14,6 +14,7 @@ import (
 	"github.com/NCG77/relic/engine/internal/config"
 	"github.com/NCG77/relic/engine/internal/gitops"
 	"github.com/NCG77/relic/engine/internal/memory"
+	"github.com/NCG77/relic/engine/internal/skill"
 	"github.com/NCG77/relic/engine/internal/style"
 )
 
@@ -333,6 +334,76 @@ func Init(brainDir, slug string) ([]string, error) {
 	return created, nil
 }
 
+// ValidateStatus validates a status entry before writing STATUS.md.
+func ValidateStatus(entry memory.Entry) error {
+	if strings.TrimSpace(entry.Goal) == "" &&
+		len(entry.Decisions) == 0 &&
+		len(entry.Completed) == 0 &&
+		len(entry.NextSteps) == 0 &&
+		len(entry.Blockers) == 0 {
+		return errors.New("provide at least one of goal, decisions, completed, next_steps, or blockers")
+	}
+	if strings.ContainsRune(entry.Goal, '\x00') {
+		return errors.New("goal must not contain NUL bytes")
+	}
+	if skill.ContainsRelicMarker(entry.Goal) {
+		return fmt.Errorf("goal must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
+	if err := validateMeta("agent", entry.Agent); err != nil {
+		return err
+	}
+	if err := validateMeta("branch", entry.Branch); err != nil {
+		return err
+	}
+	for _, list := range [][]string{entry.Decisions, entry.Completed, entry.NextSteps, entry.Blockers} {
+		for _, item := range list {
+			if strings.ContainsAny(item, "\r\n\x00") {
+				return errors.New("status items must be single lines without NUL or newline characters")
+			}
+			if skill.ContainsRelicMarker(item) {
+				return fmt.Errorf("status items must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+			}
+			if strings.TrimSpace(item) == "" {
+				return errors.New("status items must not be empty")
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatePlan validates Markdown plan content before writing PLAN.md.
+func ValidatePlan(content string) error {
+	if strings.ContainsRune(content, '\x00') {
+		return errors.New("plan content must not contain NUL bytes")
+	}
+	cleaned := normalizeLineEndings(content)
+	if strings.TrimSpace(cleaned) == "" {
+		return errors.New("plan content must not be empty")
+	}
+	if skill.ContainsRelicMarker(content) || skill.ContainsRelicMarker(cleaned) {
+		return fmt.Errorf("plan content must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
+	return nil
+}
+
+// ValidateDecisions validates decision bullets and agent metadata before writing DECISIONS.md.
+func ValidateDecisions(texts []string, agent string) error {
+	if err := validateMeta("agent", agent); err != nil {
+		return err
+	}
+	for _, raw := range texts {
+		if _, err := sanitizeBullet(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateAgent validates agent metadata for reserved Relic markers.
+func ValidateAgent(agent string) error {
+	return validateMeta("agent", agent)
+}
+
 // SaveStatus writes a structured live handoff snapshot to <brainDir>/projects/<slug>/STATUS.md.
 func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (string, error) {
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
@@ -342,25 +413,8 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(entry.Goal) == "" &&
-		len(entry.Decisions) == 0 &&
-		len(entry.Completed) == 0 &&
-		len(entry.NextSteps) == 0 &&
-		len(entry.Blockers) == 0 {
-		return "", errors.New("provide at least one of goal, decisions, completed, next_steps, or blockers")
-	}
-	if strings.ContainsRune(entry.Goal, '\x00') {
-		return "", errors.New("goal must not contain NUL bytes")
-	}
-	for _, list := range [][]string{entry.Decisions, entry.Completed, entry.NextSteps, entry.Blockers} {
-		for _, item := range list {
-			if strings.ContainsAny(item, "\r\n\x00") {
-				return "", errors.New("status items must be single lines without NUL or newline characters")
-			}
-			if strings.TrimSpace(item) == "" {
-				return "", errors.New("status items must not be empty")
-			}
-		}
+	if err := ValidateStatus(entry); err != nil {
+		return "", err
 	}
 	if entry.UpdatedAt.IsZero() {
 		entry.UpdatedAt = time.Now().UTC()
@@ -369,6 +423,9 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 		if b := gitops.CurrentBranch(projectDir); b != "" {
 			entry.Branch = b
 		}
+	}
+	if err := validateMeta("branch", entry.Branch); err != nil {
+		return "", err
 	}
 
 	rendered := memory.Render(entry)
@@ -384,6 +441,12 @@ func SaveStatus(brainDir, slug string, entry memory.Entry, projectDir string) (s
 
 // AppendStatusNote appends a single-line bullet under section in STATUS.md.
 func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (string, error) {
+	if skill.ContainsRelicMarker(section) {
+		return "", fmt.Errorf("section must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
+	if err := validateMeta("agent", agent); err != nil {
+		return "", err
+	}
 	cleaned, err := sanitizeBullet(text)
 	if err != nil {
 		return "", err
@@ -440,13 +503,10 @@ func AppendStatusNote(brainDir, slug, section, text, agent, projectDir string) (
 
 // SavePlan writes or appends Markdown content to <brainDir>/projects/<slug>/PLAN.md.
 func SavePlan(brainDir, slug, content string, appendMode bool) (string, error) {
-	if strings.ContainsRune(content, '\x00') {
-		return "", errors.New("plan content must not contain NUL bytes")
+	if err := ValidatePlan(content); err != nil {
+		return "", err
 	}
 	cleaned := normalizeLineEndings(content)
-	if strings.TrimSpace(cleaned) == "" {
-		return "", errors.New("plan content must not be empty")
-	}
 	if err := checkNoSymlinks(brainDir, slug); err != nil {
 		return "", err
 	}
@@ -497,6 +557,9 @@ func AppendDecision(brainDir, slug, text, agent string) (path string, added bool
 func AppendDecisions(brainDir, slug string, texts []string, agent string) (path string, added int, err error) {
 	if len(texts) == 0 {
 		return "", 0, nil
+	}
+	if err := validateMeta("agent", agent); err != nil {
+		return "", 0, err
 	}
 	cleaned := make([]string, len(texts))
 	for i, raw := range texts {
@@ -706,6 +769,9 @@ func readOptionalFile(path string) (string, error) {
 }
 
 func writeAtomic(target, content string) error {
+	if skill.ContainsRelicMarker(content) {
+		return fmt.Errorf("%s must not contain reserved Relic markers (%s or %s)", filepath.Base(target), skill.RelicStartMarker, skill.RelicEndMarker)
+	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
@@ -762,6 +828,9 @@ func sanitizeBullet(raw string) (string, error) {
 	if strings.ContainsAny(raw, "\r\n\x00") {
 		return "", errors.New("note must be a single line without NUL or newline characters")
 	}
+	if skill.ContainsRelicMarker(raw) {
+		return "", fmt.Errorf("note must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "- ") || strings.HasPrefix(s, "* ") {
 		s = strings.TrimSpace(s[2:])
@@ -770,6 +839,13 @@ func sanitizeBullet(raw string) (string, error) {
 		return "", errors.New("note must not be empty")
 	}
 	return s, nil
+}
+
+func validateMeta(field, raw string) error {
+	if skill.ContainsRelicMarker(raw) || skill.ContainsRelicMarker(sanitizeMeta(raw)) {
+		return fmt.Errorf("%s must not contain reserved Relic markers (%s or %s)", field, skill.RelicStartMarker, skill.RelicEndMarker)
+	}
+	return nil
 }
 
 func sanitizeMeta(raw string) string {
