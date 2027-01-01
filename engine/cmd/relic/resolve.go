@@ -17,12 +17,12 @@ import (
 )
 
 func useSource(raw, branchOverride string, forceRefresh bool) (*config.BrainEntry, *skill.Brain, bool, bool, error) {
-	parsed, err := config.ParseSource(raw, branchOverride)
+	cfg, err := config.Load()
 	if err != nil {
 		return nil, nil, false, false, err
 	}
 
-	cfg, err := config.Load()
+	parsed, _, err := resolveSourceInput(cfg, raw, branchOverride)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
@@ -97,7 +97,7 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 	}
 
 	if trimmed != "" {
-		parsed, err := config.ParseSource(trimmed, branchOverride)
+		parsed, matchedRegistered, err := resolveSourceInput(cfg, trimmed, branchOverride)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -140,11 +140,15 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 				}
 			}
 		} else if parsed.Branch != "" && gitops.IsGitRepo(parsed.LocalPath) {
+			needsBranchSwitch := strings.TrimSpace(branchOverride) != "" || !matchedRegistered
 			if opts.ReadOnly {
-				return nil, nil, fmt.Errorf("branch override %q on local Git repository %q is not permitted in read-only mode; restart with `relic mcp --allow-writes`", parsed.Branch, parsed.LocalPath)
-			}
-			if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
-				return nil, nil, err
+				if needsBranchSwitch {
+					return nil, nil, fmt.Errorf("branch override %q on local Git repository %q is not permitted in read-only mode; restart with `relic mcp --allow-writes`", parsed.Branch, parsed.LocalPath)
+				}
+			} else {
+				if err := gitops.SwitchBranch(parsed.LocalPath, parsed.Branch); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 
@@ -198,6 +202,68 @@ func resolveBrainWithOptions(sourceOverride, branchOverride string, forceRefresh
 		return nil, nil, err
 	}
 	return entry, brain, nil
+}
+
+// resolveSourceInput resolves raw against registered brains in cfg.Brains first
+// (when raw is not an explicit local path or remote URL), falling back to config.ParseSource.
+// The bool return indicates whether an exact registered brain entry was matched without branch override.
+func resolveSourceInput(cfg *config.Config, raw, branchOverride string) (*config.ParsedSource, bool, error) {
+	if strings.ContainsRune(raw, '\x00') || strings.ContainsAny(raw, "\r\n") {
+		return nil, false, fmt.Errorf("invalid source %q", raw)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false, errors.New("source path or GitHub URL must not be empty")
+	}
+	branchOverride = strings.TrimSpace(branchOverride)
+	if err := config.ValidateBranch(branchOverride); err != nil {
+		return nil, false, err
+	}
+
+	if cfg != nil && !config.IsExplicitPathOrRemoteURL(trimmed) {
+		if entry, ok := cfg.Brains[trimmed]; ok {
+			if branchOverride == "" || branchOverride == entry.Branch {
+				return &config.ParsedSource{
+					Name:      entry.Name,
+					Source:    entry.Source,
+					CloneURL:  entry.CloneURL,
+					LocalPath: entry.LocalPath,
+					Branch:    entry.Branch,
+					Subpath:   entry.Subpath,
+					IsRemote:  entry.IsRemote,
+				}, true, nil
+			}
+			if entry.IsRemote {
+				parsed, err := config.ParseSource(entry.Source, branchOverride)
+				if err != nil {
+					return nil, false, err
+				}
+				if entry.Subpath != "" && parsed.Subpath == "" {
+					parsed.Subpath = entry.Subpath
+					parsed.Name = parsed.Name + "/" + entry.Subpath
+				}
+				return parsed, false, nil
+			}
+			name := config.ResolveLocalBrainNameWithBase(cfg, entry.LocalPath, branchOverride, entry.Name)
+			return &config.ParsedSource{
+				Name:      name,
+				Source:    entry.LocalPath,
+				LocalPath: entry.LocalPath,
+				Branch:    branchOverride,
+				Subpath:   entry.Subpath,
+				IsRemote:  false,
+			}, false, nil
+		}
+	}
+
+	parsed, err := config.ParseSource(trimmed, branchOverride)
+	if err != nil {
+		return nil, false, err
+	}
+	if !parsed.IsRemote {
+		parsed.Name = config.ResolveLocalBrainName(cfg, parsed.LocalPath, parsed.Branch)
+	}
+	return parsed, false, nil
 }
 
 func loadAndValidateBrain(dir string) (*skill.Brain, error) {

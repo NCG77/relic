@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -353,11 +354,142 @@ func ParseSource(raw, branchOverride string) (*ParsedSource, error) {
 }
 
 func localBrainName(absPath, branch string) string {
-	base := filepath.Base(absPath)
+	return formatLocalBrainName(filepath.Base(absPath), branch)
+}
+
+func formatLocalBrainName(base, branch string) string {
 	if branch != "" {
 		return base + "@" + branch
 	}
 	return base
+}
+
+// IsExplicitPathOrRemoteURL reports whether raw is an explicit local filesystem path
+// (such as ., .., ./..., ../..., /..., or OS path-separator/absolute paths) or a remote URL/transport.
+func IsExplicitPathOrRemoteURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "." || trimmed == ".." || filepath.IsAbs(trimmed) {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") ||
+		strings.HasPrefix(trimmed, `\`) || strings.HasPrefix(trimmed, `.\`) || strings.HasPrefix(trimmed, `..\`) {
+		return true
+	}
+	if os.PathSeparator != '/' && strings.ContainsRune(trimmed, os.PathSeparator) {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "git@github.com:") || strings.Contains(trimmed, "://") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "ext::") || strings.HasPrefix(lower, "fd::") || strings.HasPrefix(lower, "git::") {
+		return true
+	}
+	return false
+}
+
+// ResolveLocalBrainName returns a collision-safe registered name for a local brain path.
+// It reuses an existing key when a registered local entry has the same canonical LocalPath and Branch.
+// When another local path already owns filepath.Base(absPath), it derives a deterministic hyphenated
+// name from the parent folder (e.g. personal-brain, then personal-brain-2 if needed).
+func ResolveLocalBrainName(cfg *Config, absPath, branch string) string {
+	if existing, ok := findMatchingLocalBrain(cfg, absPath, branch); ok {
+		return existing
+	}
+
+	cleaned := filepath.Clean(absPath)
+	base := filepath.Base(cleaned)
+	candidate := formatLocalBrainName(base, branch)
+	if !brainNameTaken(cfg, candidate) {
+		return candidate
+	}
+
+	stem := base
+	parentDir := filepath.Dir(cleaned)
+	parent := filepath.Base(parentDir)
+	if parentDir != cleaned && parent != "" && parent != "." && parent != "/" &&
+		parent != string(os.PathSeparator) && !strings.HasSuffix(parent, ":") {
+		stem = parent + "-" + base
+		candidate = formatLocalBrainName(stem, branch)
+		if !brainNameTaken(cfg, candidate) {
+			return candidate
+		}
+	}
+
+	for i := 2; ; i++ {
+		candidate = formatLocalBrainName(fmt.Sprintf("%s-%d", stem, i), branch)
+		if !brainNameTaken(cfg, candidate) {
+			return candidate
+		}
+	}
+}
+
+// ResolveLocalBrainNameWithBase resolves a collision-safe name for a branch override on an
+// already-registered local brain, preserving its base name (e.g. personal-brain@work).
+func ResolveLocalBrainNameWithBase(cfg *Config, absPath, branch, existingName string) string {
+	if existing, ok := findMatchingLocalBrain(cfg, absPath, branch); ok {
+		return existing
+	}
+
+	base := strings.TrimSpace(existingName)
+	if at := strings.IndexByte(base, '@'); at > 0 {
+		base = base[:at]
+	}
+	if base == "" {
+		return ResolveLocalBrainName(cfg, absPath, branch)
+	}
+
+	candidate := formatLocalBrainName(base, branch)
+	if !brainNameTaken(cfg, candidate) {
+		return candidate
+	}
+	for i := 2; ; i++ {
+		candidate = formatLocalBrainName(fmt.Sprintf("%s-%d", base, i), branch)
+		if !brainNameTaken(cfg, candidate) {
+			return candidate
+		}
+	}
+}
+
+func findMatchingLocalBrain(cfg *Config, absPath, branch string) (string, bool) {
+	if cfg == nil || len(cfg.Brains) == 0 {
+		return "", false
+	}
+	target := canonicalPath(absPath)
+	names := make([]string, 0, len(cfg.Brains))
+	for name := range cfg.Brains {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		entry := cfg.Brains[name]
+		if !entry.IsRemote && entry.Branch == branch && canonicalPath(entry.LocalPath) == target {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func brainNameTaken(cfg *Config, name string) bool {
+	if cfg == nil {
+		return false
+	}
+	_, exists := cfg.Brains[name]
+	return exists
+}
+
+func canonicalPath(p string) string {
+	cleaned := filepath.Clean(p)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if real, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = filepath.Clean(real)
+	}
+	return cleaned
 }
 
 func parseGitHubURLPath(original, urlPath, branchOverride string) (*ParsedSource, error) {
