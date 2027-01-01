@@ -26,4 +26,4 @@ Write clean, self-documenting, maintainable code. Favor clarity, simplicity, and
 - **Core Engineering**: `code-review`, `systematic-debugging`, `test-driven-development`, `git-commit`
 - **Security & Architecture**: `security-audit`, `api-design`, `clean-refactor`
 - **Docs & Planning**: `idea-alignment`, `spec-writing`, `pr-description`, `oss-community-health`
-- **UI & Frontend**: `responsive-ui`, `accessibility-check`, `performance-audit`
+- **UI & Frontend**: `responsive-ui`, `accessibility-check`, `performance-audit`, `web-launch-checklist`
