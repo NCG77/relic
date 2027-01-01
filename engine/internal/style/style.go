@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 const (
@@ -30,6 +32,9 @@ func sanitizeRule(rule string) (string, error) {
 	if strings.ContainsRune(rule, '\x00') || strings.ContainsAny(rule, "\r\n") {
 		return "", errors.New("rule must be a single line without control characters")
 	}
+	if skill.ContainsRelicMarker(rule) {
+		return "", fmt.Errorf("rule must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
 	clean := strings.TrimSpace(rule)
 	clean = strings.TrimPrefix(clean, "- ")
 	clean = strings.TrimPrefix(clean, "* ")
@@ -47,11 +52,27 @@ func sanitizeSection(section string) (string, error) {
 	if strings.ContainsRune(section, '\x00') || strings.ContainsAny(section, "\r\n") {
 		return "", errors.New("section must be a single line without control characters")
 	}
+	if skill.ContainsRelicMarker(section) {
+		return "", fmt.Errorf("section must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
 	clean := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(section), "#"))
 	if clean == "" {
 		return "General", nil
 	}
 	return clean, nil
+}
+
+// ValidateRules validates a section heading and all rule entries without modifying disk.
+func ValidateRules(section string, rules []string) error {
+	if _, err := sanitizeSection(section); err != nil {
+		return err
+	}
+	for _, r := range rules {
+		if _, err := sanitizeRule(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readStyleFile(stylePath string, createDefault bool) (string, error) {
@@ -83,6 +104,9 @@ func readStyleFileWithDefault(stylePath string, createDefault bool, header strin
 }
 
 func writeStyleAtomic(stylePath, content string) error {
+	if skill.ContainsRelicMarker(content) {
+		return fmt.Errorf("STYLE.md must not contain reserved Relic markers (%s or %s)", skill.RelicStartMarker, skill.RelicEndMarker)
+	}
 	dir := filepath.Dir(stylePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create directory for %q: %w", stylePath, err)

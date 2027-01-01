@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NCG77/relic/engine/internal/skill"
 )
 
 func TestStyle_FullLifecycleAndSecurity(t *testing.T) {
@@ -259,6 +261,70 @@ func TestAppendRules_BatchBehaviorAndParity(t *testing.T) {
 			t.Fatalf("expected STYLE.md not to be created on empty batch, stat err=%v", err)
 		}
 	})
+}
+
+func TestStyle_RejectsReservedRelicMarkers(t *testing.T) {
+	markers := []string{skill.RelicStartMarker, skill.RelicEndMarker}
+
+	for _, marker := range markers {
+		t.Run("rejects "+marker, func(t *testing.T) {
+			dir := t.TempDir()
+			stylePath := filepath.Join(dir, "STYLE.md")
+
+			// Reject in rule before file exists.
+			if _, err := AppendRule(stylePath, "General", "prefix "+marker+" suffix"); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendRule(rule=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			// Reject in section before file exists.
+			if _, err := AppendRule(stylePath, "Section "+marker, "Valid rule."); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendRule(section=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			// Reject batch containing marker alongside valid rule without creating file.
+			if _, _, err := AppendRules(stylePath, "General", []string{"Valid rule.", marker}); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendRules(marker=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			// Reject header containing marker via writeStyleAtomic defense-in-depth.
+			if _, _, err := AppendRulesWithHeader(stylePath, "General", []string{"Valid rule."}, "# Header "+marker+"\n"); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("AppendRulesWithHeader(header=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			if _, err := os.Lstat(stylePath); !os.IsNotExist(err) {
+				t.Fatalf("expected STYLE.md not to be created after rejected writes, stat err=%v", err)
+			}
+
+			// ValidateRules matches AppendRules rejection.
+			if err := ValidateRules("General", []string{marker}); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("ValidateRules(rule=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			if err := ValidateRules(marker, []string{"Valid rule."}); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("ValidateRules(section=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+
+			// Seed a valid STYLE.md and verify ReplaceRule rejects markers in both newRule and section without modifying disk.
+			if _, err := AppendRule(stylePath, "General", "Keep functions concise."); err != nil {
+				t.Fatalf("seed AppendRule failed: %v", err)
+			}
+			before, err := os.ReadFile(stylePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReplaceRule(stylePath, "Keep functions concise", "Updated "+marker, ""); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("ReplaceRule(newRule=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			if _, err := ReplaceRule(stylePath, "Keep functions concise", "Keep functions short.", "Section "+marker); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("ReplaceRule(section=%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			if err := writeStyleAtomic(stylePath, "# Style\n\n"+marker+"\n"); err == nil || !strings.Contains(err.Error(), "reserved Relic markers") {
+				t.Fatalf("writeStyleAtomic(%q) err = %v, want reserved Relic markers error", marker, err)
+			}
+			after, err := os.ReadFile(stylePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatalf("STYLE.md changed after rejected writes:\nbefore:\n%s\nafter:\n%s", string(before), string(after))
+			}
+		})
+	}
 }
 
 func BenchmarkAppendRules_50(b *testing.B) {

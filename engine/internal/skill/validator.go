@@ -18,12 +18,15 @@ const (
 	// MaxMarkdownBytes caps individual brain Markdown files to prevent memory DoS.
 	MaxMarkdownBytes = 5 << 20 // 5 MiB
 
-	relicStartMarker = "<!-- relic:start -->"
-	relicEndMarker   = "<!-- relic:end -->"
+	// RelicStartMarker and RelicEndMarker delimit Relic-managed instruction blocks
+	// and are reserved across brain Markdown files.
+	RelicStartMarker = "<!-- relic:start -->"
+	RelicEndMarker   = "<!-- relic:end -->"
 )
 
-func containsRelicMarker(content string) bool {
-	return strings.Contains(content, relicStartMarker) || strings.Contains(content, relicEndMarker)
+// ContainsRelicMarker reports whether content contains a reserved Relic block marker.
+func ContainsRelicMarker(content string) bool {
+	return strings.Contains(content, RelicStartMarker) || strings.Contains(content, RelicEndMarker)
 }
 
 var (
@@ -264,11 +267,11 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 					Field:   "AGENTS.md",
 					Message: "AGENTS.md must not be empty",
 				})
-			} else if containsRelicMarker(brain.AgentsMD) {
+			} else if ContainsRelicMarker(brain.AgentsMD) {
 				errs = append(errs, ValidationError{
 					File:    brain.AgentsPath,
 					Field:   "AGENTS.md",
-					Message: fmt.Sprintf("AGENTS.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+					Message: fmt.Sprintf("AGENTS.md must not contain reserved Relic markers (%s or %s)", RelicStartMarker, RelicEndMarker),
 				})
 			}
 		}
@@ -303,11 +306,11 @@ func ValidateBrainDir(dir string) (*Brain, []ValidationError, error) {
 				})
 			} else {
 				brain.StyleMD = normalizeLineEndings(strings.TrimPrefix(string(styleData), "\uFEFF"))
-				if containsRelicMarker(brain.StyleMD) {
+				if ContainsRelicMarker(brain.StyleMD) {
 					errs = append(errs, ValidationError{
 						File:    brain.StylePath,
 						Field:   "STYLE.md",
-						Message: fmt.Sprintf("STYLE.md must not contain reserved Relic markers (%s or %s)", relicStartMarker, relicEndMarker),
+						Message: fmt.Sprintf("STYLE.md must not contain reserved Relic markers (%s or %s)", RelicStartMarker, RelicEndMarker),
 					})
 				}
 			}
@@ -544,11 +547,11 @@ func validateProjectsDir(projectsDir string) ([]string, []ValidationError) {
 				})
 				continue
 			}
-			if containsRelicMarker(string(docData)) {
+			if ContainsRelicMarker(string(docData)) {
 				errs = append(errs, ValidationError{
 					File:    docPath,
 					Field:   "projects",
-					Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", doc, relicStartMarker, relicEndMarker),
+					Message: fmt.Sprintf("%s must not contain reserved Relic markers (%s or %s)", doc, RelicStartMarker, RelicEndMarker),
 				})
 			}
 		}
