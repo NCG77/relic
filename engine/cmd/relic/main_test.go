@@ -220,7 +220,7 @@ func TestMCP_ReadOnlyByDefault(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	want := []string{"get_project_context", "get_project_memory", "get_style", "list_projects", "list_skills", "load_profile", "load_skill"}
+	want := []string{"get_project_context", "get_project_memory", "get_style", "list_projects", "list_skills", "load_profile", "load_skill", "load_skill_file"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("read-only MCP tools = %v, want %v", names, want)
 	}
@@ -710,6 +710,28 @@ func TestCLI_VersionListStatusValidateCompileInitFromAndErrors(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "brain-full.md")); err != nil {
 		t.Fatalf("missing compiled brain-full.md: %v", err)
+	}
+
+	// Compile on a brain whose STYLE.md exceeds budget thresholds prints warnings to stderr.
+	budgetBrain := filepath.Join(t.TempDir(), "budget-brain")
+	writeCLIFile(t, filepath.Join(budgetBrain, "AGENTS.md"), "# Budget Brain\n")
+	if err := os.MkdirAll(filepath.Join(budgetBrain, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var styleLines strings.Builder
+	styleLines.WriteString("# Personal Coding Style\n\n## General\n\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&styleLines, "- Style rule number %d for testing budget warnings.\n", i+1)
+	}
+	writeCLIFile(t, filepath.Join(budgetBrain, "STYLE.md"), styleLines.String())
+	budgetOut := filepath.Join(t.TempDir(), "budget-dist")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"compile", budgetBrain, "--out", budgetOut}, &stdout, &stderr); code != 0 {
+		t.Fatalf("compile budgetBrain failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "STYLE.md") {
+		t.Fatalf("expected STYLE.md budget warning on stderr, got %q", stderr.String())
 	}
 
 	// Dry-run sync and unsync leave disk clean.

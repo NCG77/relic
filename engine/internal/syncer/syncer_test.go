@@ -166,7 +166,7 @@ func TestSync_SkipsScriptsByDefaultAndAllowsOptIn(t *testing.T) {
 
 func TestIsBlockedScriptFile_ReturnsErrorOnReadFailure(t *testing.T) {
 	missingPath := filepath.Join(t.TempDir(), "missing.txt")
-	if _, err := isBlockedScriptFile(missingPath, 0o644); err == nil {
+	if _, err := skill.IsBlockedScriptFile(missingPath, 0o644); err == nil {
 		t.Fatal("expected error when allowlisted file cannot be opened")
 	}
 }

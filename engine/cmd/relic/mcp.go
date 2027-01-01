@@ -36,6 +36,14 @@ type loadSkillInput struct {
 	Refresh   bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
 }
 
+type loadSkillFileInput struct {
+	SkillName string `json:"skill_name" jsonschema:"Exact name of the skill containing the companion file"`
+	FilePath  string `json:"file_path" jsonschema:"Relative path to the companion file inside the skill directory (e.g. assets/summary-template.md)"`
+	Source    string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
+	Branch    string `json:"branch,omitempty" jsonschema:"Optional branch name override"`
+	Refresh   bool   `json:"refresh,omitempty" jsonschema:"Set true to force a git pull from origin"`
+}
+
 type loadProfileInput struct {
 	Profile string `json:"profile" jsonschema:"Profile name to load (e.g. coding, review, docs)"`
 	Source  string `json:"source,omitempty" jsonschema:"Optional GitHub repo URL, owner/repo[@branch] slug, or local path"`
@@ -195,7 +203,7 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "load_skill",
-		Description: "Load the full SKILL.md instructions for a specific skill from the active Relic brain or a provided GitHub/local repo.",
+		Description: "Load the full SKILL.md instructions for a specific skill from the active Relic brain or a provided GitHub/local repo, plus a list of available safe companion files.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillInput) (*mcp.CallToolResult, any, error) {
 		skillName := strings.TrimSpace(in.SkillName)
 		if skillName == "" {
@@ -210,6 +218,41 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 				content, readErr := readSafeSkillFile(brain.Dir, s.FilePath)
 				if readErr != nil {
 					return nil, nil, fmt.Errorf("read skill %q: %w", skillName, readErr)
+				}
+				companions, listErr := skill.ListSafeCompanionFiles(filepath.Dir(s.FilePath))
+				if listErr != nil {
+					return nil, nil, fmt.Errorf("list companion files for skill %q: %w", skillName, listErr)
+				}
+				if len(companions) > 0 {
+					content = appendCompanionFilesIndex(content, skillName, companions)
+				}
+				return textResult(content), nil, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("skill %q not found in brain %q", skillName, entry.Name)
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "load_skill_file",
+		Description: "Load a safe UTF-8 text companion file (such as assets/ or references/ files) from a specific skill directory on demand.",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, in loadSkillFileInput) (*mcp.CallToolResult, any, error) {
+		skillName := strings.TrimSpace(in.SkillName)
+		if skillName == "" {
+			return nil, nil, errors.New("skill_name must not be empty")
+		}
+		filePath := strings.TrimSpace(in.FilePath)
+		if filePath == "" {
+			return nil, nil, errors.New("file_path must not be empty")
+		}
+		entry, brain, err := resolveForTool(in.Source, in.Branch, in.Refresh)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, s := range brain.Skills {
+			if s.Name == skillName {
+				content, readErr := skill.ReadSafeCompanionFile(brain.Dir, filepath.Dir(s.FilePath), filePath)
+				if readErr != nil {
+					return nil, nil, fmt.Errorf("read skill %q file %q: %w", skillName, filePath, readErr)
 				}
 				return textResult(content), nil, nil
 			}
@@ -244,6 +287,13 @@ func newMCPServer(defaultSource, defaultBranch string, allowWrites bool) *mcp.Se
 		for _, s := range matched {
 			b.WriteString("\n---\n\n")
 			fmt.Fprintf(&b, "## Skill: `%s`\n\n> **Description:** %s\n\n%s\n", s.Name, strings.TrimSpace(s.Description), strings.TrimSpace(s.Body))
+			companions, listErr := skill.ListSafeCompanionFiles(filepath.Dir(s.FilePath))
+			if listErr != nil {
+				return nil, nil, fmt.Errorf("list companion files for skill %q: %w", s.Name, listErr)
+			}
+			if len(companions) > 0 {
+				writeProfileCompanionFiles(&b, s.Name, companions)
+			}
 		}
 		return textResult(b.String()), nil, nil
 	})
@@ -633,6 +683,25 @@ func formatSkillsIndex(brainName string, brain *skill.Brain) string {
 		fmt.Fprintf(&b, "- `%s`: %s%s\n", s.Name, strings.Join(strings.Fields(s.Description), " "), suffix)
 	}
 	return b.String()
+}
+
+func appendCompanionFilesIndex(content, skillName string, companions []string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(content, "\n"))
+	b.WriteString("\n\n---\n\n## Companion Files\n\n")
+	fmt.Fprintf(&b, "Use `load_skill_file` with `skill_name: %q` to read these files on demand:\n", skillName)
+	for _, rel := range companions {
+		fmt.Fprintf(&b, "- `%s`\n", rel)
+	}
+	return b.String()
+}
+
+func writeProfileCompanionFiles(b *strings.Builder, skillName string, companions []string) {
+	b.WriteString("\n### Companion Files\n\n")
+	fmt.Fprintf(b, "Use `load_skill_file` with `skill_name: %q`:\n", skillName)
+	for _, rel := range companions {
+		fmt.Fprintf(b, "- `%s`\n", rel)
+	}
 }
 
 func textResult(text string) *mcp.CallToolResult {

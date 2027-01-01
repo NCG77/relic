@@ -265,7 +265,7 @@ relic validate
 relic validate ./my-brain
 relic validate .
 
-# Compile static bundles: brain-full.md, llms.txt (with ## Projects), profiles/*.md, projects/*.md
+# Compile static bundles: brain-full.md, llms.txt, profiles/*.md, projects/*.md, skills/<name>/
 relic compile
 relic compile ./my-brain --out dist
 relic compile ./my-brain -o build/brain
@@ -276,10 +276,10 @@ relic compile ./my-brain -o build/brain
 ## Local Stdio MCP Server (`relic mcp`)
 
 ```bash
-# Serve active brain over stdin/stdout (read-only by default: 7 tools)
+# Serve active brain over stdin/stdout (read-only by default: 8 tools)
 relic mcp
 
-# Opt into write tools (12 tools: STYLE.md rules + save_project_memory + save_project_context)
+# Opt into write tools (13 tools: STYLE.md rules + save_project_memory + save_project_context)
 relic mcp --allow-writes
 
 # Pin default source and branch
@@ -308,7 +308,8 @@ relic mcp --source ./my-brain -b work
 | :--- | :--- | :--- | :--- |
 | `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Returns merged `AGENTS.md` + `STYLE.md` (with budget warnings if exceeded). |
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists skill names, descriptions, profiles, and manual-only flags. |
-| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions (symlink- & size-guarded). |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Returns full `SKILL.md` instructions plus safe companion file paths (symlink- & size-guarded). |
+| `load_skill_file` | Read (default) | `skill_name`, `file_path`, `source?`, `branch?`, `refresh?` | Returns a safe UTF-8 text companion file from `<skill_name>` (traversal-, symlink-, script-, and size-guarded). |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Returns merged instructions + all active skills matching `<profile>`. |
 | `get_project_memory` | Read (default) | `project_dir?` | Loads `<project_dir>/.relic/memory.md` (defaults to current working directory). |
 | `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |

@@ -99,9 +99,9 @@ Wraps the local `git` CLI with:
 
 - `main.go`, `handoff.go`, `project.go`, and `resolve.go`: CLI subcommands (`init`, `use`, `list`/`ls`, `sync`, `unsync`, `handoff`/`memory`, `project`/`proj`, `learn`, `forget`, `replace`, `pull`, `push`, `status`, `validate`, `compile`, `mcp`, `version`).
 - `mcp.go`: Uses `github.com/modelcontextprotocol/go-sdk/mcp` (`&mcp.StdioTransport{}`) to expose:
-  - Read tools (**7**, always registered): `get_style`, `list_skills`, `load_skill`, `load_profile`, `list_projects`, `get_project_context` (support `source?`, `branch?`, `refresh?`), and `get_project_memory` (`project_dir?`).
-  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **12**): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`. All 5 write handlers serialize execution via a `sync.Mutex` (`writeMu`).
-  - `load_skill` validates symlink freedom, containment within `brain.Dir`, and `MaxMarkdownBytes`.
+  - Read tools (**8**, always registered): `get_style`, `list_skills`, `load_skill`, `load_skill_file`, `load_profile`, `list_projects`, `get_project_context` (support `source?`, `branch?`, `refresh?`), and `get_project_memory` (`project_dir?`).
+  - Write tools (registered **only** when `--allow-writes` is passed, bringing the total to **13**): `save_style_rule`, `replace_style_rule`, `forget_style_rule`, `save_project_context` (scoped to server `--source`/`--branch` defaults or active brain), and `save_project_memory`. All 5 write handlers serialize execution via a `sync.Mutex` (`writeMu`).
+  - `load_skill` and `load_skill_file` share the companion-file allowlist and symlink, script, containment, and `MaxMarkdownBytes` guards from `internal/skill`.
 
 ### 9. CI, Security Scanning & Release Automation (`.github/`)
 

@@ -252,13 +252,14 @@ Pin to a specific repo/branch, or pass `"--allow-writes"` if you explicitly want
 }
 ```
 
-Read-only mode exposes **7** tools; `--allow-writes` exposes **12** tools.
+Read-only mode exposes **8** tools; `--allow-writes` exposes **13** tools.
 
 | MCP Tool | Mode | Arguments | What It Does |
 | :--- | :--- | :--- | :--- |
 | `get_style` | Read (default) | `source?`, `branch?`, `refresh?` | Loads merged `AGENTS.md` + `STYLE.md` (with budget warnings if over limit). |
 | `list_skills` | Read (default) | `source?`, `branch?`, `refresh?` | Lists available skills, descriptions, and profiles. |
-| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>`. |
+| `load_skill` | Read (default) | `skill_name`, `source?`, `branch?`, `refresh?` | Loads full `SKILL.md` instructions for `<skill_name>` plus safe companion file paths. |
+| `load_skill_file` | Read (default) | `skill_name`, `file_path`, `source?`, `branch?`, `refresh?` | Loads a safe UTF-8 text companion file (e.g. `assets/` or `references/`) from `<skill_name>` on demand. |
 | `load_profile` | Read (default) | `profile`, `source?`, `branch?`, `refresh?` | Loads merged instructions + all active skills tagged with `<profile>`. |
 | `get_project_memory` | Read (default) | `project_dir?` | Loads `.relic/memory.md` so the agent can resume work from another agent. |
 | `list_projects` | Read (default) | `source?`, `branch?`, `refresh?` | Lists shared project memory folders under `projects/<project>/` in the brain repo. |
